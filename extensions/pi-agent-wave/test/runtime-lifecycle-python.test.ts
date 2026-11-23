@@ -29,6 +29,14 @@ task = private / 'task.md'; task.write_text('Fixture task; no model is dispatche
 `;
 
 describe("runtime-v1 Python lifecycle", () => {
+	for (const mode of ["owned", "unowned"]) test(`pytest in a writable worker: ${mode} edit`, () => {
+		const root = mkdtempSync(join(tmpdir(), "pytest-worker-"));
+		try {
+			const driver = fileURLToPath(new URL("./support/pytest-worker.py", import.meta.url));
+			const result = spawnSync("python3", ["-B", driver, root, mode], { encoding: "utf8", timeout: 60000 });
+			assert.equal(result.status, 0, result.stderr);
+		} finally { rmSync(root, { recursive: true, force: true }); }
+	});
 	test("start prepares a report-free prompt and a worker config that selects the runtime contract", () => {
 		const root = mkdtempSync(join(tmpdir(), "runtime-py-start-"));
 		try {

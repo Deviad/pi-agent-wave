@@ -110,6 +110,39 @@ describe("provider preflight at dispatch", () => {
 });
 
 describe("terminated attempt convergence", () => {
+	test("an exit-zero writable worker rejected during collect is failed for a fresh reader", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "collect-rejected-")); dirs.push(dir);
+		const saved = { ...process.env };
+		try {
+			const { tool, runId, operationId: planId } = await startDeadAttempt(dir, { cancelExit: 1, state: "no-session" });
+			const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+			try {
+				const plan = store.runtimeAttemptByOperation(planId)!;
+				store.settleRuntimeAttempt({ attemptKey: plan.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer: store.retainRuntimeContent(Buffer.from("Plan")), sources: [] } });
+				store.decideRuntimeCandidate({ attemptKey: plan.attemptKey, decision: "accepted", reason: "fixture plan", verdict: "PASS", payload: { slices: [{ id: "tests", name: "tests", task: "Test answer", ownedPaths: ["test_answer.py"] }] } });
+				const op = store.next(runId).operations[0];
+				const worker = spawnSync("python3", ["-B", join(import.meta.dirname, "support", "pytest-worker.py"), dir, "unowned", runId, op.id], { encoding: "utf8", timeout: 60000 });
+				assert.equal(worker.status, 0, worker.stderr);
+				const r = JSON.parse(worker.stdout);
+				const selectedModel = op.route!.chain[0];
+				const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: "implementer", modelAttempt: 0, transientAttempt: 0, selectedModel, agent: "codex" });
+				assert.equal(r.acpx_attempt_key, identity.attemptKey);
+				const agentId = store.registerAgent({ runId, name: "fixture-worker", node: op.node, role: "implementer", transport: "headless", acpAgent: "codex", acpxState: "alive", acpxAttemptKey: identity.attemptKey, acpxRecordId: r.acpx_session, acpxSessionId: r.acpx_session, agentFsSessionId: r.acpx_session, agentFsDbPath: r.agentfs_db_path, acpxCancelScript: r.acpx_cancel_script, currentTask: op.task });
+				store.beginRuntimeAttempt({ identity, agentId, sessionId: r.acpx_session, requestId: null, policyDigest: store.policy(runId).digest });
+				const collect = { op: "collect", runId, operationId: op.id };
+				const first = parsed(await tool.execute("collect", collect, undefined, () => {}, {} as ExtensionContext));
+				assert.equal(first.operation?.status, "failed", first.error);
+				assert.equal(first.candidate, null);
+				assert.match(first.attempt.outcome.error, /unowned changes: module\.py/);
+				const reader = (await toolIn(dir)).tool;
+				const status = (await reader.execute("status", { op: "status", runId }, undefined, () => {}, {} as ExtensionContext)).details;
+				assert.match(status, /module\.py/); assert.match(status, /next=op=cancel/); assert.doesNotMatch(status, /process=running|next=op=retry/);
+				const second = parsed(await reader.execute("collect", collect, undefined, () => {}, {} as ExtensionContext));
+				assert.deepEqual(second.attempt, first.attempt);
+				assert.equal(store.events(runId).filter(e => e.type === "runtime_attempt_settled" && e.operation_id === op.id).length, 1);
+			} finally { store.close(); }
+		} finally { process.env = saved; }
+	});
 	test("collect records a failed attempt instead of throwing forever", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "collect-converge-"));
 		dirs.push(dir);
@@ -126,8 +159,10 @@ describe("terminated attempt convergence", () => {
 			assert.equal(existsSync(started.privateRunDir), false, "a settled operation leaves no run directory");
 			assert.ok(String(collected.reason).length > 0, "the launcher reason must be reported");
 			assert.match(String(collected.attempt.outcome.error), new RegExp(`retained worker diagnostics: ${String(collected.diagnosticsPath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), "the settled outcome must name the retained bundle it points at, not a path that is about to be deleted");
-			// The fact is settled; the operation stays on its failed attempt until the runtime replaces it.
-			assert.equal(collected.operation.status, "running");
+			assert.equal(collected.operation.status, "failed");
+			assert.equal(collected.candidate, null);
+			const repeated = parsed(await started.tool.execute("collect", { op: "collect", runId: started.runId, operationId: started.operationId }, undefined, () => {}, {} as ExtensionContext));
+			assert.deepEqual(repeated.attempt, collected.attempt);
 			const retried = parsed(await started.tool.execute("retry", { op: "retry", runId: started.runId, operationId: started.operationId }, undefined, () => {}, {} as ExtensionContext));
 			assert.equal(retried.error, undefined, `retry must classify the dead worker, got ${JSON.stringify(retried)}`);
 			assert.notEqual(retried.operation.status, "running", "a dead worker must never stay dispatchable as running");
@@ -153,19 +188,18 @@ describe("terminated attempt convergence", () => {
 		}
 	});
 
-	test("a live worker whose cancellation genuinely fails is refused without a state change", async () => {
+	test("an unconfirmed worker stop is reported separately from run cancellation", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "cancel-alive-"));
 		dirs.push(dir);
 		const saved = { agentDir: process.env.PI_CODING_AGENT_DIR, db: process.env.DELEGATE_GRAPH_DB, herdrEnv: process.env.HERDR_ENV, workspace: process.env.HERDR_WORKSPACE_ID, tab: process.env.HERDR_TAB_ID };
 		try {
 			const started = await startDeadAttempt(dir, { cancelExit: 1, state: "alive" });
-			let refused: Record<string, any> | undefined;
-			try {
-				refused = parsed(await started.tool.execute("cancel", { op: "cancel", runId: started.runId, operationId: started.operationId }, undefined, () => {}, {} as ExtensionContext));
-			} catch (error) { refused = { error: String((error as Error).message) }; }
-			assert.match(String(refused.error), /worker session already gone/, "a live worker with a failing cancel launcher must refuse");
+			const report = parsed(await started.tool.execute("cancel", { op: "cancel", runId: started.runId }, undefined, () => {}, {} as ExtensionContext));
+			assert.equal(report.status, "cancelled");
+			assert.equal(report.failed.length, 1);
+			assert.match(report.failed[0].error, /worker session already gone/);
 			const after = parsed(await started.tool.execute("next", { op: "next", runId: started.runId }, undefined, () => {}, {} as ExtensionContext));
-			assert.equal(after.operations.find((candidate: Record<string, unknown>) => candidate.id === started.operationId)?.status, "running", "a refused cancellation must leave the operation untouched for the supervisor to resolve");
+			assert.equal(after.operations.find((candidate: Record<string, unknown>) => candidate.id === started.operationId)?.status, "cancelled");
 
 		} finally {
 			Object.assign(process.env, saved);

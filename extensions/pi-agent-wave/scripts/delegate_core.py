@@ -1025,6 +1025,8 @@ def prepare_acpx_attempt(
         "PATH": os.pathsep.join(path_parts),
         **provider_environment,
     }
+    if not read_only:
+        environment.update(PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS="-p no:cacheprovider")
     agentfs_db_path = agentfs_home / ".agentfs" / "run" / session_name / "delta.db"
     base_revision = run(["git", "-C", str(cwd), "rev-parse", "HEAD"], check=False).stdout.strip()
     resource = {

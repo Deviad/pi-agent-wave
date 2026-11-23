@@ -98,6 +98,26 @@ describe("settlement for an operation whose worker never started", () => {
 		assert.equal(existsSync(join(dirname(dbPath), "failures", runId)), false, "a refusal must not retain a diagnostic");
 	});
 
+	test("cancel by run ID preserves the completed FAIL of a blocked review", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "cancel-blocked-review-"));
+		dirs.push(dir);
+		const { tool, runId, operationId, dbPath } = await unlaunched(dir);
+		const db = new Database(dbPath);
+		try {
+			db.query("UPDATE operations SET node='review',status='completed',verdict='FAIL' WHERE id=?").run(operationId);
+			db.query("UPDATE state SET current_node='review',status='blocked' WHERE run_id=?").run(runId);
+			db.query("UPDATE runs SET status='blocked' WHERE id=?").run(runId);
+			for (let i = 0; i < 2; i++) {
+				const result = parsed(await tool.execute("cancel", { op: "cancel", runId }, undefined, () => {}, {} as ExtensionContext));
+				assert.equal(result.error, undefined);
+			}
+			assert.equal(runStatus(dbPath, runId), "cancelled");
+			assert.equal(db.query("SELECT status FROM runs WHERE id=?").get(runId)?.status, "cancelled");
+			assert.deepEqual(db.query("SELECT status || ':' || verdict AS result FROM operations WHERE run_id=?").all(runId).map(row => row.result), ["completed:FAIL"]);
+			assert.equal(db.query("SELECT COUNT(*) AS n FROM events WHERE run_id=? AND type='run_cancelled'").get(runId)?.n, 1);
+		} finally { db.close(); }
+	});
+
 	test("cancel abandons a never-dispatched operation", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "unlaunched-cancel-"));
 		dirs.push(dir);

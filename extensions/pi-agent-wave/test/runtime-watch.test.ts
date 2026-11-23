@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GraphStore } from "../store.ts";
+import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { setPaneReaderForTests, type PaneReader } from "../lib/pane-read.ts";
 import { renderFollow, renderWatch, watchRun } from "../index.ts";
@@ -225,7 +226,7 @@ function registerWorker(store: GraphStore, dir: string, runId: string, operation
 	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
 	return { attemptKey: identity.attemptKey, agentId, attemptDir, identity, paneId: transport === "herdr" ? paneId : null };
 }
-function roleOf(node: string): string { return node.startsWith("thinker") ? "thinker" : node.startsWith("search") ? "searcher" : node; }
+function roleOf(node: string): string { return node === "implement" ? "implementer" : node.startsWith("thinker") ? "thinker" : node.startsWith("search") ? "searcher" : node; }
 function streamLine(text: string): string { return JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } }); }
 function newRun(store: GraphStore, story: string): { runId: string; operationId: string } {
 	const resolved = JSON.parse(spawnSync("node", [join(import.meta.dirname, "..", "scripts", "policy-resolver.mjs"), "--input", JSON.stringify({ kind: "model", model: "openai-codex/gpt-5.6-sol", reason: "fixture" }), "--roles", ROLES.join(",")], { encoding: "utf8" }).stdout);
@@ -565,6 +566,64 @@ function cancelExecutor(known: Map<string, Registered>, behaviour: (worker: Regi
 	};
 	return { exec, calls };
 }
+
+for (const via of ["tool", "ui"]) for (const fixture of ["parallel", "blocked"]) test(`${via} cancels the ${fixture} run without touching a neighbour`, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "cancel-parity-")); dirs.push(dir);
+	const saved = { ...process.env };
+	const known = new Map<string, Registered>(); const cancel = cancelExecutor(known, () => "ok");
+	const tabs: { tab_id: string; label: string }[] = []; const closed: string[] = [];
+	const exec: Exec = async (cmd, args) => {
+		if (cmd !== "herdr") return cancel.exec(cmd, args);
+		if (args[1] === "close") closed.push(args[2]);
+		return { code: 0, stdout: JSON.stringify({ tabs }), stderr: "", killed: false };
+	};
+	try {
+		const tool = await harnessWith(dir, exec);
+		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+		try {
+			const other = newRun(store, "keep"); registerWorker(store, dir, other.runId, other.operationId, "keep");
+			const keep = snapshot(store, other.runId);
+			const { runId } = store.initRun("stop", "build", "Implement", store.policy(other.runId));
+			const plan = store.next(runId).operations[0]; const planner = registerWorker(store, dir, runId, plan.id, "planner");
+			const answer = store.retainRuntimeContent(Buffer.from("plan"));
+			store.settleRuntimeAttempt({ attemptKey: planner.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] } });
+			store.decideRuntimeCandidate({ attemptKey: planner.attemptKey, decision: "accepted", reason: "fixture", verdict: "PASS", payload: { slices: ["a", "b", "c"].map(id => ({ id, name: id, task: id, ownedPaths: [id] })) } });
+			const ops = store.next(runId).operations;
+			if (fixture === "parallel") {
+				for (const [i, op] of ops.slice(0, 2).entries()) {
+					const name = `worker-${i}`;
+					const worker = registerWorker(store, dir, runId, op.id, name, { transport: i === 0 ? "herdr" : "headless" });
+					known.set(join(worker.attemptDir, "cancel-acpx.sh"), worker);
+				}
+				tabs.push({ tab_id: "w1:t9", label: `${runId}-worker` }, { tab_id: "w1:t8", label: `${other.runId}-keep` });
+			} else {
+				const db = new Database(join(dir, "graph.db"));
+				try {
+					db.query("UPDATE operations SET node='review', status='completed',verdict='FAIL' WHERE run_id=? AND status='pending'").run(runId);
+					db.query("UPDATE state SET current_node='review',status='blocked' WHERE run_id=?").run(runId);
+					db.query("UPDATE runs SET status='blocked' WHERE id=?").run(runId);
+				} finally { db.close(); }
+			}
+			if (via === "tool") {
+				const r = parsed(await tool.execute("cancel", { op: "cancel", runId, operationId: ops[0].id, reason: "fixture stop" }, undefined, () => {}, {} as ExtensionContext));
+				assert.equal(r.status, "cancelled", r.error);
+			} else {
+				const tui = fakeTui();
+				const pi = { exec } as unknown as ExtensionAPI;
+				noteRegisteredAttempt(store, tui.ctx, { attemptKey: planner.attemptKey, runId, operationId: plan.id }, 60, { cancelRun: id => cancelRunWorkers(store, pi, id) });
+				tui.input(ESCAPE); tui.input(ENTER); await until(() => tui.notices.some(m => m.includes(`${runId} cancelled:`)));
+			}
+			assert.equal(store.getRun(runId).status, "cancelled"); assert.equal(store.getState(runId).status, "cancelled");
+			assert.deepEqual(store.operations(runId, true).map(o => [o.status, o.verdict]), ops.map(() => fixture === "parallel" ? ["cancelled", null] : ["completed", "FAIL"]));
+			assert.ok(store.agents(runId).every(a => a.status !== "running")); assert.equal(snapshot(store, other.runId), keep);
+			assert.deepEqual(closed, fixture === "parallel" ? ["w1:t9"] : []); assert.equal(cancel.calls.length, known.size);
+			const event = store.events(runId).filter(e => e.type === "run_cancelled"); assert.equal(event.length, 1);
+			const payload = JSON.parse(event[0].payload_json); assert.ok(payload.reason); assert.deepEqual(payload.operations.sort(), fixture === "parallel" ? ops.map(o => o.id).sort() : []);
+			const repeat = parsed(await tool.execute("cancel", { op: "cancel", runId }, undefined, () => {}, {} as ExtensionContext));
+			assert.equal(repeat.status, "cancelled"); assert.equal(store.events(runId).filter(e => e.type === "run_cancelled").length, 1);
+		} finally { resetAgentListForTests(); store.close(); }
+	} finally { process.env = saved; }
+});
 
 test("Escape asks before cancelling and q or a second Escape aborts without touching anything", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "agent-list-cancel-ask-")); dirs.push(dir);

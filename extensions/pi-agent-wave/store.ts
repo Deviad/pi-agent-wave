@@ -1421,6 +1421,10 @@ export class GraphStore {
 			const candidateId = candidate ? runtimeDigest({ attemptKey: input.attemptKey, candidate }) : null;
 			this.db.query("UPDATE runtime_attempts SET outcome_json=?,candidate_json=?,candidate_id=?,observation_json=?,finished_at=? WHERE attempt_key=? AND outcome_json IS NULL")
 				.run(canonical(outcome), candidate ? canonical(candidate) : null, candidateId, observation ? canonical(observation) : null, this.iso(), input.attemptKey);
+			if (outcome.kind === "failed" && !candidate && !current.supersededAt) {
+				// last_error belongs to the previous retry's classifier; the current cause lives on the attempt.
+				this.db.query("UPDATE operations SET status='failed' WHERE id=? AND status='running'").run(current.operationId);
+			}
 			if (current.agentId) this.db.query("UPDATE agents SET status=?,last_activity_at=? WHERE id=?").run(outcome.kind === "exited" ? "completed" : outcome.kind === "cancelled" ? "cancelled" : "failed", this.iso(), current.agentId);
 			this.event({ runId: current.runId, operationId: current.operationId, type: "runtime_attempt_settled", payload: { attemptKey: input.attemptKey, processState: outcome.kind, candidateId } });
 			return this.runtimeAttempt(input.attemptKey);
@@ -1655,7 +1659,8 @@ export class GraphStore {
 				const attempt = operation.transient_attempts + 1;
 				this.db.query("UPDATE operations SET status='pending',agent_id=NULL,transient_attempts=?,classifier_reason=NULL,last_error=NULL,retry_reason=?,fallback_reason=NULL,retry_not_before=NULL,started_at=NULL,finished_at=NULL WHERE id=?").run(attempt, retryReason, operation.id);
 				const unresolved = this.db.query<CountRow, [string, string, number, number]>(
-					"SELECT COUNT(*) AS count FROM operations WHERE run_id=? AND node=? AND round=? AND fix_iteration=? AND status IN ('failed','blocked')",
+					// A collected failure is retryable without operator approval until retry policy parks it.
+					"SELECT COUNT(*) AS count FROM operations WHERE run_id=? AND node=? AND round=? AND fix_iteration=? AND (status='blocked' OR (status='failed' AND finished_at IS NOT NULL))",
 				).get(run.id, operation.node, operation.round, operation.fix_iteration);
 				this.setState(run.id, operation.node, operation.round, operation.fix_iteration, unresolved?.count ? "awaiting_user" : "active");
 				this.event({ runId: run.id, type: "resume", node: operation.node, operationId: operation.id, agentId: previous?.agentId ?? undefined, toAgent: role, replyTo: role, payload: {
@@ -1675,7 +1680,7 @@ export class GraphStore {
 				// runtime analogue of a silent legacy turn; an exited worker with a candidate is decided, never retried.
 				if (previous.outcome.kind === "exited" && previous.candidate) throw new Error("an exited runtime attempt with a candidate must be decided, not retried");
 				if (previous.outcome.kind === "cancelled") throw new Error("a cancelled runtime attempt cannot be retried");
-				if (operation.status !== "running") throw new Error(`cannot retry operation from ${operation.status}`);
+				if (operation.status !== "running" && !(operation.status === "failed" && previous.outcome.kind === "failed" && !previous.candidate)) throw new Error(`cannot retry operation from ${operation.status}`);
 				if (previous.candidateId) {
 					const outstanding = this.outstandingIntegrationFor(previous.candidateId);
 					if (outstanding) throw new Error(`runtime retry refused: the candidate's integration is ${outstanding.state}; roll it back first`);
@@ -1873,6 +1878,14 @@ export class GraphStore {
 		this.db.query("UPDATE runs SET status=?,updated_at=? WHERE id=?").run(status, now, runId);
 	}
 
+	/** Read-only recovery hint; the retry transaction rechecks the frozen budget. */
+	canRetryFailedAttempt(runId: string, operation: OperationRow, error: string): boolean {
+		const failure = classifyFailure(error);
+		if (failure.kind !== "transient") return false;
+		if (failure.reason === "worker-startup-failure" && operation.classifier_reason === failure.reason && operation.last_error && startupFailureSignature(operation.last_error) === startupFailureSignature(error)) return false;
+		return operation.transient_attempts < 3 || this.modelFallbackFor(runId, operation, error).advance;
+	}
+
 	/** Returns the next frozen chain model for a transiently exhausted attempt, or a non-advancing decision at chain end. */
 	private modelFallbackFor(runId: string, operation: OperationRow, error: string): ModelFallbackDecision {
 		const policy = this.policy(runId);
@@ -1889,9 +1902,10 @@ export class GraphStore {
 	cancelRunningOperations(runId: string, reason: string): { state: RunState; operations: OperationRow[] } {
 		return this.transaction(() => {
 			const state = this.getState(runId);
-			if (state.status !== "active") throw new Error(`run ${runId} is ${state.status}; nothing to cancel`);
+			if (state.status === "cancelled") return { state, operations: [] };
+			if (state.status === "terminal") throw new Error(`run ${runId} is terminal; nothing to cancel`);
 			const now = this.iso();
-			const running = this.operations(runId, true).filter((operation) => operation.status === "running");
+			const running = this.operations(runId).filter(operation => operation.status === "running" || operation.status === "pending");
 			for (const operation of running) {
 				this.db.query("UPDATE operations SET status='cancelled',last_error=?,finished_at=? WHERE id=?").run(reason, now, operation.id);
 				if (operation.agent_id) this.db.query("UPDATE agents SET status='cancelled',last_activity_at=? WHERE id=?").run(now, operation.agent_id);

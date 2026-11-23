@@ -108,7 +108,10 @@ test("a transient runtime failure is replaced through op=retry and only the next
 		const collected = parsed(await tool.execute("collect", { op: "collect", runId, operationId: operation.id }, undefined, () => {}, ctx));
 		assert.equal(collected.error, undefined, JSON.stringify(collected));
 		assert.equal(collected.attempt.processState, "failed");
-		assert.equal(collected.operation.status, "running");
+		assert.equal(collected.operation.status, "failed");
+		const reader = await harness(dir, []);
+		const status = (await reader.tool.execute("status", { op: "status", runId }, undefined, () => {}, ctx)).details;
+		assert.match(status, /failure=ACPX worker failed while prompting \| next=op=retry/);
 		const decideRefused = parsed(await tool.execute("decide", { op: "decide", runId, operationId: operation.id, decision: "accepted", reason: "no candidate" }, undefined, () => {}, ctx));
 		assert.match(String(decideRefused.error), /settled candidate/);
 

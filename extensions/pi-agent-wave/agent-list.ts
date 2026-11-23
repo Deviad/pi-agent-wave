@@ -414,7 +414,7 @@ function handleInput(data: string): { consume: true } | undefined {
 		const runId = targetRunId(current);
 		if (!runId) { current.ctx.ui.notify("no run in the list to cancel", "warning"); return { consume: true }; }
 		const names = runningWorkerNames(current.store, runId);
-		if (!names.length) { current.ctx.ui.notify(`run ${runId} has no running workers to cancel`, "info"); return { consume: true }; }
+		if (["terminal", "cancelled"].includes(current.store.getState(runId).status)) { current.ctx.ui.notify(`run ${runId} has no running workers to cancel`, "info"); return { consume: true }; }
 		current.confirming = { runId, names };
 		draw();
 		return { consume: true };

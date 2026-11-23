@@ -22,7 +22,7 @@ import { installDeferredJob, parseDeferredTime, writeDeferredJob } from "./sched
 import routePicker from "./route-picker.ts";
 import { requireRuntime } from "./require-runtime.ts";
 import { GraphStore, roleForNode } from "./store.ts";
-import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, processLabel, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation, type CancelRunReport } from "./agent-list.ts";
+import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, processLabel, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation } from "./agent-list.ts";
 import { parseAcpAgent } from "./lib/acpx-types.ts";
 import { parseWorkerTransportKind } from "./lib/worker-transport.ts";
 import { DEFAULT_IGNORED_PATHS, ownedRelativePaths, realpathExistingPrefix } from "./lib/agentfs-sandbox.ts";
@@ -470,15 +470,20 @@ export function renderWatch(view: WatchView): string {
  * itself are recorded cancelled in one transaction. A worker whose stop cannot be confirmed is reported by
  * name; the run is still recorded cancelled, because that is what the operator asked for.
  */
-export async function cancelRunWorkers(graphStore: GraphStore, pi: ExtensionAPI, runId: string): Promise<CancelRunReport> {
+export async function cancelRunWorkers(graphStore: GraphStore, pi: ExtensionAPI, runId: string, reason = "operator cancelled the run") {
 	const state = graphStore.getState(runId);
-	if (state.status !== "active") throw new Error(`run ${runId} is ${state.status}; nothing to cancel`);
+	if (state.status === "terminal") throw new Error(`run ${runId} is terminal; nothing to cancel`);
 	const agents = graphStore.agents(runId);
 	const cancelled: string[] = [];
 	const failed: { agentName: string; error: string }[] = [];
-	for (const operation of graphStore.operations(runId, true).filter((candidate) => candidate.status === "running")) {
+	const diagnostics: Record<string, string> = {};
+	for (const operation of graphStore.operations(runId).filter(candidate => candidate.status === "pending" || candidate.status === "running")) {
 		const agent = agents.find((candidate) => candidate.id === operation.agent_id);
-		if (!agent) continue;
+		if (!agent) {
+			diagnostics[operation.id] = retainUnlaunchedDiagnostic(graphStore, runId, operation);
+			continue;
+		}
+		if (graphStore.runtimeAttemptByOperation(operation.id)?.outcome) continue;
 		try {
 			await cancelRegisteredAgent([agent], agent.name, executor(pi));
 		} catch (error) {
@@ -488,10 +493,8 @@ export async function cancelRunWorkers(graphStore: GraphStore, pi: ExtensionAPI,
 		if (attempt && !attempt.outcome) graphStore.settleRuntimeAttempt({ attemptKey: attempt.attemptKey, outcome: { kind: "cancelled", signal: null } });
 		cancelled.push(agent.name);
 	}
-	const reason = failed.length ? `operator cancelled the run; ${failed.map((item) => item.agentName).join(", ")} could not be confirmed stopped` : "operator cancelled the run";
-	const result = graphStore.cancelRunningOperations(runId, reason);
-	await closeEndedRunTabs(graphStore, pi, runId);
-	return { runId, cancelled, failed, status: result.state.status };
+	const result = graphStore.cancelRunningOperations(runId, failed.length ? `${reason}; ${failed.map(item => item.agentName).join(", ")} could not be confirmed stopped` : reason);
+	return { runId, cancelled, failed, diagnostics, ...result, status: result.state.status, ...(await closeEndedRunTabs(graphStore, pi, runId)) };
 }
 
 function listActions(graphStore: GraphStore, pi: ExtensionAPI): AgentListActions {
@@ -617,7 +620,7 @@ export function startFollow(pi: ExtensionAPI, ctx: ExtensionContext, graphStore:
 			if (pending) { pending = ""; draw(); return { consume: true }; }
 			if (confirming) { abortCancellation(); return { consume: true }; }
 			const names = runningWorkerNames(graphStore, runId);
-			if (!names.length) { ctx.ui.notify(`run ${runId} has no running workers to cancel`, "info"); return { consume: true }; }
+			if (["terminal", "cancelled"].includes(graphStore.getState(runId).status)) { ctx.ui.notify(`run ${runId} has no running workers to cancel`, "info"); return { consume: true }; }
 			confirming = { runId, names }; draw();
 			return { consume: true };
 		}
@@ -843,20 +846,12 @@ function stagedChangeCount(graphStore: GraphStore, attempt: RuntimeAttempt): num
 	} catch { return null; }
 }
 
-function settleUnlaunchedOperation(graphStore: GraphStore, runId: string, operation: OperationRow, status: "failed" | "cancelled"): Record<string, unknown> {
-	if (operation.status !== "pending" && operation.status !== "running") return { settled: false, reason: `operation already ${operation.status}` };
-	// Checked before anything is written: a mistyped runId is a refusal, not a place to put a file.
-	// Without these, an id containing `..` would materialize a diagnostic wherever it resolved, and a
-	// foreign run would settle an operation the caller has no authority over. Both refusals repeat
-	// what `record` would have said after the write, so the write only happens when it can be honoured.
-	const run = graphStore.getRun(runId);
-	if (run.id !== operation.run_id) throw new Error("operation does not belong to run");
-	if (run.status !== "active") throw new Error(`run ${runId} is ${run.status}; resolve it before recording operations`);
+function retainUnlaunchedDiagnostic(graphStore: GraphStore, runId: string, operation: OperationRow): string {
 	const reason = `no worker was registered for operation ${operation.id}: the authorized command never started`;
 	// `unlaunched-` rather than `failure-`: a worker's failure bundle carries the same operation id and is
 	// retained under `evidence/<runId>/`, so sharing one name meant one logical record resolving in two
 	// homes with different contents. These are different records and now read as different records.
-	const diagnosticsPath = graphStore.retainRunDiagnostic(runId, `unlaunched-${operation.id}.json`, {
+	return graphStore.retainRunDiagnostic(runId, `unlaunched-${operation.id}.json`, {
 		schemaVersion: 1,
 		cause: reason,
 		runId,
@@ -869,8 +864,6 @@ function settleUnlaunchedOperation(graphStore: GraphStore, runId: string, operat
 		selectedModel: operation.selected_model,
 		settledAt: new Date().toISOString(),
 	});
-	const recorded = graphStore.record({ runId, operationId: operation.id, status, error: `${reason}\nretained diagnostics: ${diagnosticsPath}` });
-	return { settled: true, recorded: status, reason, diagnosticsPath, state: recorded.state, operation: recorded.operation };
 }
 
 function slug(value: string): string {
@@ -947,7 +940,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		promptSnippet: "Use delegate_graph for every /delegate graph transition; never invent or skip edges.",
 		promptGuidelines: [
 			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
-			"Per operation: op=next, op=dispatch, op=collect, op=decide, then op=next again. op=record is only for status=cancelled.",
+			"Per operation: op=next, op=dispatch, op=collect, op=decide, then op=next again. op=cancel with runId ends the whole run; an operationId does not limit it to one step.",
 			"op=collect returns the retained answer, its VERDICT line and a decide template: reuse that template's operationId, verdict and payload shape in op=decide.",
 			"op=decide takes decision accepted or rejected plus a reason; thinker_plan and thinker_split also need payload.slices (id, name, task, ownedPaths on the build graph); coding and operational candidates need op=integrate first.",
 			"op=resolve (retry, defer, abort, escalate) is only for a parked run (awaiting_user, deferred, blocked); it is refused while the run is active.",
@@ -1214,23 +1207,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					return textResult({ state, operation: graphStore.getOperation(operationId), ...(await closeEndedRunTabs(graphStore, pi, runId)) });
 				}
 				if (params.op === "cancel") {
-					const operationId = required(params.operationId, "operationId");
-					const operation = graphStore.getOperation(operationId);
-					const agent = graphStore.agents(runId).find((candidate) => candidate.id === operation.agent_id);
-					if (!agent) {
-						const settled = settleUnlaunchedOperation(graphStore, runId, operation, "cancelled");
-						progress("unlaunched_operation_settled", { runId, operationId, via: "cancel", recorded: settled.recorded ?? operation.status, reason: settled.reason });
-						return textResult(settled);
-					}
-					try {
-						await cancelRegisteredAgent([agent], agent.name, executor(pi));
-					} catch (cancelError) {
-						if (agent.acpx_state !== "no-session") throw cancelError;
-						progress("cancel_of_dead_attempt", { runId, operationId, agentName: agent.name, reason: String(cancelError) });
-					}
-					const result = graphStore.record({ runId, operationId, status: "cancelled", agentId: agent.id, agentName: agent.name, transport: agent.transport });
-					progress("cancelled", { runId, operationId, agentName: agent.name, status: result.state.status });
-					return textResult({ ...result, ...(await closeEndedRunTabs(graphStore, pi, runId)) });
+					const operationId = params.operationId;
+					if (operationId !== undefined && graphStore.getOperation(operationId).run_id !== runId) throw new Error("operation does not belong to run");
+					const result = await cancelRunWorkers(graphStore, pi, runId, params.reason);
+					progress("cancelled", { runId, status: result.status, failed: result.failed });
+					return textResult({ ...result, ...(operationId ? { operation: graphStore.getOperation(operationId), diagnosticsPath: result.diagnostics[operationId] } : {}) });
 				}
 
 				throw new Error(`op=record accepts only status=cancelled (use op=cancel); ${params.op === "record" ? `status=${params.status ?? "missing"}` : `op=${params.op}`} is not a runtime-v1 transition`);

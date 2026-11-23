@@ -59,6 +59,10 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 	{
 		for (const operation of store.next(runId).operations) {
 			const attempt = operation.runtimeAttempt;
+			if (attempt?.outcome?.kind === "failed" && !attempt.candidate) {
+				const action = state.status === "active" && store.canRetryFailedAttempt(runId, operation, attempt.outcome.error) ? "retry" : "cancel";
+				lines.push(`${operation.id} | failure=${attempt.outcome.error}${["terminal", "cancelled"].includes(state.status) ? "" : ` | next=op=${action}`}`);
+			}
 			if (attempt) lines.push(`${operation.id} | process=${attempt.processState} | acceptance=${attempt.acceptance} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision ? `${attempt.decision.decision}: ${attempt.decision.reason}` : "-"}`);
 		}
 	}

@@ -633,9 +633,9 @@ verdict and clears `retry_not_before`, marks its agent `completed`, computes
 and emits a `handoff` event. `settlingWhileParked` is used when a decision is recorded while the run
 is already parked, so it does not re-advance.
 
-`store.ts:cancelRunningOperations` is the operator's cancel-all: it marks every running operation of
-the current node `cancelled`, marks their agents `cancelled`, emits `operation_cancelled` per
-operation and one `run_cancelled`, and moves the run to `cancelled` in one transaction.
+`op=cancel` and confirmed UI cancellation close an active or parked run by run ID. An optional operation ID must belong to the run; it does not narrow cancellation. `store.ts:cancelRunningOperations` cancels every pending or running operation and its agent, preserves finished verdicts, and writes both run statuses, per-step events and a single reason-bearing `run_cancelled` event in one transaction. Repeating cancellation does not emit events. A stop that cannot be confirmed is reported separately, not recorded as a proved process outcome.
+
+A collected settlement rejection with no candidate is a failed attempt, not a running operation, even after process exit zero. A fresh status read exposes its cause and a policy-permitted next action. Repeated collection neither retries nor creates a second failure. Writable worker environments suppress Python bytecode and pytest's cache; ownership auditing and integration preconditions still apply to all other writes.
 
 The only remaining `record` transition is cancellation: `store.ts:record` refuses any status other
 than `cancelled` with `unsupported record status <status>: runtime attempts settle through collect
@@ -1093,9 +1093,8 @@ failure and names the retained diagnostic. A launcher-side teardown with a
 and settled `failed` without waiting.
 
 An operation whose authorized command never started has no session and no attempt: `op=cancel`
-routes it through `index.ts:settleUnlaunchedOperation`, which writes
-`failures/<runId>/unlaunched-<operationId>.json` (`store.ts:retainRunDiagnostic`) and records the
-operation `cancelled`.
+retains its diagnostic through `index.ts:retainUnlaunchedDiagnostic`, which writes
+`failures/<runId>/unlaunched-<operationId>.json` (`store.ts:retainRunDiagnostic`) before the run cancellation transaction records the operation `cancelled`.
 
 ### 5.8 Cancellation
 
