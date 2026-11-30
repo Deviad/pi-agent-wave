@@ -872,6 +872,9 @@ def provider_runtime_environment(attempt_dir: Path, acpx_home: Path, real_home: 
         # (`sandbox_apply: Operation not permitted`). codex-acp reads its starting mode from this variable;
         # agent-full-access runs commands unsandboxed, confined by AgentFS like Pi and Claude workers.
         environment["INITIAL_AGENT_MODE"] = "agent-full-access"
+        worker_codex = real_home / ".local/share/pi-agent-wave/runtime-codex/node_modules/.bin/codex"
+        if worker_codex.is_file() and os.access(worker_codex, os.X_OK):
+            environment["CODEX_PATH"] = str(worker_codex)
     return environment, links
 
 

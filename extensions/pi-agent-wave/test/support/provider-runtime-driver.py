@@ -59,7 +59,13 @@ with tempfile.TemporaryDirectory(prefix="provider-runtime-") as directory:
         (custom / "config.toml").write_text(configs[custom / "config.toml"])
         os.environ["CODEX_HOME"] = str(custom)
     models = {"pi": "alibaba/qwen3.8-flash", "codex": "openai-codex/gpt-6-astra", "claude": "claude-code/claude-opus-5"}
+    worker_cli = home / ".local/share/pi-agent-wave/runtime-codex/node_modules/.bin/codex"
+    if sys.argv[1] != "codex-custom":
+        worker_cli.parent.mkdir(parents=True)
+        worker_cli.touch(mode=0o700)
     environment, records = core.provider_runtime_environment(attempt, acpx_home, home, models[agent])
+    expected_cli = str(worker_cli) if sys.argv[1] == "codex" else None
+    assert environment.get("CODEX_PATH") == expected_cli, (environment.get("CODEX_PATH"), expected_cli)
     before = verify(records)
     catalog = home / ".pi" / "agent" / "models-store.json"
     catalog.write_text('{"changed":true}\n')
