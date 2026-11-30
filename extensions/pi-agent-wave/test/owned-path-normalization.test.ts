@@ -61,11 +61,11 @@ test("an escaping owned path is a per-path audit error while contained entries s
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.executescript("""
-CREATE TABLE fs_inode(ino INTEGER PRIMARY KEY, mode INTEGER);
+CREATE TABLE fs_inode(ino INTEGER PRIMARY KEY, mode INTEGER, size INTEGER);
 CREATE TABLE fs_dentry(parent_ino INTEGER, name TEXT, ino INTEGER);
 CREATE TABLE fs_origin(delta_ino INTEGER, base_ino INTEGER);
 CREATE TABLE fs_whiteout(path TEXT);
-INSERT INTO fs_inode VALUES (1, 16877), (2, 33188);
+INSERT INTO fs_inode VALUES (1, 16877, 0), (2, 33188, 0);
 INSERT INTO fs_dentry VALUES (1, 'inside.txt', 2);
 """)
 db.commit()

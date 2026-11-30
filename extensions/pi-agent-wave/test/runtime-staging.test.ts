@@ -35,6 +35,23 @@ function mountedWorker(root: string, sessionId: string, body: string): { base: s
 	return { base, home, dbPath: expectedAgentFsDb(home, sessionId) };
 }
 
+test("staging compares unchanged snapshot files without per-file CLI reads", () => {
+	const root = mkdtempSync(join(tmpdir(), "runtime-stage-reads-"));
+	try {
+		const base = join(root, "base"); mkdirSync(base);
+		for (let i = 0; i < 12; i++) writeFileSync(join(base, `dep-${i}`), Buffer.alloc(9001, i));
+		const { home, dbPath } = mountedWorker(root, "snapshot-reads", "cat dep-* >/dev/null && printf work > owned");
+		const snapshotPath = join(root, "closed.db"); snapshotAgentFsDb(dbPath, snapshotPath);
+		const cli = join(root, "counted-agentfs");
+		writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$4" >> "${0}.calls"\nexec agentfs "$@"\n', { mode: 0o700 });
+		const stage = () => stageRuntimeAgentFs({ agentFsExecutable: cli, snapshotPath, baseDir: base, baseRevision: "base", attemptKey: "attempt", ownedPaths: ["owned"], readOnly: false }, new RuntimeContentStore(join(home, "graph.db")));
+		assert.deepEqual(stage().changes.map(change => change.path), ["owned"]);
+		assert.deepEqual(readFileSync(`${cli}.calls`, "utf8").trim().split("\n"), ["/owned"]);
+		const changed = readFileSync(join(base, "dep-2")); changed[9000] ^= 1; writeFileSync(join(base, "dep-2"), changed);
+		assert.throws(stage, /unowned changes: dep-2/);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 for (const readOnly of [false, true]) test(`real AgentFS snapshot stages ${readOnly ? "read-only research without exports" : "owned code without host writes"}`, () => {
 	const root = mkdtempSync(join(tmpdir(), "runtime-stage-"));
 	try {

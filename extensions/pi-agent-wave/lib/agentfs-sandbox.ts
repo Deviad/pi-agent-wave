@@ -52,6 +52,8 @@ export interface AgentFsAudit {
 }
 
 export interface AgentFsAuditOptions {
+	/** Only a private, closed snapshot may be compared directly against its stored chunks. */
+	readonly closedSnapshot?: boolean;
 	readonly ignoredPaths?: readonly string[];
 	readonly agentFsExecutable?: string;
 	/** Whole-base ownership (an owned entry equal to baseDir) is refused unless explicitly enabled. */
@@ -59,6 +61,8 @@ export interface AgentFsAuditOptions {
 }
 
 interface PathRow {
+	ino: number;
+	size: number;
 	path: string;
 	mode: number;
 	base_ino: number | null;
@@ -113,26 +117,56 @@ export function agentFsChanges(dbPath: string, baseDir?: string, agentFsExecutab
  * audit error instead of being silently promoted to a modified file, and platform metadata
  * (`._*`, `.DS_Store`) is kept in the inventory so the audit can report it as ignored.
  */
-export function agentFsChangeInventory(dbPath: string, baseDir?: string, agentFsExecutable = "agentfs"): AgentFsChangeInventory {
+export function agentFsChangeInventory(dbPath: string, baseDir?: string, agentFsExecutable = "agentfs", closedSnapshot = false): AgentFsChangeInventory {
+	const { paths, whiteouts } = inventoryRows(dbPath, baseDir, closedSnapshot);
+	return compareInventory(paths, whiteouts, dbPath, baseDir, agentFsExecutable);
+}
+
+function snapshotComparison(db: Database) {
+	const config = db.query<{ key: string; value: string }, []>("SELECT key,value FROM fs_config WHERE key IN ('chunk_size','schema_version')").all();
+	const chunkSize = Number(config.find(row => row.key === "chunk_size")?.value);
+	if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0 || !config.some(row => row.key === "schema_version" && row.value === "0.4")) return undefined;
+	const chunks = db.query<{ chunk_index: number; data: Uint8Array }, [number, number]>("SELECT chunk_index,data FROM fs_data WHERE ino=? ORDER BY chunk_index LIMIT ?");
+	return (row: PathRow, hostPath: string): boolean => {
+		if (row.size > 8 * 1024 * 1024) return false;
+		const host = readFileSync(hostPath);
+		if (host.length !== row.size) return false;
+		const count = Math.ceil(host.length / chunkSize);
+		const stored = chunks.all(row.ino, count + 1);
+		return stored.length === count && stored.every(({ chunk_index, data }, i) => chunk_index === i && host.subarray(i * chunkSize, (i + 1) * chunkSize).equals(data));
+	};
+}
+
+function inventoryRows(dbPath: string, baseDir: string | undefined, closedSnapshot: boolean) {
 	const db = new Database(dbPath, { readonly: true });
-	let paths: PathRow[];
-	let whiteouts: WhiteoutRow[];
 	try {
-		paths = db.query<PathRow, []>(`
+		const paths = db.query<PathRow, []>(`
 			WITH RECURSIVE paths(ino,path,mode) AS (
 				SELECT i.ino, '', i.mode FROM fs_inode i WHERE i.ino=1
 				UNION ALL
 				SELECT d.ino, paths.path || '/' || d.name, i.mode
 				FROM fs_dentry d JOIN paths ON d.parent_ino=paths.ino JOIN fs_inode i ON i.ino=d.ino
 			)
-			SELECT paths.path,paths.mode,fs_origin.base_ino
-			FROM paths LEFT JOIN fs_origin ON fs_origin.delta_ino=paths.ino
+			SELECT paths.ino,i.size,paths.path,paths.mode,fs_origin.base_ino
+			FROM paths JOIN fs_inode i ON i.ino=paths.ino LEFT JOIN fs_origin ON fs_origin.delta_ino=paths.ino
 			WHERE paths.path<>'' ORDER BY paths.path
 		`).all();
-		whiteouts = db.query<WhiteoutRow, []>("SELECT path FROM fs_whiteout ORDER BY path").all();
-	} finally {
-		db.close();
-	}
+		const whiteouts = db.query<WhiteoutRow, []>("SELECT path FROM fs_whiteout ORDER BY path").all();
+		const matchesHost = closedSnapshot && baseDir ? snapshotComparison(db) : undefined;
+		if (!matchesHost || !baseDir) return { paths, whiteouts };
+		const pending = paths.filter(row => {
+			if (row.base_ino === null || (row.mode & 0o170000) !== 0o100000) return true;
+			const hostPath = resolve(baseDir, normalizeChangedPath(row.path));
+			try {
+				const meta = statSync(hostPath, { throwIfNoEntry: false });
+				return !meta?.isFile() || meta.size !== row.size || (meta.mode & 0o777) !== (row.mode & 0o777) || !matchesHost(row, hostPath);
+			} catch { return true; }
+		});
+		return { paths: pending, whiteouts };
+	} finally { db.close(); } // AgentFS CLI requires exclusive access for fallback reads.
+}
+
+function compareInventory(paths: PathRow[], whiteouts: WhiteoutRow[], dbPath: string, baseDir: string | undefined, agentFsExecutable: string): AgentFsChangeInventory {
 	const changes: AgentFsChange[] = [];
 	const errors: AgentFsAuditError[] = [];
 	for (const row of paths) {
@@ -241,18 +275,18 @@ function isPathList(value: readonly string[] | AgentFsAuditOptions | undefined):
 
 function auditOptions(value: readonly string[] | AgentFsAuditOptions | undefined): Required<AgentFsAuditOptions> {
 	const options: AgentFsAuditOptions = isPathList(value) ? { ignoredPaths: value } : value ?? {};
-	return { ignoredPaths: options.ignoredPaths ?? [], agentFsExecutable: options.agentFsExecutable ?? "agentfs", ownWholeBase: options.ownWholeBase === true };
+	return { closedSnapshot: options.closedSnapshot === true, ignoredPaths: options.ignoredPaths ?? [], agentFsExecutable: options.agentFsExecutable ?? "agentfs", ownWholeBase: options.ownWholeBase === true };
 }
 
 /** Rejects every non-metadata overlay change outside declared graph ownership. */
 export function auditAgentFsChanges(dbPath: string, baseDir: string, ownedPaths: readonly string[], options: readonly string[] | AgentFsAuditOptions = {}): AgentFsAudit {
-	const { ignoredPaths, agentFsExecutable, ownWholeBase } = auditOptions(options);
+	const { ignoredPaths, agentFsExecutable, ownWholeBase, closedSnapshot } = auditOptions(options);
 	const root = realpathExistingPrefix(baseDir);
 	const allowedOwnership = ownedRelativePaths(root, ownedPaths, "owned", ownWholeBase);
 	const ignoredOwnership = ownedRelativePaths(root, ignoredPaths, "ignored", false);
 	const allowed = allowedOwnership.relative;
 	const ignoredAllowed = ignoredOwnership.relative;
-	const inventory = agentFsChangeInventory(dbPath, root, agentFsExecutable);
+	const inventory = agentFsChangeInventory(dbPath, root, agentFsExecutable, closedSnapshot);
 	const owned: AgentFsChange[] = [];
 	const ignored: AgentFsChange[] = [];
 	const violations: AgentFsChange[] = [];

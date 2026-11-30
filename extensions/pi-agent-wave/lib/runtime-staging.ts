@@ -72,7 +72,7 @@ export function stageRuntimeAgentFs(input: RuntimeStagingInput, content: Runtime
 		// Owned paths may arrive through a symlinked prefix (macOS /var -> /private/var); the manifest records them relative to the real workspace.
 		const ownedPaths = input.ownedPaths.map((path) => { const absolute = resolve(workspace, path); try { return realpathSync(absolute); } catch { return absolute; } });
 		const ownWholeBase = input.ownWholeBase === true;
-		const audit = auditAgentFsChanges(workingSnapshot, workspace, ownedPaths, { ignoredPaths: DEFAULT_IGNORED_PATHS.map((path) => resolve(workspace, path)), agentFsExecutable: input.agentFsExecutable, ownWholeBase });
+		const audit = auditAgentFsChanges(workingSnapshot, workspace, ownedPaths, { closedSnapshot: true, ignoredPaths: DEFAULT_IGNORED_PATHS.map((path) => resolve(workspace, path)), agentFsExecutable: input.agentFsExecutable, ownWholeBase });
 		const excluded = (input.excludedRoots ?? [])
 			.map((root) => { try { return relative(workspace, realpathSync(root)); } catch { return relative(workspace, resolve(root)); } })
 			.filter((path) => path && !path.startsWith("..") && !isAbsolute(path));

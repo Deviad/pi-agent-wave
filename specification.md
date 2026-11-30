@@ -961,7 +961,7 @@ then calls `lib/runtime-staging.ts:stageRuntimeAgentFs`, which:
 - hashes the snapshot before and after staging (`snapshotDigest`) and refuses a self-contained check
   failure (`lstat`/symlink/`-wal` present) or a race;
 - copies the snapshot to scratch and audits it with
-  `lib/agentfs-sandbox.ts:auditAgentFsChanges`;
+  `lib/agentfs-sandbox.ts:auditAgentFsChanges`; for a closed schema 0.4 snapshot the audit may prove an ordinary file unchanged directly from its chunks when mode, size, and every byte match. Unproven comparisons still use AgentFS, including for unowned files;
 - filters container directories out of `changes`, reads each owned file's bytes with
   `agentfs fs <snapshot> cat /<path>`, retains them with `RuntimeContentStore.retain`, and retains a
   canonical `RuntimeStagingManifest` (`{version:1, attemptKey, workspace, baseRevision,
