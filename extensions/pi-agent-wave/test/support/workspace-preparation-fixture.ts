@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { approveWorkspaceRecipe, prepareWorkspace, type PreparationCommand, type WorkspaceRecipe } from "../../lib/workspace-preparation.ts";
 
 export function preparationFixture(parent = tmpdir()) {
-	const root = realpathSync(mkdtempSync(join(parent, "workspace-preparation-")));
+	const root = realpathSync(mkdtempSync(join(parent, "test-")));
 	const workspace = join(root, "repo");
 	const agentDir = join(root, "agent");
 	mkdirSync(workspace); mkdirSync(agentDir);

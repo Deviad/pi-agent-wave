@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -43,6 +43,7 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 				return { code: 0, stdout: JSON.stringify({ agent, tab, pane, "acpx-session": `session-${launchCount}`, "acp-agent": "pi", "acpx-attempt-key": identity.attemptKey, "agentfs-session": `fixture-fs-${launchCount}`, "agentfs-db": join(fx.root, `fixture-fs-${launchCount}.db`), "acpx-cancel-script": join(fx.root, `cancel-${launchCount}.sh`) }), stderr: "", killed: false };
 			}
 			const result = spawnSync(executable, args, { cwd: options?.cwd, encoding: "utf8" });
+			if (args.includes("init") && result.status === 0) assert.equal(dirname(result.stdout.trim()), join(fx.root, "runs"), "init stdout must name a directory inside the test fixture");
 			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 		},
 	} as ExtensionAPI);

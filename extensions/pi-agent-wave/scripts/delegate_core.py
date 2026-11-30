@@ -135,7 +135,8 @@ def ensure_pi_integration() -> None:
     if pi_integration_current(integration_status()):
         return
     print("[delegate-graph] installing Herdr Pi lifecycle integration", file=sys.stderr)
-    run(["herdr", "integration", "install", "pi"], capture=False)
+    install = run(["herdr", "integration", "install", "pi"])
+    print(install.stdout, install.stderr, sep="", end="", file=sys.stderr)
     if not pi_integration_current(integration_status()):
         raise DelegateError(
             "Herdr Pi lifecycle integration is still unavailable after installation"
