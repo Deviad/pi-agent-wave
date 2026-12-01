@@ -71,6 +71,14 @@ test("the supervisor contract describes the runtime-v1 loop the tool accepts", (
 	assert.match(text, /unconfirmed launcher is an operator blocker/);
 });
 
+test("writable graphs receive retained-candidate instructions without a separate command", () => {
+	for (const graph of ["build", "operations"] as const) {
+		const text = supervisorContract("run_x", graph, "Change one file");
+		for (const rule of [/one writer per path/i, /retained SHA-256/, /resume.*same integration/, /independent review and tests.*Git tree ID/, /target base.*changed/]) assert.match(text, rule);
+	}
+	assert.doesNotMatch(supervisorContract("run_x", "research", "Read one file"), /one writer per path/i);
+});
+
 test("op=decide refuses recovery choices with a message that names op=resolve", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "supervisor-decide-")); dirs.push(dir);
 	const originalEnv = { ...process.env };
