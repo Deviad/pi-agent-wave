@@ -13,10 +13,10 @@ import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
 import { basename, dirname, join, resolve } from "node:path";
-import { renderLog, renderStatus } from "./commands.ts";
+import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
 import { resourcePreparationContract, supervisorContract } from "./contract.ts";
-import { BUILD_GRAPH, OPERATIONS_GRAPH, RESEARCH_GRAPH } from "./graph-core.ts";
+import { BUILD_GRAPH, OPERATIONS_GRAPH, RESEARCH_GRAPH, verdictGuidance } from "./graph-core.ts";
 import { cancelRegisteredAgent, closeRunTabs, focusRegisteredAgent, type CommandExecutor, type TabCleanup } from "./herdr.ts";
 import { installDeferredJob, parseDeferredTime, writeDeferredJob } from "./scheduler.ts";
 import routePicker from "./route-picker.ts";
@@ -193,7 +193,7 @@ const ModelPolicySchema = Type.Union([
 ]);
 
 const GraphParams = Type.Object({
-	op: Type.Union([Type.Literal("init"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("retry"), Type.Literal("watch")]),
+	op: Type.Union([Type.Literal("init"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("correct"), Type.Literal("retry"), Type.Literal("watch")]),
 	runId: Type.Optional(Type.String()),
 	story: Type.Optional(Type.String()),
 	graph: Type.Optional(Type.Union([Type.Literal("build"), Type.Literal("research"), Type.Literal("operations")])),
@@ -220,6 +220,8 @@ const GraphParams = Type.Object({
 	retryReason: Type.Optional(Type.String({ minLength: 1 })),
 	fallbackReason: Type.Optional(Type.String({ minLength: 1 })),
 	operationId: Type.Optional(Type.String()),
+	/** op=correct: the candidate whose recorded decision is being corrected, exactly as op=status reports it. */
+	candidateId: Type.Optional(Type.String({ minLength: 1 })),
 	decision: Type.Optional(Type.Union([Type.Literal("retry"), Type.Literal("defer"), Type.Literal("abort"), Type.Literal("escalate"), Type.Literal("accepted"), Type.Literal("rejected")])),
 	reason: Type.Optional(Type.String({ minLength: 1 })),
 	overrideRunningSiblings: Type.Optional(Type.Literal(true)),
@@ -775,13 +777,12 @@ async function collectRuntimeAttempt(graphStore: GraphStore, pi: ExtensionAPI, r
 
 const ANSWER_PREVIEW_BYTES = 16 * 1024;
 const VERDICT_TAIL_BYTES = 4 * 1024;
-/** Nodes whose worker prompt ends the answer with a VERDICT line (mirrors RUNTIME_VERDICT_NODES in scripts/delegate_core.py). */
-const VERDICT_NODES: Partial<Record<string, readonly string[]>> = { review: ["PASS", "FAIL"], test: ["GREEN", "NOT_OK"], audit: ["PASS", "FAIL"], source_search: ["DONE", "BLOCKED"] };
 
 /**
- * What the supervisor needs in order to decide a settled candidate, so it never has to find the answer on disk:
- * the retained answer (bounded), the answer's final VERDICT line when the node carries one, and a template of
- * the op=decide call for this node. It reads retained content and graph state; it decides nothing.
+ * What the supervisor needs in order to decide a settled candidate, so it never has to find the answer on disk.
+ * The node, its accepted verdicts and what each one does come first, because they are what the supervisor must
+ * send; the bounded retained answer follows, and it is never long enough to bury the instruction in front of it.
+ * It reads retained content and graph state; it decides nothing.
  */
 export function decisionBrief(graphStore: GraphStore, runId: string, operationId: string, attempt: RuntimeAttempt): Record<string, unknown> {
 	const operation = graphStore.getOperation(operationId);
@@ -802,10 +803,12 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 	}
 	const verdictLines = verdictSource ? [...verdictSource.matchAll(/^\s*VERDICT:\s*([A-Z_]+)\s*$/gm)] : [];
 	const verdict = verdictLines.length ? verdictLines[verdictLines.length - 1]![1]! : null;
-	const expectedVerdicts = VERDICT_NODES[operation.node] ?? null;
+	const guidance = verdictGuidance(operation.node, runId, operationId);
+	const expectedVerdicts = guidance ? guidance.choices.map((choice) => choice.verdict) : null;
+	const state = graphStore.getState(runId);
 	// The operations graph advances from synthesis only on DONE (graph-core.ts), but the worker prompt asks no
 	// VERDICT of a thinker: the supervisor supplies DONE when the synthesis is complete.
-	const operationsSynthesis = operation.node === "thinker_synthesize" && graphStore.getState(runId).graph === "operations";
+	const operationsSynthesis = operation.node === "thinker_synthesize" && state.graph === "operations";
 	const needsSlices = operation.node === "thinker_plan" || operation.node === "thinker_split";
 	const decide: Record<string, unknown> = { op: "decide", runId, operationId, decision: "accepted | rejected", reason: "<required: why the answer is accepted or rejected>" };
 	if (expectedVerdicts) decide.verdict = verdict ?? `<the answer has no VERDICT line; expected one of ${expectedVerdicts.join("|")}>`;
@@ -829,7 +832,30 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 					: operationsSynthesis
 						? "Operations synthesis advances to the audit only with verdict DONE; the worker was not asked for a VERDICT line, so pass DONE when the synthesis is complete and reject otherwise."
 						: "Read the retained answer, then op=decide.";
-	return { answer, answerBytes: reference?.bytes ?? 0, answerTruncated: (reference?.bytes ?? 0) > ANSWER_PREVIEW_BYTES, verdict, decide, note };
+	const repair = operation.node === "review" && guidance
+		? {
+			call: `op=decide runId=${runId} operationId=${operationId} decision=accepted verdict=FAIL reason="<the defects you accept>"`,
+			payload: { feedback: "<the accepted findings; every slice of the next fix iteration receives them>" },
+			note: "A review that finds defects is accepted, not rejected: accepted + FAIL sends its findings back to implement as one more fix iteration, and the fix cap still applies. A finding that needs a path outside the frozen ownership does not widen a worker's scope; name that path and pause for an operator.",
+		}
+		: null;
+	// The instruction the supervisor acts on comes before the evidence it was derived from, so a long answer cannot
+	// push the call it must send below what it reads.
+	return {
+		runId,
+		operationId,
+		node: operation.node,
+		graph: state.graph,
+		choices: guidance,
+		decide,
+		repair,
+		correction: strandedCorrectionCall(graphStore, runId),
+		verdict,
+		note,
+		answer,
+		answerBytes: reference?.bytes ?? 0,
+		answerTruncated: (reference?.bytes ?? 0) > ANSWER_PREVIEW_BYTES,
+	};
 }
 
 /**
@@ -941,8 +967,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		promptGuidelines: [
 			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
 			"Per operation: op=next, op=dispatch, op=collect, op=decide, then op=next again. op=cancel with runId ends the whole run; an operationId does not limit it to one step.",
-			"op=collect returns the retained answer, its VERDICT line and a decide template: reuse that template's operationId, verdict and payload shape in op=decide.",
-			"op=decide takes decision accepted or rejected plus a reason; thinker_plan and thinker_split also need payload.slices (id, name, task, ownedPaths on the build graph); coding and operational candidates need op=integrate first.",
+			"op=collect returns the retained answer, its VERDICT line and a decide template: reuse that template's operationId, verdict and payload shape in op=decide, and send the verdict it names rather than one you derive from the answer's prose.",
+			"op=decide takes decision accepted or rejected plus a reason; an accepted decision at review, test, audit or source_search also needs one of that node's verdicts, which the collect brief lists with what each one does. A review that finds defects is accepted with FAIL, not rejected: acceptance sends the findings to implement as one more fix iteration. thinker_plan and thinker_split need payload.slices (id, name, task, ownedPaths on the build graph); coding and operational candidates need op=integrate first.",
+			"A run reported as stranded is recovered with op=correct using the candidateId and verdict the status or next response names; the original decision stays in the audit history. Never edit the graph database by hand.",
 			"op=resolve (retry, defer, abort, escalate) is only for a parked run (awaiting_user, deferred, blocked); it is refused while the run is active.",
 			"Pass the frozen modelPolicy, policyDigest, route model, and model attempt from op=next unchanged on every dispatch; never open a picker during resume.",
 			"Parallelize only operations returned together at a fan-out node; wait for the join before advancing.",
@@ -976,7 +1003,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						return live?.state === "orphaned" ? { ...operation, status: "orphaned" as const, storedStatus: operation.status, orphanReason: live.reason, recovery: ORPHAN_RECOVERY } : operation;
 					});
 					progress("operations_ready", { runId, operationCount: next.operations.length, orphaned: operations.filter((operation) => operation.status === "orphaned").length, status: next.state.status });
-					return textResult({ ...next, operations });
+					return textResult({ ...next, operations, correction: strandedCorrectionCall(graphStore, runId) });
 				}
 				if (params.op === "status") {
 					const state = graphStore.getState(runId);
@@ -1184,6 +1211,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const decided = graphStore.decideRuntimeCandidate({ attemptKey: attempt.attemptKey, decision, reason: required(params.reason, "reason"), verdict: params.verdict, payload: params.payload });
 					progress("runtime_candidate_decided", { runId, operationId, decision, status: decided.state.status, node: decided.state.currentNode });
 					return textResult({ runId, operationId, ...decided, next: decided.state.status === "active" ? graphStore.next(runId) : null, ...(await closeEndedRunTabs(graphStore, pi, runId)) });
+				}
+				if (params.op === "correct") {
+					const operationId = required(params.operationId, "operationId");
+					const corrected = graphStore.correctRuntimeDecision({ runId, operationId, candidateId: required(params.candidateId, "candidateId"), verdict: required(params.verdict, "verdict"), reason: required(params.reason, "reason") });
+					progress("runtime_decision_corrected", { runId, operationId, attemptKey: corrected.correction.attemptKey, verdict: corrected.correction.verdict, status: corrected.state.status, node: corrected.state.currentNode });
+					return textResult({ runId, operationId, ...corrected, next: corrected.state.status === "active" ? graphStore.next(runId) : null, ...(await closeEndedRunTabs(graphStore, pi, runId)) });
 				}
 				if (params.op === "retry") {
 					const operationId = required(params.operationId, "operationId");

@@ -1,0 +1,324 @@
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { GraphStore } from "../store.ts";
+import { Database } from "../sqlite.ts";
+import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
+import { selectAcpAgent } from "../lib/acpx-select.ts";
+import { decisionBrief } from "../index.ts";
+import { VERDICT_VOCABULARY } from "../graph-core.ts";
+
+/**
+ * A supervisor decides from what the tool returns, so the accepted verdicts, the repair call and the
+ * recovery for an already-stranded run all have to be in that response. These tests drive the public tool
+ * over a seeded graph: reaching `review` through real integrations proves nothing here and costs a full
+ * AgentFS cycle per case, while the decision path under test starts once a candidate is already settled.
+ */
+
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+function parsed(result: unknown): Record<string, any> { return JSON.parse((result as { content: { text: string }[] }).content[0].text); }
+const ROLES = ["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"];
+const MODEL = "openai-codex/gpt-5.6-sol";
+const POLICY = {
+	input: { kind: "model" as const, model: MODEL, reason: "replay the decision path on one frozen model" },
+	routes: ROLES.map((role) => ({ role, tier: "exact", chain: [MODEL], thinking: "high", session: true, capabilityFloor: "planning", selectionSource: "model", promoted: false, promotionReason: null })),
+};
+
+/** The real tool over a temporary agent directory, without dispatching a worker. */
+async function tool(dir: string): Promise<Record<string, any>> {
+	process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
+	process.env.DELEGATE_GRAPH_DB = join(dir, "graph.db");
+	delete process.env.HERDR_ENV; delete process.env.HERDR_WORKSPACE_ID; delete process.env.HERDR_TAB_ID;
+	mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "model-routing.jsonc"), JSON.stringify({ default_tier: "tools", tiers: { tools: { models: [MODEL], thinking: "off", session: true } }, roles: Object.fromEntries(ROLES.map((role) => [role, { tier: "tools" }])) }));
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+	const { default: extension } = await import(`../index.ts?recoverable=${Date.now()}-${Math.random()}`);
+	let registered: Record<string, any> = {};
+	extension({
+		registerCommand() {}, on() {}, sendUserMessage() {},
+		registerTool(definition: Record<string, any>) { registered = definition; },
+		exec: async (command: string, args: string[]) => {
+			if (!args.some((arg) => arg.endsWith("policy-resolver.mjs"))) throw new Error(`unexpected execution: ${command} ${args.join(" ")}`);
+			const result = spawnSync(command, args, { encoding: "utf8" });
+			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
+		},
+	} as unknown as ExtensionAPI);
+	return registered;
+}
+
+/**
+ * Places a run at `node` with the operations a real run would have behind it. Written directly because the
+ * build graph only reaches review through an applied coding integration, which is not what these cases test.
+ */
+function seed(store: GraphStore, dbPath: string, graph: "build" | "operations", node: "review" | "test" | "audit" | "source_search", slices: Array<{ id: string; task: string; ownedPaths: string[] }> = [], position: { round?: number; fixIteration?: number } = {}): { runId: string; operationId: string; prior: string[] } {
+	const round = position.round ?? 1;
+	const fixIteration = position.fixIteration ?? 0;
+	const state = store.initRun(`candidate-${node}`, graph, `Exercise ${node}`, POLICY);
+	const runId = state.runId;
+	const planner = store.next(runId).operations[0]!;
+	const prior: string[] = [];
+	const db = new Database(dbPath);
+	try {
+		db.query("UPDATE operations SET status='completed', finished_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", planner.id);
+		for (const slice of slices) {
+			const id = `op_slice_${slice.id}_${node}`;
+			db.query("INSERT INTO operations(id,run_id,node,slice_id,status,read_only,owned_paths_json,round,fix_iteration,task,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+				.run(id, runId, "implement", slice.id, "completed", 0, JSON.stringify(slice.ownedPaths), round, fixIteration, slice.task, "2026-01-01T00:00:00.000Z");
+			prior.push(id);
+		}
+		const operationId = `op_${node}_${runId.slice(-8)}`;
+		db.query("INSERT INTO operations(id,run_id,node,status,read_only,owned_paths_json,round,fix_iteration,task,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+			.run(operationId, runId, node, "pending", 1, "[]", round, fixIteration, `${node} the implementation`, "2026-01-01T00:00:00.000Z");
+		db.query("UPDATE state SET current_node=?,round=?,fix_iteration=?,status='active',updated_at=? WHERE run_id=?").run(node, round, fixIteration, "2026-01-01T00:00:00.000Z", runId);
+		db.query("UPDATE runs SET status='active',updated_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", runId);
+		return { runId, operationId, prior };
+	} finally {
+		db.close();
+	}
+}
+
+/** Registers and settles the seeded operation's worker, exactly as dispatch plus a finished worker would. */
+function settle(store: GraphStore, runId: string, operationId: string, answerText: string): { attemptKey: string; candidateId: string } {
+	const operation = store.getOperation(operationId);
+	const selectedModel = store.routeForNode(runId, operation.node)?.chain[0] ?? MODEL;
+	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: operation.node === "review" ? "reviewer" : operation.node === "test" ? "tester" : operation.node === "audit" ? "auditor" : "searcher", modelAttempt: 0, transientAttempt: 0, selectedModel, agent: selectAcpAgent(selectedModel) });
+	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest });
+	const answer = store.retainRuntimeContent(Buffer.from(answerText));
+	store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: identity.sessionName, requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
+	const attempt = store.runtimeAttemptByOperation(operationId)!;
+	return { attemptKey: identity.attemptKey, candidateId: attempt.candidateId! };
+}
+
+function instrumented(dir: string): { store: GraphStore; dbPath: string } {
+	const dbPath = join(dir, "graph.db");
+	return { store: new GraphStore({ dbPath }), dbPath };
+}
+
+test("a credible FAIL is accepted, repaired in the same run, and the brief names the choice", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-review-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const graphTool = await tool(dir);
+	const { runId, operationId } = seed(store, dbPath, "build", "review", [
+		{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] },
+		{ id: "beta", task: "Change beta", ownedPaths: ["beta.txt"] },
+	]);
+	const settled = settle(store, runId, operationId, "Two defects found.\n\nVERDICT: FAIL");
+	const brief = decisionBrief(store, runId, operationId, store.runtimeAttemptByOperation(operationId)!);
+
+	// The choice precedes the evidence: a supervisor never has to read 16 KiB of answer to find the call.
+	const keys = Object.keys(brief);
+	for (const first of ["runId", "operationId", "node", "choices", "decide", "repair"]) assert.ok(keys.indexOf(first) < keys.indexOf("answer"), `${first} precedes the answer`);
+	assert.deepEqual((brief.choices as { choices: { verdict: string }[] }).choices.map((choice) => choice.verdict), ["PASS", "FAIL"]);
+	assert.match(String((brief.choices as { rejection: string }).rejection), /rejected candidate/);
+	assert.match(String((brief.repair as { call: string }).call), /verdict=FAIL/);
+	assert.match(String((brief.repair as { payload: { feedback: string } }).payload.feedback), /fix iteration/);
+	assert.equal(brief.verdict, "FAIL", "the answer's own VERDICT line travels with the brief");
+
+	const decided = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: "FAIL", reason: "the two defects are real", payload: { feedback: "Fix alpha and beta." } }, undefined, () => {}, {} as any));
+	assert.equal(decided.error, undefined, JSON.stringify(decided));
+	assert.equal(decided.state.status, "active");
+	assert.equal(decided.state.currentNode, "implement");
+	assert.equal(decided.state.fixIteration, 1, "the repair is one fix iteration further");
+	const repairs = decided.next.operations.filter((operation: any) => operation.node === "implement");
+	assert.equal(repairs.length, 2);
+	assert.deepEqual(repairs.map((operation: any) => JSON.parse(operation.owned_paths_json)).sort(), [["alpha.txt"], ["beta.txt"]], "ownership is unchanged by the review");
+	for (const repair of repairs) assert.match(repair.task, /Required feedback:\nFix alpha and beta\./);
+	assert.equal(store.getOperation(operationId).verdict, "FAIL");
+	store.close();
+});
+
+test("a malformed decision is inert, and the indicated call moves the run exactly once", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-malformed-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const graphTool = await tool(dir);
+	const { runId, operationId } = seed(store, dbPath, "build", "review", [{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] }]);
+	settle(store, runId, operationId, "Looks fine.\n\nVERDICT: PASS");
+	const operationsBefore = store.operations(runId).length;
+
+	const missing = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", reason: "no verdict supplied" }, undefined, () => {}, {} as any));
+	assert.match(String(missing.error), /accepted takes PASS\|FAIL/, "the refusal names the node's own choices");
+	assert.match(String(missing.error), /op=decide runId=.*decision=accepted verdict=<PASS\|FAIL>/, "the refusal carries the call that would work");
+	assert.match(String(missing.error), /Nothing was recorded/);
+	assert.equal(store.getOperation(operationId).status, "running", "the operation is untouched");
+	assert.equal(store.operations(runId).length, operationsBefore, "nothing was created");
+	assert.equal(store.getState(runId).status, "active");
+
+	const wrongNode = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: "GREEN", reason: "test vocabulary on a review" }, undefined, () => {}, {} as any));
+	assert.match(String(wrongNode.error), /not GREEN/);
+	assert.equal(store.operations(runId).length, operationsBefore);
+	assert.equal(store.getOperation(operationId).status, "running");
+
+	store.close();
+	const reopened = new GraphStore({ dbPath });
+	const accepted = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: "PASS", reason: "the report is credible" }, undefined, () => {}, {} as any));
+	assert.equal(accepted.error, undefined, JSON.stringify(accepted));
+	assert.equal(accepted.state.currentNode, "test");
+	assert.equal(accepted.next.operations.filter((operation: any) => operation.node === "test").length, 1, "exactly one test operation appears");
+	const afterAcceptance = reopened.operations(runId).length;
+
+	// Replay is idempotent, and only a different decision is refused: the record is append-only.
+	const replay = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: "PASS", reason: "the report is credible" }, undefined, () => {}, {} as any));
+	assert.equal(replay.error, undefined, JSON.stringify(replay));
+	assert.equal(replay.state.currentNode, "test");
+	assert.equal(reopened.operations(runId).length, afterAcceptance, "replay creates nothing");
+	const conflicting = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: "FAIL", reason: "a different opinion" }, undefined, () => {}, {} as any));
+	assert.match(String(conflicting.error), /conflicting runtime decision/, "a decided attempt cannot be rewritten");
+	assert.equal(reopened.operations(runId).length, afterAcceptance, "a refused rewrite creates nothing");
+	reopened.close();
+});
+
+test("test and audit nodes validate their own verdicts", async () => {
+	const cases: Array<{ node: "test" | "audit"; good: string; bad: string; nextNode: string }> = [
+		{ node: "test", good: "GREEN", bad: "FAIL", nextNode: "audit" },
+		{ node: "test", good: "NOT_OK", bad: "PASS", nextNode: "implement" },
+		{ node: "audit", good: "PASS", bad: "GREEN", nextNode: "terminal" },
+		{ node: "audit", good: "FAIL", bad: "GREEN", nextNode: "audit" },
+	];
+	for (const { node, good, bad, nextNode } of cases) {
+		const dir = mkdtempSync(join(tmpdir(), `recoverable-${node}-${good}-`)); dirs.push(dir);
+		const { store, dbPath } = instrumented(dir);
+		const graphTool = await tool(dir);
+		const { runId, operationId } = seed(store, dbPath, "build", node, node === "test" ? [{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] }] : []);
+		settle(store, runId, operationId, `Result.\n\nVERDICT: ${good}`);
+		const refused = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: bad, reason: "wrong vocabulary" }, undefined, () => {}, {} as any));
+		assert.match(String(refused.error), new RegExp(`not ${bad}`), `${node} refuses ${bad}`);
+		const decided = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: good, reason: "the result is credible" }, undefined, () => {}, {} as any));
+		assert.equal(decided.error, undefined, JSON.stringify(decided));
+		assert.equal(decided.state.currentNode, nextNode, `${node} ${good} advances to ${nextNode}`);
+		store.close();
+	}
+});
+
+test("a repair beyond the fix cap parks the run instead of dispatching", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-cap-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const graphTool = await tool(dir);
+	// The second fix iteration is the last one, so a third repair may not be dispatched.
+	const { runId, operationId } = seed(store, dbPath, "build", "review", [{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] }], { fixIteration: 2 });
+	settle(store, runId, operationId, "Still wrong.\n\nVERDICT: FAIL");
+	const decided = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", verdict: "FAIL", reason: "the defects are real", payload: { feedback: "Fix alpha again." } }, undefined, () => {}, {} as any));
+	assert.equal(decided.error, undefined, JSON.stringify(decided));
+	assert.equal(decided.state.status, "blocked", "the cap parks the run instead of repairing it");
+	assert.equal(store.operations(runId).filter((operation) => operation.node === "implement" && operation.fix_iteration === 3).length, 0, "no repair operation is created past the cap");
+	store.close();
+});
+
+test("a rejected report still takes the rejection path", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-rejected-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const graphTool = await tool(dir);
+	const { runId, operationId } = seed(store, dbPath, "build", "review", [{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] }]);
+	settle(store, runId, operationId, "I could not read the tree.\n\nVERDICT: FAIL");
+	const rejected = parsed(await graphTool.execute("decide", { op: "decide", runId, operationId, decision: "rejected", reason: "the report is unusable" }, undefined, () => {}, {} as any));
+	assert.equal(rejected.error, undefined, JSON.stringify(rejected));
+	assert.equal(rejected.state.status, "awaiting_user");
+	assert.equal(store.operations(runId).filter((operation) => operation.node === "implement" && operation.fix_iteration === 1).length, 0, "rejection repairs nothing");
+	store.close();
+});
+
+test("a stranded accepted decision is corrected once through op=correct", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-legacy-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const graphTool = await tool(dir);
+	const { runId, operationId } = seed(store, dbPath, "build", "review", [
+		{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] },
+		{ id: "beta", task: "Change beta", ownedPaths: ["beta.txt"] },
+	]);
+	const settled = settle(store, runId, operationId, "Two defects found.\n\nVERDICT: FAIL");
+	// The historical row: accepted with no verdict, operation completed, run blocked, no successor.
+	const db = new Database(dbPath);
+	db.query("INSERT INTO runtime_decisions(attempt_key,candidate_id,decision,verdict,reason,payload_json,decided_at) VALUES (?,?,?,?,?,?,?)")
+		.run(settled.attemptKey, settled.candidateId, "accepted", null, "looks good", null, "2026-01-01T00:01:00.000Z");
+	db.query("UPDATE operations SET status='completed', finished_at=? WHERE id=?").run("2026-01-01T00:01:00.000Z", operationId);
+	db.query("UPDATE state SET status='blocked',updated_at=? WHERE run_id=?").run("2026-01-01T00:01:00.000Z", runId);
+	db.query("UPDATE runs SET status='blocked',updated_at=? WHERE id=?").run("2026-01-01T00:01:00.000Z", runId);
+	db.close();
+
+	// The guidance is where a supervisor looks: the status rendering and the next-action lookup.
+	const status = String((await graphTool.execute("status", { op: "status", runId }, undefined, () => {}, {} as any)).content[0].text);
+	assert.match(status, /stranded: [\s\S]*op=correct runId=/);
+	const next = parsed(await graphTool.execute("next", { op: "next", runId }, undefined, () => {}, {} as any));
+	assert.equal((next.correction as { op: string }).op, "correct");
+	assert.equal((next.correction as { candidateId: string }).candidateId, settled.candidateId);
+
+	const corrected = parsed(await graphTool.execute("correct", { op: "correct", runId, operationId, candidateId: settled.candidateId, verdict: "FAIL", reason: "the report's own verdict line is FAIL" }, undefined, () => {}, {} as any));
+	assert.equal(corrected.error, undefined, JSON.stringify(corrected));
+	assert.equal(corrected.correction.verdict, "FAIL");
+	assert.equal(corrected.state.status, "active");
+	assert.equal(corrected.state.currentNode, "implement");
+	assert.equal(corrected.state.fixIteration, 1);
+	store.close();
+
+	const reopened = new GraphStore({ dbPath });
+	const original = reopened.runtimeAttemptByOperation(operationId)!.decision!;
+	assert.equal(original.decision, "accepted");
+	assert.equal(original.verdict, null, "the original decision is preserved, not rewritten");
+	assert.equal(reopened.operations(runId).filter((operation) => operation.node === "implement" && operation.fix_iteration === 1).length, 2, "exactly one successor round");
+	const corrections = reopened.events(runId, 100).filter((event) => event.type === "runtime_decision_corrected");
+	assert.equal(corrections.length, 1, "the correction is in the audit history");
+
+	const again = parsed(await graphTool.execute("correct", { op: "correct", runId, operationId, candidateId: settled.candidateId, verdict: "PASS", reason: "second opinion" }, undefined, () => {}, {} as any));
+	assert.match(String(again.error), /correction refused/);
+	assert.equal(reopened.operations(runId).filter((operation) => operation.node === "implement" && operation.fix_iteration === 1).length, 2, "a refused correction mutates nothing");
+
+	reopened.close();
+	const cancelled = new GraphStore({ dbPath });
+	const cancelDb = new Database(dbPath);
+	cancelDb.query("UPDATE state SET status='cancelled' WHERE run_id=?").run(runId);
+	cancelDb.query("UPDATE runs SET status='cancelled' WHERE id=?").run(runId);
+	cancelDb.close();
+	assert.throws(() => cancelled.correctRuntimeDecision({ runId, operationId, candidateId: settled.candidateId, verdict: "FAIL", reason: "cancelled run" }), /the run is cancelled/);
+	cancelled.close();
+});
+
+test("the worker prompt asks for exactly the verdicts the tool accepts", () => {
+	// Two tables drive one contract: the prompt the worker answers and the decision the tool validates.
+	const driver = new URL("./support/verdict-vocabulary-driver.py", import.meta.url).pathname;
+	const run = spawnSync("python3", [driver], { cwd: process.cwd(), encoding: "utf8", timeout: 60_000 });
+	assert.equal(run.status, 0, run.stderr);
+	assert.deepEqual(JSON.parse(run.stdout), VERDICT_VOCABULARY, "scripts/delegate_core.py drifted from graph-core.ts:VERDICT_VOCABULARY");
+});
+
+test("a v14 store gains the correction table and keeps its rows byte-for-byte", () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-v14-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const state = store.initRun("seeded-v14", "build", "Migrate a v14 store", POLICY);
+	const seededOperationId = store.operations(state.runId)[0]!.id;
+	store.close();
+	const seeded = new Database(dbPath);
+	seeded.exec("DROP TRIGGER runtime_decision_corrections_immutable; DROP TRIGGER runtime_decision_corrections_delete; DROP INDEX runtime_decision_corrections_attempt; DROP TABLE runtime_decision_corrections");
+	seeded.exec("DELETE FROM schema_version; INSERT INTO schema_version(version) VALUES (14)");
+	const before = (["runs", "operations", "events"] as const).map((table) => seeded.query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY rowid`).all());
+	seeded.close();
+
+	const migrated = new GraphStore({ dbPath });
+	assert.equal(migrated.getRun(state.runId).story, "seeded-v14");
+	migrated.close();
+	const db = new Database(dbPath, { readonly: true });
+	assert.equal(db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_version").get()?.version, 15);
+	assert.deepEqual((["runs", "operations", "events"] as const).map((table) => db.query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY rowid`).all()), before, "v15 rewrites nothing it did not add");
+	assert.ok(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_decision_corrections'").get(), "the correction table exists after the migration");
+	db.close();
+
+	const writable = new Database(dbPath);
+	writable.query("INSERT INTO runtime_decision_corrections(run_id,operation_id,attempt_key,candidate_id,original_decision,verdict,reason,created_at) VALUES (?,?,?,?,?,?,?,?)")
+		.run(state.runId, seededOperationId, "attempt-seeded", "candidate-seeded", "accepted", "FAIL", "seeded", "2026-01-01T00:00:00.000Z");
+	assert.throws(() => writable.query("UPDATE runtime_decision_corrections SET verdict='PASS' WHERE attempt_key='attempt-seeded'").run(), /immutable/, "a correction is append-only");
+	writable.close();
+});
+
+test("a decision that already carries a verdict cannot be corrected", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-decided-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	const { runId, operationId } = seed(store, dbPath, "build", "review", [{ id: "alpha", task: "Change alpha", ownedPaths: ["alpha.txt"] }]);
+	const settled = settle(store, runId, operationId, "Fine.\n\nVERDICT: PASS");
+	store.decideRuntimeCandidate({ attemptKey: settled.attemptKey, decision: "accepted", reason: "credible", verdict: "PASS" });
+	assert.throws(() => store.correctRuntimeDecision({ runId, operationId, candidateId: settled.candidateId, verdict: "FAIL", reason: "late change of mind" }), /not blocked|already carries a verdict/);
+	assert.equal(store.operations(runId).filter((operation) => operation.node === "implement" && operation.fix_iteration === 1).length, 0);
+	store.close();
+});

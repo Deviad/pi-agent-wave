@@ -38,6 +38,64 @@ export const OPERATIONS_GRAPH: GraphDefinition = {
 	],
 };
 
+/**
+ * The only definition of which node accepts which verdict. The worker prompt asks for one of these
+ * values, `decideRuntimeCandidate` validates a decision against them, and `decideTransition` routes
+ * on the same strings. A node absent from this table takes no verdict at all, so nothing may demand
+ * one there; `scripts/delegate_core.py:RUNTIME_VERDICT_NODES` mirrors this table for the worker
+ * prompt and must change with it.
+ */
+export const VERDICT_VOCABULARY: Readonly<Record<string, readonly string[]>> = {
+	review: ["PASS", "FAIL"],
+	test: ["GREEN", "NOT_OK"],
+	audit: ["PASS", "FAIL"],
+	source_search: ["DONE", "BLOCKED"],
+};
+
+/** The verdicts `node` accepts, or `null` when the node takes none. */
+export function verdictChoices(node: string): readonly string[] | null {
+	return VERDICT_VOCABULARY[node] ?? null;
+}
+
+const VERDICT_EFFECTS: Readonly<Record<string, string>> = {
+	"review:PASS": "Accept this report as a pass; the build advances to test.",
+	"review:FAIL": "Accept this report as credible findings; the defects return to implement as one more fix iteration, carrying them as payload.feedback, and the fix-iteration cap still applies.",
+	"test:GREEN": "Accept this result; the build advances to audit.",
+	"test:NOT_OK": "Accept this result as defects; a new implementation round starts with fix_iteration reset, and the round cap still applies.",
+	"audit:PASS": "Accept this evidence audit; the run terminates.",
+	"audit:FAIL": "Accept this audit as a failure; the audit node has no repair edge, so the run parks for an operator.",
+	"source_search:DONE": "Accept this search; it advances to synthesis.",
+	"source_search:BLOCKED": "Accept this search as blocked; the run parks for an operator.",
+};
+
+/** One accepted verdict and what accepting it does, addressed to the supervisor that must choose. */
+export interface VerdictChoice {
+	readonly verdict: string;
+	readonly effect: string;
+}
+
+/**
+ * The choices and the exact call that records one, so a refusal and the collect brief can never
+ * disagree about what the supervisor is being asked to send. `null` for a node that takes none.
+ */
+export interface VerdictGuidance {
+	readonly node: string;
+	readonly choices: readonly VerdictChoice[];
+	readonly rejection: string;
+	readonly acceptedCall: string;
+}
+
+export function verdictGuidance(node: string, runId: string, operationId: string): VerdictGuidance | null {
+	const choices = verdictChoices(node);
+	if (!choices) return null;
+	return {
+		node,
+		choices: choices.map((verdict) => ({ verdict, effect: VERDICT_EFFECTS[`${node}:${verdict}`] ?? "Accept this report." })),
+		rejection: "Reject this report as unusable: it is recorded as a rejected candidate, nothing is repaired, and the run parks for the operator.",
+		acceptedCall: `op=decide runId=${runId} operationId=${operationId} decision=accepted verdict=<${choices.join("|")}> reason="<why the report is accepted>"`,
+	};
+}
+
 /** Returns the immutable graph definition stored with each run. */
 export function graphDefinition(kind: GraphKind): GraphDefinition {
 	if (kind === "build") return BUILD_GRAPH;

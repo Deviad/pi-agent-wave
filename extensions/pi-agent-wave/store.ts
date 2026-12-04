@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { decideTransition, graphDefinition } from "./graph-core.ts";
+import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
 import { classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
 import { parseAcpAgent, parseAcpxState, type AcpAgent, type AcpxState } from "./lib/acpx-types.ts";
 import { headlessPresentationIdentity, herdrPresentationIdentity, parseWorkerTransportKind, type WorkerPresentationIdentity, type WorkerTransportKind } from "./lib/worker-transport.ts";
@@ -13,7 +13,7 @@ import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { parseRunInputs } from "./lib/run-inputs.ts";
 import { RuntimeIntegration, type IntegrationStatus } from "./lib/runtime-integration.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
-import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
+import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import type {
 	EventRow,
 	FrozenPolicy,
@@ -56,7 +56,7 @@ export const DEFAULT_DB_PATH = join(DEFAULT_GRAPH_HOME, "delegate-graph.db");
  * and `migrate()` refuses a build whose migrations stop short of it, so forgetting to bump it is a
  * loud failure instead of a store that silently reports an older version.
  */
-export const CURRENT_SCHEMA_VERSION = 14;
+export const CURRENT_SCHEMA_VERSION = 15;
 
 export interface StoreOptions {
 	dbPath?: string;
@@ -179,6 +179,30 @@ interface RuntimeDecisionRow {
 
 export interface RuntimeDecisionResult {
 	readonly attempt: RuntimeAttempt;
+	readonly state: RunState;
+	readonly operation: OperationRow;
+}
+
+/** A correction is only ever aimed at the stranded shape described in specification.md §3.3b. */
+export interface RuntimeDecisionCorrectionInput {
+	readonly runId: string;
+	readonly operationId: string;
+	readonly candidateId: string;
+	readonly verdict: string;
+	readonly reason: string;
+}
+
+export interface RuntimeDecisionCorrection {
+	readonly attemptKey: string;
+	readonly candidateId: string;
+	readonly originalDecision: RuntimeDecisionKind;
+	readonly verdict: string;
+	readonly reason: string;
+	readonly createdAt: string;
+}
+
+export interface RuntimeDecisionCorrectionResult {
+	readonly correction: RuntimeDecisionCorrection;
 	readonly state: RunState;
 	readonly operation: OperationRow;
 }
@@ -440,6 +464,7 @@ export class GraphStore {
 		this.migrateToV12();
 		this.migrateToV13();
 		this.migrateToV14();
+		this.migrateToV15();
 		if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) {
 			throw new Error(`store migrated to schema v${this.schemaVersion()}, but this build expects v${CURRENT_SCHEMA_VERSION}`);
 		}
@@ -911,6 +936,35 @@ export class GraphStore {
 			this.ensureColumn("runs", "inputs_json", "TEXT NOT NULL DEFAULT '[]'");
 			this.ensureColumn("runs", "dispatch_workspace_root", "TEXT");
 			this.db.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (14)");
+		});
+	}
+
+	/** v15 appends a corrected decision beside the original; the original row is never rewritten. */
+	private migrateToV15(): void {
+		if (this.schemaVersion() >= 15) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 15) return;
+			this.db.exec(`
+				CREATE TABLE IF NOT EXISTS runtime_decision_corrections (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+					operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+					attempt_key TEXT NOT NULL,
+					candidate_id TEXT NOT NULL,
+					original_decision TEXT NOT NULL CHECK(original_decision IN ('accepted','rejected')),
+					verdict TEXT NOT NULL,
+					reason TEXT NOT NULL,
+					created_at TEXT NOT NULL
+				);
+				CREATE UNIQUE INDEX IF NOT EXISTS runtime_decision_corrections_attempt ON runtime_decision_corrections(attempt_key);
+				CREATE TRIGGER IF NOT EXISTS runtime_decision_corrections_immutable
+				BEFORE UPDATE ON runtime_decision_corrections
+				BEGIN SELECT RAISE(ABORT, 'runtime_decision_corrections are immutable'); END;
+				CREATE TRIGGER IF NOT EXISTS runtime_decision_corrections_delete
+				BEFORE DELETE ON runtime_decision_corrections
+				BEGIN SELECT RAISE(ABORT, 'runtime_decision_corrections are immutable'); END;
+			`);
+			this.db.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (15)");
 		});
 	}
 
@@ -1583,6 +1637,7 @@ export class GraphStore {
 			const operation = this.getOperation(attempt.operationId);
 			if (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration) throw new Error("operation is stale for current graph state");
 			if (operation.status !== "running") throw new Error(`cannot decide operation from ${operation.status}`);
+			this.assertDecisionVerdict(run.id, operation, decision, verdict);
 			let integrationId: string | null = null;
 			if (decision === "accepted" && (attempt.candidate.kind === "coding" || attempt.candidate.kind === "operational")) {
 				const manifestReference = attempt.observation?.manifest ?? null;
@@ -1612,6 +1667,68 @@ export class GraphStore {
 			}
 			this.completeOperation(state, operation, { verdict: verdict ?? undefined, payload: input.payload, agentName: undefined, settlingWhileParked: false });
 			return result();
+		});
+	}
+
+	/**
+	 * A verdict is checked before the decision row, the operation status or the graph advance are
+	 * written, so a malformed call is inert: the caller can retype it and nothing has to be undone.
+	 * Rejection never needs a verdict because it judges the report, not the implementation, and a
+	 * node outside the vocabulary requires none at all.
+	 */
+	private assertDecisionVerdict(runId: string, operation: OperationRow, decision: RuntimeDecisionKind, verdict: string | null): void {
+		const guidance = verdictGuidance(operation.node, runId, operation.id);
+		if (!guidance) return;
+		const accepted = guidance.choices.map((choice) => `${choice.verdict}: ${choice.effect}`).join(" ");
+		if (verdict && !guidance.choices.some((choice) => choice.verdict === verdict)) {
+			throw new Error(`runtime decision refused: ${operation.node} takes ${guidance.choices.map((choice) => choice.verdict).join("|")}, not ${verdict}. Nothing was recorded. ${guidance.acceptedCall}. ${accepted}`);
+		}
+		if (decision === "accepted" && !verdict) {
+			throw new Error(`runtime decision requires a verdict at ${operation.node}: accepted takes ${guidance.choices.map((choice) => choice.verdict).join("|")}. Nothing was recorded. ${guidance.acceptedCall}. ${accepted} ${guidance.rejection}`);
+		}
+	}
+
+	/**
+	 * Repairs one shape and only that shape: a run blocked by an accepted decision that carried no
+	 * verdict, where the operation is already completed and no successor exists. It appends a
+	 * correction beside the original decision and advances through the ordinary transition, so the
+	 * fix cap, the round cap and successor creation behave exactly as they do on a first decision.
+	 */
+	correctRuntimeDecision(input: RuntimeDecisionCorrectionInput): RuntimeDecisionCorrectionResult {
+		return this.transaction(() => {
+			const reason = input.reason.trim();
+			if (!reason) throw new Error("runtime decision correction requires a reason");
+			const verdict = input.verdict.trim().toUpperCase();
+			if (!verdict) throw new Error("runtime decision correction requires a verdict");
+			const run = this.getRun(input.runId);
+			if (run.status === "cancelled") throw new Error("runtime decision correction refused: the run is cancelled");
+			if (run.status !== "blocked") throw new Error(`runtime decision correction refused: the run is ${run.status}, not blocked`);
+			const state = this.getState(run.id);
+			const operation = this.getOperation(input.operationId);
+			if (operation.run_id !== run.id) throw new Error(`runtime decision correction refused: operation ${operation.id} does not belong to run ${run.id}`);
+			if (operation.status !== "completed") throw new Error(`runtime decision correction refused: the operation is ${operation.status}, not completed`);
+			if (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration) throw new Error("runtime decision correction refused: the operation is not the run's current operation");
+			const attempt = this.runtimeAttemptByOperation(operation.id);
+			if (!attempt || !attempt.decision) throw new Error("runtime decision correction refused: the operation has no recorded decision");
+			if (attempt.decision.decision !== "accepted") throw new Error("runtime decision correction refused: only an accepted decision can be corrected");
+			if (attempt.decision.verdict !== null) throw new Error("runtime decision correction refused: the decision already carries a verdict");
+			if (attempt.candidateId !== input.candidateId) throw new Error(`runtime decision correction refused: candidate ${input.candidateId} does not match the decided candidate ${attempt.candidateId ?? "none"}`);
+			const guidance = verdictGuidance(operation.node, run.id, operation.id);
+			if (!guidance) throw new Error(`runtime decision correction refused: ${operation.node} takes no verdict`);
+			if (!guidance.choices.some((choice) => choice.verdict === verdict)) throw new Error(`runtime decision correction refused: ${operation.node} takes ${guidance.choices.map((choice) => choice.verdict).join("|")}, not ${verdict}`);
+			const corrected = this.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM runtime_decision_corrections WHERE attempt_key=?").get(attempt.attemptKey)?.n ?? 0;
+			if (corrected > 0) throw new Error("runtime decision correction refused: this decision was already corrected");
+			// A successor means the decision did reach the graph after all, so this is not the stranded
+			// shape and the ordinary transitions own it.
+			const successors = this.db.query<{ n: number }, [string, number, number, number]>("SELECT COUNT(*) AS n FROM operations WHERE run_id=? AND (round > ? OR (round = ? AND fix_iteration > ?))").get(run.id, operation.round, operation.round, operation.fix_iteration)?.n ?? 0;
+			if (successors > 0) throw new Error("runtime decision correction refused: the run already has a successor operation");
+			const transition = decideTransition({ ...state, verdict, allComplete: true });
+			if (transition.kind === "blocked" && /cap reached/.test(transition.reason)) throw new Error(`runtime decision correction refused: ${transition.reason}`);
+			const now = this.iso();
+			this.db.query("INSERT INTO runtime_decision_corrections(run_id,operation_id,attempt_key,candidate_id,original_decision,verdict,reason,created_at) VALUES (?,?,?,?,?,?,?,?)").run(run.id, operation.id, attempt.attemptKey, input.candidateId, "accepted", verdict, reason, now);
+			this.event({ runId: run.id, operationId: operation.id, agentId: attempt.agentId ?? undefined, type: "runtime_decision_corrected", node: operation.node, payload: { attemptKey: attempt.attemptKey, candidateId: input.candidateId, originalDecision: "accepted", verdict, reason, correctedAt: now } });
+			const advanced = this.completeOperation(state, operation, { verdict, payload: undefined, agentName: undefined, settlingWhileParked: false });
+			return { correction: { attemptKey: attempt.attemptKey, candidateId: input.candidateId, originalDecision: "accepted", verdict, reason, createdAt: now }, state: advanced.state, operation: advanced.operation };
 		});
 	}
 

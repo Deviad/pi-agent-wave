@@ -2,8 +2,38 @@ import { createHash } from "node:crypto";
 import type { GraphStore } from "./store.ts";
 import { modelPolicyLabel } from "./herdr.ts";
 import { ORPHAN_RECOVERY, readProcessTable, runLiveness } from "./lib/liveness.ts";
+import { verdictGuidance } from "./graph-core.ts";
 
 const TASK_PREVIEW_CHARS = 120;
+
+/**
+ * The op=correct call for a run blocked on an accepted decision that carried no verdict, or null. This is the
+ * only stranded shape `correctRuntimeDecision` accepts: the operation is completed, nothing follows it, and the
+ * supervisor is offered the verdicts its node takes instead of being sent back to op=decide, which cannot move a
+ * completed operation. It appears wherever a supervisor looks for the next action: the collect brief, op=status
+ * and op=next.
+ */
+export function strandedCorrectionCall(store: GraphStore, runId: string): Record<string, unknown> | null {
+	const state = store.getState(runId);
+	if (state.status !== "blocked") return null;
+	const current = store.operations(runId, true);
+	if (current.length !== 1) return null;
+	const operation = current[0]!;
+	if (operation.status !== "completed") return null;
+	const attempt = store.runtimeAttemptByOperation(operation.id);
+	if (!attempt || attempt.decision?.decision !== "accepted" || attempt.decision.verdict !== null) return null;
+	const guidance = verdictGuidance(operation.node, runId, operation.id);
+	if (!guidance) return null;
+	return {
+		op: "correct",
+		runId,
+		operationId: operation.id,
+		candidateId: attempt.candidateId,
+		verdict: `<${guidance.choices.map((choice) => choice.verdict).join("|")}>`,
+		reason: "<why the recorded report supports this verdict>",
+		note: "This run is blocked on an accepted decision that carried no verdict, so no operation can advance it. Send op=correct with the candidate id above: the original decision stays in the audit history, the correction is recorded beside it, and the graph advances exactly once.",
+	};
+}
 
 /** A fixed-size stand-in for a task: its SHA-256 over the stored UTF-8 text, its size, and a one-line preview. */
 export function taskSummary(task: string | null | undefined): string {
@@ -109,6 +139,10 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		const operation = store.getOperation(options.taskOf);
 		if (operation.run_id !== runId) throw new Error(`operation ${options.taskOf} does not belong to run ${runId}`);
 		lines.push("", `task ${operation.id} sha256=${createHash("sha256").update(operation.task).digest("hex")}:`, operation.task);
+	}
+	const correction = strandedCorrectionCall(store, runId);
+	if (correction) {
+		lines.push("", `stranded: ${correction.note}`, `op=correct runId=${runId} operationId=${correction.operationId} candidateId=${correction.candidateId} verdict=${correction.verdict} reason="${correction.reason}"`);
 	}
 	return lines.join("\n");
 }

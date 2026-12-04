@@ -526,6 +526,17 @@ source capture and retention, then `store.ts:initRun` records the retained refer
 initialization cwd. `store.ts:runInputs` parses references on read; `workerRuntimeLedger` projects
 input metadata without source provenance. The operator ledger and status retain source paths.
 
+### 2.12c v15 — corrected runtime decisions
+
+`store.ts:migrateToV15` creates `runtime_decision_corrections(id INTEGER PRIMARY KEY AUTOINCREMENT,
+run_id, operation_id, attempt_key, candidate_id, original_decision, verdict, reason, created_at)` with
+a unique index on `attempt_key` and `BEFORE UPDATE` / `BEFORE DELETE` triggers that refuse
+(`runtime_decision_corrections are immutable`), exactly like `runtime_decisions`. The original
+decision row is never updated: a correction is a second row that names the first through
+`attempt_key` and `candidate_id`, so the audit history carries both and a later reader can tell which
+verdict the supervisor originally recorded and which one the operator supplied afterwards. Additive
+only; no earlier row is rewritten.
+
 ### 2.13 Single-writer, transaction and retention rules
 
 - Every state change is inside `BEGIN IMMEDIATE` (`store.ts:transaction`, migration bodies,
@@ -596,6 +607,20 @@ false it returns `stay` on `join:<currentNode>`. Otherwise it uppercases the ver
 There is no positive-verdict-from-exit-code rule anywhere: verdicts come from the answer and are
 uppercased for comparison.
 
+### 3.2a One verdict vocabulary
+
+`graph-core.ts:VERDICT_VOCABULARY` is the only definition of which node accepts which verdict:
+`review` `PASS|FAIL`, `test` `GREEN|NOT_OK`, `audit` `PASS|FAIL`, `source_search` `DONE|BLOCKED`.
+`graph-core.ts:verdictChoices(node)` returns that list or `null`. `index.ts` reads it to build the
+worker prompt (`VERDICT_NODES`) and the decision brief, and `store.ts` reads it to validate a
+decision, so the three can no longer disagree. `scripts/delegate_core.py:RUNTIME_VERDICT_NODES` is
+the Python mirror of the same four entries and must be changed with the table.
+
+A node absent from the table takes no verdict. `thinker_synthesize` on the operations graph is the
+one deliberate case: `decideTransition` advances it only on `DONE`, the supervisor supplies that
+value, and the worker prompt asks no `VERDICT` line of a thinker — so the store does not demand a
+verdict there and a decision at such a node is never refused for lacking one.
+
 ### 3.3 The scheduler in the store
 
 `store.ts:next(runId)` returns `operations(runId, currentOnly = true)` — the operations of the
@@ -640,6 +665,59 @@ A collected settlement rejection with no candidate is a failed attempt, not a ru
 The only remaining `record` transition is cancellation: `store.ts:record` refuses any status other
 than `cancelled` with `unsupported record status <status>: runtime attempts settle through collect
 and advance through decide`.
+
+### 3.3a A decision is validated before anything is written
+
+`store.ts:decideRuntimeCandidate` validates the verdict inside its transaction and before the
+`runtime_decisions` insert, the operation status update and any graph advance:
+
+- An **accepted** decision at a node in `VERDICT_VOCABULARY` must carry a non-blank verdict that is
+  one of the node's choices. Missing, blank or foreign values are refused (for example `GREEN` at
+  `review`), and the refusal names the choices and the exact call that corrects it: `op=decide
+  runId=… operationId=… decision=accepted verdict=<one of …> reason="…"`.
+- A **rejected** decision is never required to carry a verdict: rejection judges the report, not the
+  implementation, and it parks the run with the candidate retained.
+- A node outside the table requires no verdict, so the operations `thinker_synthesize` decision that
+  the supervisor supplies keeps working unchanged.
+
+Because the refusal is thrown inside the transaction, the decision row, the operation status, the
+run state and the successor count are all unchanged — a malformed call is inert rather than
+half-applied. Nothing reads the worker's process exit status as a verdict; a verdict either comes
+from the answer's `VERDICT` line or from the supervisor's explicit value.
+
+### 3.3b Correcting a stranded accepted decision
+
+The historical shape is: the run is `blocked`, its current operation is `completed`, the recorded
+decision is `accepted` with `verdict IS NULL`, and no successor operation exists — because
+`completeOperation` marks the operation completed before `decideTransition` discovers the missing
+verdict and blocks. Such a run cannot be finished by `op=resolve` (there is no blocked operation) and
+must not be finished by editing SQLite.
+
+`store.ts:correctRuntimeDecision({runId, operationId, candidateId, verdict, reason})` handles exactly
+that shape and nothing else. It requires a `blocked` run; an operation that is the run's current
+node/round/fix and is `completed`; an existing `accepted` decision with no verdict; a `candidateId`
+equal to the decision's candidate, so a correction cannot be aimed at a different candidate; at least
+one of the node's vocabulary values; no correction for that attempt yet; and no operation later than
+the corrected one. Anything else is refused with a reason naming the condition — terminal,
+cancelled, active, stale, already corrected, contradictory, or cap-blocked (a `review` `FAIL` at
+`fixIteration >= 2`, a `test` `NOT_OK` at `round >= 3`).
+
+On success it inserts the `runtime_decision_corrections` row, emits `runtime_decision_corrected`
+carrying the original decision, and advances through `completeOperation` with the supplied verdict,
+so the ordinary transition, successor creation and caps apply exactly once. The original decision
+stays byte-identical and the correction is appended beside it in the audit history. The public entry
+point is `op=correct` with `operationId`, `candidateId`, `verdict` and `reason`.
+
+### 3.3c What `op=collect` returns
+
+`index.ts:decisionBrief` builds the decide answer. The returned object leads with the choice — run
+id, operation id, node, the node's verdict choices, a one-line description by effect for each valid
+call, the repair instructions when the node can send work back, and only then the bounded retained
+answer and the settlement paths. Each choice is labelled by its effect rather than by its flag:
+accepted with `PASS` accepts the report and advances; accepted with `FAIL` accepts the report as
+credible findings and dispatches the repair with those findings as `payload.feedback`; rejected
+judges the report unusable and parks the run for the operator. The brief also states the `op=correct`
+call when the run is in the stranded shape of §3.3b.
 
 ### 3.4 Deadlines, deferral and parking
 
@@ -1184,6 +1262,34 @@ never refused by it because rollback is the recovery route out of the state. An 
 sibling is dead passes an override reason, which must be non-blank and is recorded on the row.
 
 ---
+
+### 5.10 Host verification reporting (`lib/host-checks.ts`)
+
+Wave reports and schedules host checks; it never repairs the consuming project's harness. The
+project keeps ownership of its checks and of its Git hook policy, and Wave records what happened so a
+supervisor can tell a broken fixture from a broken change.
+
+`recordHostCheckAttempt` takes, per attempt, the working-tree identity (revision plus a dirty flag),
+the command, the profile it ran under, its exit status (`null` when it could not start), the first
+setup error, and the run-specific log path. `classifyHostCheckAttempt` decides one of three
+outcomes and never conflates them:
+
+- `passed` — exit status 0 and no setup error.
+- `blocked` — a fixture or prerequisite failure prevented the assertions from running. This is not
+  green and it is not a semantic code failure, and no code repair may be derived from it.
+- `failed` — a real assertion failure, which is a code defect.
+
+`summarizeHostCheckRun` returns the attempts in order, the first failure (kept even when a later
+attempt passes), and, for a pass that follows a failure, the earlier attempt's sequence number and
+log path so the successful result links to the log instead of replacing it.
+
+`hostCheckRetry` permits one bounded retry and only when the previous attempt was `blocked` and the
+caller supplies a non-blank observation saying what changed. Without that observation the answer is
+“stop with the log”, which is the only instruction a supervisor may follow. `createHostCheckQueue`
+serializes checks that share one Docker daemon: a Git-hook check and a standalone run never overlap,
+and the queue starts no extra run while a hook holds the resource. Nothing in this module stops a
+hook, deletes a shared container, or changes a global Ryuk setting, and nothing in the graph core
+knows about Docker.
 
 ## 6. The live-view pipeline
 
