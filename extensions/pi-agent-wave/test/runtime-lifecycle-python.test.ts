@@ -85,7 +85,7 @@ def failing_close(r):
     calls.append('close')
     raise core.DelegateError('runtime configuration snapshot changed: settings.json')
 core.close_acpx_attempt = failing_close
-core.abort_acpx_attempt = lambda r, **k: (calls.append('abort') or [])
+core.abort_acpx_attempt = lambda *a, **k: (calls.append('abort') or [])
 core.verify_cleanup_absence = lambda run_dir, r, **k: (calls.append('cleanup') or (run_dir / 'cleanup-fixture-worker.json'))
 elsewhere = root / 'elsewhere'; elsewhere.mkdir(); os.chdir(elsewhere)
 audit = core.settle_runtime_attempt(private, resource)
@@ -137,7 +137,7 @@ Path(resource['worker_result']).write_text(json.dumps(worker_result))
 core.observe_presentation_identity = lambda r: {'presentationVerified': True, 'identityMatches': True, 'transport': 'headless', 'herdrVisible': False}
 core.close_acpx_attempt = lambda r: {'closed': True}
 core.verify_provider_links = lambda *a, **k: True
-core.abort_acpx_attempt = lambda r, **k: []
+core.abort_acpx_attempt = lambda *a, **k: []
 core.verify_cleanup_absence = lambda run_dir, r, **k: (run_dir / 'cleanup-fixture-worker.json')
 audit = core.settle_runtime_attempt(private, resource)
 evidence = json.loads(Path(audit['settlementEvidencePath']).read_text())
@@ -177,7 +177,7 @@ Path(resource['worker_result']).write_text(json.dumps(worker_result))
 core.observe_presentation_identity = lambda r: {'presentationVerified': True, 'identityMatches': True, 'transport': 'headless', 'herdrVisible': False}
 core.close_acpx_attempt = lambda r: {'closed': True, 'noSession': True}
 core.verify_provider_links = lambda *a, **k: True
-core.abort_acpx_attempt = lambda r, **k: []
+core.abort_acpx_attempt = lambda *a, **k: []
 core.verify_cleanup_absence = lambda run_dir, r, **k: (run_dir / 'cleanup-fixture-worker.json')
 audit = core.settle_runtime_attempt(private, resource)
 evidence = json.loads(Path(audit['settlementEvidencePath']).read_text())
@@ -295,7 +295,7 @@ def case(name, close_fails):
     core.observe_presentation_identity = lambda r: {'presentationVerified': True, 'identityMatches': True, 'transport': 'herdr', 'herdrVisible': True}
     core.close_acpx_attempt = lambda r: {'closed': True, 'noSession': True}
     core.release_agentfs_session = lambda r: []
-    core.abort_acpx_attempt = lambda r, **k: []
+    core.abort_acpx_attempt = lambda *a, **k: []
     audit = core.settle_runtime_attempt(private, resource)
     herdr = json.loads(herdr_state.read_text())
     evidence = audit.get('cleanupEvidencePath')

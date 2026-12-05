@@ -38,8 +38,9 @@ os.environ["DELEGATE_GRAPH_DB"] = str(root / "graph.db")
 
 base = root / "base"
 base.mkdir()
-private = root / "private"
-private.mkdir(mode=0o700)
+# The launcher's own location and name for a run directory: the collector removes nothing else.
+private = root / "runs" / "delegate-graph-herdr-failure-bundle-fixture"
+private.mkdir(mode=0o700, parents=True)
 os.chdir(base)
 
 model = "openai-codex/gpt-5.6-sol"
@@ -131,7 +132,7 @@ if "--with-post-settlement-failure" not in sys.argv:
     core.observe_presentation_identity = lambda r: {"presentationVerified": True, "identityMatches": True, "transport": "headless", "herdrVisible": False}
     core.close_acpx_attempt = lambda r: {"closed": True, "noSession": True}
     core.verify_provider_links = lambda *a, **k: True
-    core.abort_acpx_attempt = lambda r, **k: []
+    core.abort_acpx_attempt = lambda *a, **k: []
     core.verify_cleanup_absence = lambda run_dir, r, **k: (run_dir / "cleanup-fixture-worker.json")
 
 audit: dict[str, object] = {}

@@ -2,10 +2,11 @@ import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "../sqlite.ts";
 import { DEFAULT_DB_PATH, GraphStore } from "../store.ts";
+import { isOutsideTmpScratch, outsideTmpScratch, outsideTmpScratchUnavailable, removeOutsideTmpScratch } from "./support/outside-tmp-scratch.ts";
 
 const SCRIPTS = new URL("../scripts", import.meta.url).pathname;
 const roots: string[] = [];
@@ -18,7 +19,8 @@ afterEach(() => {
 			const point = line.split(" on ")[1]?.replace(/ \(.*$/, "");
 			if (point?.startsWith(`${root}/`)) spawnSync("umount", ["-f", point]);
 		}
-		rmSync(root, { recursive: true, force: true });
+		if (isOutsideTmpScratch(root)) removeOutsideTmpScratch(root);
+		else rmSync(root, { recursive: true, force: true });
 	}
 });
 
@@ -31,10 +33,11 @@ function scratch(prefix: string): string {
 /**
  * A scratch directory under `$HOME`. The sandbox passes every write through to `/tmp` and to the
  * per-user temp directory (where `os.tmpdir()` points on macOS), so a refusal is only observable for a
- * path outside both, which is where the real graph home lives.
+ * path outside both, which is where the real graph home lives. It is never the operator's real home:
+ * test/support/outside-tmp-scratch.ts creates it only under the HOME scripts/test-isolated.sh provides.
  */
 function homeScratch(prefix: string): string {
-	const root = realpathSync(mkdtempSync(join(homedir(), `.${prefix}`)));
+	const root = outsideTmpScratch(prefix);
 	roots.push(root);
 	return root;
 }
@@ -155,7 +158,9 @@ except core.DelegateError as error:
 	});
 });
 
-describe("the worker's grant over a run root under $HOME (real AgentFS)", () => {
+// Skipped, with the reason, where no scratch outside the temporary directories is available: these tests
+// never create anything in the operator's real home (test/support/outside-tmp-scratch.ts).
+describe("the worker's grant over a run root under $HOME (real AgentFS)", { skip: outsideTmpScratchUnavailable() ?? false }, () => {
 	/** A graph home laid out as in production, beside a workspace, all under a scratch directory in $HOME. */
 	function layout() {
 		const root = homeScratch("dg-run-root-");
@@ -168,7 +173,7 @@ describe("the worker's grant over a run root under $HOME (real AgentFS)", () => 
 		return { root, graphHome, own, sibling, workspace: join(root, "workspace") };
 	}
 
-	test("the launcher grants exactly its run directory, which contains none of the store's paths", () => {
+	test("the launcher grants exactly its attempt directory, which contains none of the store's paths", () => {
 		const { graphHome, own } = layout();
 		const prepared = python(`
 import os
@@ -186,7 +191,7 @@ task = own / 'task.md'; task.write_text('Offline fixture; never dispatched.')
 resource, _ = core.prepare_acpx_attempt(own, args, {'run_label': 'grant'}, 'fixture-worker', model, task, 'thinker_plan')
 print(Path(resource['worker_launcher']).read_text())`);
 		const allows = [...prepared.matchAll(/--allow (\S+)/g)].map((match) => match[1]!.replace(/^'|'$/g, ""));
-		assert.deepEqual(allows, [own]);
+		assert.deepEqual(allows, [join(own, "acpx", "fixture-worker")], "the grant is the attempt directory, so the run directory's state.json is outside it");
 		for (const protectedPath of [join(graphHome, "graph.db"), join(graphHome, "runtime-content"), join(graphHome, "evidence"), join(graphHome, "failures"), join(graphHome, "runs", "delegate-graph-herdr-sibling.def")]) {
 			assert.ok(!protectedPath.startsWith(`${own}/`), `${protectedPath} lies outside the grant`);
 		}
@@ -212,6 +217,27 @@ print(Path(resource['worker_launcher']).read_text())`);
 		assert.equal(readFileSync(join(graphHome, "graph.db"), "utf8"), "store");
 		assert.equal(readFileSync(join(sibling, "state.json"), "utf8"), "{\"sibling\":true}");
 		assert.equal(readFileSync(join(own, "acpx", "w", "worker-result.json"), "utf8"), "tampered");
+	});
+
+	test("under the attempt-directory grant the launcher's state.json refuses a worker's write and the result is still delivered", () => {
+		const { own, workspace } = layout();
+		const attempt = join(own, "acpx", "w");
+		const agentFsHome = join(attempt, "agentfs-home");
+		mkdirSync(agentFsHome, { recursive: true, mode: 0o700 });
+		const state = join(own, "state.json");
+		writeFileSync(state, "{\"resources\":[]}", { mode: 0o600 });
+		const script = [
+			`(printf tampered > '${state}' 2>/dev/null && echo 'OK state') || echo 'REFUSED state'`,
+			`(printf tampered > '${join(own, "state.json.new")}' 2>/dev/null && mv '${join(own, "state.json.new")}' '${state}' 2>/dev/null && echo 'OK replace') || echo 'REFUSED replace'`,
+			`(printf result > '${join(attempt, "worker-result.json")}' 2>/dev/null && echo 'OK result') || echo 'REFUSED result'`,
+		].join("; ");
+		const run = spawnSync("agentfs", ["run", "--session", `dg-state-${process.pid}`, "--no-default-allows", "--allow", attempt, "sh", "-c", script], { cwd: workspace, encoding: "utf8", env: { ...process.env, HOME: agentFsHome }, timeout: 120_000 });
+		assert.equal(run.status, 0, run.stderr);
+		assert.match(run.stdout, /REFUSED state/);
+		assert.match(run.stdout, /REFUSED replace/);
+		assert.match(run.stdout, /OK result/);
+		assert.equal(readFileSync(state, "utf8"), "{\"resources\":[]}", "the launcher's record is unchanged on the host");
+		assert.equal(readFileSync(join(attempt, "worker-result.json"), "utf8"), "result");
 	});
 
 	test("what a worker wrote into its run directory survives the worker being killed", async () => {

@@ -88,7 +88,7 @@ def abort_case(case: str) -> dict[str, object]:
         if case != "attempt-directory" and path.exists():
             shutil.rmtree(path)
     try:
-        failures = module.abort_acpx_attempt(owned, cancel_attempt=cancel, provider_verifier=verify, command_runner=command, tab_closer=close_tab, remove_tree=remove)
+        failures = module.abort_acpx_attempt(root, owned, cancel_attempt=cancel, provider_verifier=verify, command_runner=command, tab_closer=close_tab, remove_tree=remove)
         return {
             "case": case,
             "failures": failures,
@@ -135,7 +135,7 @@ def diagnostics_case() -> dict[str, object]:
         if path.exists():
             shutil.rmtree(path)
     try:
-        failures = module.abort_acpx_attempt(owned, cancel_attempt=cancel, provider_verifier=lambda _r: True, command_runner=lambda _a, **_k: subprocess.CompletedProcess([], 0, "", ""), tab_closer=lambda _r, _t: None, remove_tree=remove)
+        failures = module.abort_acpx_attempt(root, owned, cancel_attempt=cancel, provider_verifier=lambda _r: True, command_runner=lambda _a, **_k: subprocess.CompletedProcess([], 0, "", ""), tab_closer=lambda _r, _t: None, remove_tree=remove)
         bundles = sorted(root.glob("failure-*.json"))
         bundle = json.loads(bundles[0].read_text(encoding="utf-8")) if bundles else {}
         raw = bundles[0].read_text(encoding="utf-8") if bundles else ""
@@ -408,6 +408,7 @@ def absent_attempt_case() -> dict[str, object]:
     Path(str(owned["attempt_dir"])).rmdir()
     try:
         module.abort_acpx_attempt(
+            root,
             owned,
             cancel_attempt=lambda _r: {"cancelled": True, "structuredCancelled": True, "closed": True, "noSession": True},
             provider_verifier=lambda _r: True,

@@ -993,9 +993,12 @@ def prepare_acpx_attempt(
     config["attemptKey"] = plan["attemptKey"]
     write_private(config_path, json.dumps(config, indent=2, sort_keys=True) + "\n")
     launcher = attempt_dir / "launch-acpx.sh"
+    # The grant is the attempt directory, not the run directory: everything the worker writes on the host
+    # (its result, its capture, its private homes) is in there, and `state.json`, which the launcher reads
+    # back to stop, settle and clean up this attempt, stays out of the worker's reach.
     launcher_text = "#!/bin/sh\nexec " + " ".join([
         shlex.quote(agentfs_executable), "run", "--session", shlex.quote(session_name),
-        "--no-default-allows", "--allow", shlex.quote(str(run_dir)),
+        "--no-default-allows", "--allow", shlex.quote(str(attempt_dir)),
         shlex.quote(node_executable), "--experimental-strip-types", shlex.quote(str(ACPX_WORKER)),
     ]) + "\n"
     write_private(launcher, launcher_text)
@@ -1376,12 +1379,12 @@ def worker_process_present(resource: dict[str, Any]) -> bool | None:
     return any(marker in line for line in (table.stdout or "").splitlines() for marker in markers)
 
 
-def wait_for_settled_agent(run_dir: Path, resource: dict[str, Any]) -> None:
+def wait_for_settled_agent(run_dir: Path, resource: dict[str, Any], timeout_ms: int | None = None) -> None:
     agent_name = str(resource["agent"])
     if resource.get("execution") == "acpx-agentfs":
         result_path = Path(str(resource["worker_result"]))
         attempt_dir = Path(str(resource.get("attempt_dir", "")))
-        deadline = time.monotonic() + (int(WAIT_TIMEOUT_MS) / 1000)
+        deadline = time.monotonic() + ((int(WAIT_TIMEOUT_MS) if timeout_ms is None else timeout_ms) / 1000)
         next_liveness_probe = time.monotonic() + HERDR_LIVENESS_INTERVAL_S
         process_checks_from = time.monotonic() + WORKER_LAUNCH_GRACE_S
         while time.monotonic() < deadline and not result_path.exists():
@@ -1951,7 +1954,50 @@ def without_target_paths(text: str) -> str:
     return re.sub(r"(?:/[A-Za-z0-9._:@+~-]+){2,}", lambda match: Path(match.group(0)).name, text)
 
 
-def abort_acpx_attempt(resource: dict[str, Any], cancel_attempt: Any = run_structured_cancel, provider_verifier: Any = verify_provider_links, command_runner: Any = run, tab_closer: Any = close_created_tab, remove_tree: Any = None) -> list[str]:
+def owned_cleanup_directories(run_dir: Path, resource: dict[str, Any]) -> tuple[list[Path], list[str]]:
+    """The attempt directories cleanup may remove, and a refusal for every recorded one it may not.
+
+    `state.json` lives in the run directory, which the worker's sandbox may write, so the paths a resource
+    records are claims, not authority. The run directory is the authority: the supervisor names it and
+    `require_run_dir` validated it. A recorded directory is removed only when it lies strictly inside that
+    run directory by real path and is not itself a symbolic link; anything else is refused and reported,
+    never removed. Settled and aborted cleanup both remove through here and nowhere else.
+    """
+    root = Path(os.path.realpath(run_dir))
+    targets: list[Path] = []
+    refusals: list[str] = []
+    for field in ("attempt_dir", "acpx_home"):
+        raw = resource.get(field)
+        if raw is None or raw == "":
+            continue
+        candidate = Path(str(raw))
+        if not isinstance(raw, str) or "\0" in raw or not candidate.is_absolute() or candidate.name in ("", ".", ".."):
+            refusals.append(f"refusing to remove {field}: {raw!r} is not an attempt directory path")
+            continue
+        if os.path.islink(candidate):
+            refusals.append(f"refusing to remove {field}: {candidate} is a symbolic link")
+            continue
+        real = Path(os.path.realpath(candidate.parent)) / candidate.name
+        if root not in real.parents:
+            refusals.append(f"refusing to remove {field}: {candidate} is not inside the run directory {root}")
+            continue
+        if real not in targets:
+            targets.append(real)
+    return targets, refusals
+
+
+def remove_owned_directories(run_dir: Path, resource: dict[str, Any], remove_tree: Any = None) -> tuple[list[Path], list[str]]:
+    """Removes the attempt's directories inside `run_dir`; returns what it targeted and what it refused."""
+    targets, refusals = owned_cleanup_directories(run_dir, resource)
+    for target in targets:
+        if remove_tree is None:
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            remove_tree(target)
+    return targets, refusals
+
+
+def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: Any = run_structured_cancel, provider_verifier: Any = verify_provider_links, command_runner: Any = run, tab_closer: Any = close_created_tab, remove_tree: Any = None) -> list[str]:
     failures: list[str] = []
     write_failure_diagnostics(resource, "attempt aborted before cleanup")
     failures.extend(stop_host_services(resource))
@@ -1981,16 +2027,12 @@ def abort_acpx_attempt(resource: dict[str, Any], cancel_attempt: Any = run_struc
         if released.returncode != 0:
             failures.append(f"Herdr agent release failed: {released.stderr.strip()}")
         try:
-            tab_closer(Path(str(resource["run_dir"])), str(resource["tab"]))
+            tab_closer(run_dir, str(resource["tab"]))
         except Exception as error:
             failures.append(f"Herdr tab release failed: {error}")
-    for owned_directory in [Path(str(resource["attempt_dir"])), Path(str(resource["acpx_home"]))]:
-        if remove_tree is None:
-            shutil.rmtree(owned_directory, ignore_errors=True)
-        else:
-            remove_tree(owned_directory)
-        if owned_directory.exists():
-            failures.append(f"owned directory still exists: {owned_directory}")
+    removed, refusals = remove_owned_directories(run_dir, resource, remove_tree)
+    failures.extend(refusals)
+    failures.extend(f"owned directory still exists: {owned_directory}" for owned_directory in removed if owned_directory.exists())
     return failures
 
 
@@ -2124,7 +2166,9 @@ def command_wait(args: argparse.Namespace) -> None:
         require_worker_runtime()
     run_dir = require_run_dir(args.run_dir)
     resource = owned_resource(run_dir, args.agent_name)
-    print(json.dumps(settle_runtime_attempt(run_dir, resource), sort_keys=True))
+    if args.timeout_ms is not None and args.timeout_ms <= 0:
+        raise DelegateError("wait --timeout-ms must be a positive number of milliseconds")
+    print(json.dumps(settle_runtime_attempt(run_dir, resource, args.timeout_ms), sort_keys=True))
 
 
 def retain_incomplete_capture(run_dir: Path, resource: dict[str, Any], evidence_path: Path) -> Path | None:
@@ -2194,7 +2238,7 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
     return config
 
 
-def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any]) -> dict[str, Any]:
+def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout_ms: int | None = None) -> dict[str, Any]:
     """Retain the worker's answer and audited changes first; close, verify and clean up afterwards.
 
     Content retention is the essential commit: a session-close, provider-boundary or cleanup failure
@@ -2202,9 +2246,9 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any]) -> dict[str,
     post-settlement failure instead of discarding the attempt.
     """
     try:
-        wait_for_settled_agent(run_dir, resource)
+        wait_for_settled_agent(run_dir, resource, wait_timeout_ms)
     except DelegateError as error:
-        cleanup_failures = abort_acpx_attempt(resource)
+        cleanup_failures = abort_acpx_attempt(run_dir, resource)
         if cleanup_failures:
             error = DelegateError(f"{error}\n" + "\n".join(cleanup_failures))
         raise error
@@ -2226,7 +2270,7 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any]) -> dict[str,
             if settled.returncode != 0 or parse_json_action(settled.stdout, "runtime_settled") is None:
                 raise DelegateError(f"runtime settlement failed: {redact_failure_text(settled.stderr[-FAILURE_DIAGNOSTIC_STDERR_BYTES:]) or settled.returncode}")
     except DelegateError as error:
-        cleanup_failures = abort_acpx_attempt(resource)
+        cleanup_failures = abort_acpx_attempt(run_dir, resource)
         if cleanup_failures:
             error = DelegateError(f"{error}\n" + "\n".join(cleanup_failures))
         raise error
@@ -2251,11 +2295,10 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any]) -> dict[str,
         provider_links_verified = True
     except DelegateError as error:
         post_settlement_failures.append(without_target_paths(str(error)))
-    cleanup_failures = abort_acpx_attempt(resource) if post_settlement_failures else []
+    cleanup_failures = abort_acpx_attempt(run_dir, resource) if post_settlement_failures else []
     if not post_settlement_failures:
         cleanup_failures.extend(stop_host_services(resource))
-        shutil.rmtree(Path(str(resource["attempt_dir"])), ignore_errors=True)
-        shutil.rmtree(Path(str(resource["acpx_home"])), ignore_errors=True)
+        cleanup_failures.extend(remove_owned_directories(run_dir, resource)[1])
     # A settled Herdr worker keeps its tab until something closes it, and the absence audit below refuses
     # to pass while that tab is listed. The close is therefore part of settling rather than a remedy for a
     # failed wait, so it happens here: after the worker settled and its ACPX session closed, before the
@@ -2306,7 +2349,7 @@ def command_cleanup(args: argparse.Namespace) -> None:
         # cleanup of a torn-down attempt does not re-report absent resources as failures. The absence
         # audit then runs on every path, which is what makes convergence observable.
         if Path(str(resource.get("attempt_dir", ""))).exists() or Path(str(resource.get("acpx_cancel_script", ""))).is_file():
-            failures.extend(abort_acpx_attempt(resource))
+            failures.extend(abort_acpx_attempt(run_dir, resource))
         try:
             cleanup_evidence.append(str(verify_cleanup_absence(run_dir, resource)))
         except DelegateError as error:
@@ -2362,6 +2405,9 @@ def build_parser() -> argparse.ArgumentParser:
     wait_parser = commands.add_parser("wait")
     wait_parser.add_argument("run_dir")
     wait_parser.add_argument("agent_name")
+    # How long to wait for the worker's result file; without it the wait is WAIT_TIMEOUT_MS. Automatic
+    # collection passes its own bound, because it only calls once a completion signal was seen.
+    wait_parser.add_argument("--timeout-ms", type=int, default=None)
     wait_parser.set_defaults(handler=command_wait)
 
     cleanup_parser = commands.add_parser("cleanup")

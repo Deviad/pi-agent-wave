@@ -1,8 +1,9 @@
 import { Database } from "./sqlite.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
 import { classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
 import { parseAcpAgent, parseAcpxState, type AcpAgent, type AcpxState } from "./lib/acpx-types.ts";
@@ -15,6 +16,8 @@ import { RuntimeIntegration, type IntegrationStatus } from "./lib/runtime-integr
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
 import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import type {
+	CollectionNotificationTarget,
+	CollectionState,
 	EventRow,
 	FrozenPolicy,
 	GraphKind,
@@ -56,7 +59,7 @@ export const DEFAULT_DB_PATH = join(DEFAULT_GRAPH_HOME, "delegate-graph.db");
  * and `migrate()` refuses a build whose migrations stop short of it, so forgetting to bump it is a
  * loud failure instead of a store that silently reports an older version.
  */
-export const CURRENT_SCHEMA_VERSION = 15;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 export interface StoreOptions {
 	dbPath?: string;
@@ -112,6 +115,8 @@ export interface AgentRegistration {
 	agentFsDbPath?: string;
 	herdrPaneId?: string;
 	acpxCancelScript?: string;
+	/** The directory `init` created for this worker. Checked against the run root before it is recorded. */
+	runDirectory?: string;
 	currentTask: string;
 }
 
@@ -136,6 +141,8 @@ interface AgentDbRow {
 	agentfs_db_path: string | null;
 	herdr_pane_id: string | null;
 	acpx_cancel_script: string | null;
+	/** Recorded at dispatch since schema v17; null on rows written before it. */
+	run_directory: string | null;
 	status: OperationStatus;
 	current_task: string;
 	created_at: string;
@@ -465,6 +472,9 @@ export class GraphStore {
 		this.migrateToV13();
 		this.migrateToV14();
 		this.migrateToV15();
+		this.migrateToV16();
+		this.migrateToV17();
+		this.migrateToV18();
 		if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) {
 			throw new Error(`store migrated to schema v${this.schemaVersion()}, but this build expects v${CURRENT_SCHEMA_VERSION}`);
 		}
@@ -968,6 +978,53 @@ export class GraphStore {
 		});
 	}
 
+	/**
+	 * v16 records who collects a run's results. The supervisor session that initialized a run owns its
+	 * unsettled attempts, so another session attached to the same database never collects them, and the
+	 * three collection columns make capture, retry budget and delivered notification separately readable.
+	 * Every earlier row keeps null/zero, which reads as "never observed by the automatic collector".
+	 */
+	private migrateToV16(): void {
+		if (this.schemaVersion() >= 16) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 16) return;
+			this.ensureColumn("runs", "supervisor_session_id", "TEXT");
+			this.ensureColumn("runtime_attempts", "collection_first_seen_at", "TEXT");
+			this.ensureColumn("runtime_attempts", "collection_attempts", "INTEGER NOT NULL DEFAULT 0");
+			this.ensureColumn("runtime_attempts", "collection_notified_at", "TEXT");
+			this.db.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (16)");
+		});
+	}
+
+	/**
+	 * v17 records each worker's run directory on its row. Until now the directory was derived by walking up
+	 * from the worker's cancel script, and on 2026-12-04 that derivation named `/Users`. Existing rows keep
+	 * a null record and are read through the checked fallback (lib/run-directory.ts: runDirectoryOfAgent).
+	 */
+	private migrateToV17(): void {
+		if (this.schemaVersion() >= 17) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 17) return;
+			this.ensureColumn("agents", "run_directory", "TEXT");
+			this.db.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (17)");
+		});
+	}
+
+	/**
+	 * v18 records a collection that gave up separately from the worker's outcome. Until now the automatic
+	 * collector settled such an attempt `failed`, which made a result still on disk unreachable: a settled
+	 * attempt is never captured again. Existing rows keep null, which reads as "collection never gave up".
+	 */
+	private migrateToV18(): void {
+		if (this.schemaVersion() >= 18) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 18) return;
+			this.ensureColumn("runtime_attempts", "collection_failed_at", "TEXT");
+			this.ensureColumn("runtime_attempts", "collection_failure", "TEXT");
+			this.db.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (18)");
+		});
+	}
+
 	private migrateToV12(): void {
 		if (this.schemaVersion() >= 12) return;
 		this.db.exec("BEGIN IMMEDIATE");
@@ -1104,7 +1161,7 @@ export class GraphStore {
 	}
 
 	/** Validates initialization before the caller captures or retains any declared inputs. */
-	validateRunInitialization(story: string, graph: GraphKind, task: string, policy: ResolvedPolicy, operationalCommands: OperationalCommandSpec[] | undefined, options: RunInitializationOptions): { root: string | null; dispatchRoot: string | null; commands: OperationalCommandSpec[] | undefined } {
+	validateRunInitialization(story: string, graph: GraphKind, task: string, policy: ResolvedPolicy, operationalCommands: OperationalCommandSpec[] | undefined, options: RunInitializationOptions): { root: string | null; dispatchRoot: string | null; commands: OperationalCommandSpec[] | undefined; supervisorSessionId: string | null } {
 		if (!story.trim() || !task.trim()) throw new Error("story and task are required");
 		const root = options.workspaceRoot === undefined ? null : homeWorkspaceRoot(options.workspaceRoot, graph);
 		this.assertPolicy(policy);
@@ -1115,7 +1172,9 @@ export class GraphStore {
 		const dispatchRoot = options.dispatchWorkspaceRoot === undefined ? null : realpathSync(options.dispatchWorkspaceRoot);
 		if (dispatchRoot && !statSync(dispatchRoot).isDirectory()) throw new Error(`dispatch workspace must be an existing directory: ${dispatchRoot}`);
 		parseRunInputs(options.inputs ?? []);
-		return { root, dispatchRoot, commands };
+		const supervisorSessionId = options.supervisorSessionId ?? null;
+		if (supervisorSessionId !== null && !supervisorSessionId.trim()) throw new Error("supervisor session id is empty");
+		return { root, dispatchRoot, commands, supervisorSessionId };
 	}
 
 	/** Initializes a run and freezes the selected graph definition plus its immutable policy snapshot. */
@@ -1127,7 +1186,7 @@ export class GraphStore {
 		operationalCommands?: OperationalCommandSpec[],
 		options: RunInitializationOptions = {},
 	): RunState {
-		const { root, dispatchRoot, commands } = this.validateRunInitialization(story, graph, task, policy, operationalCommands, options);
+		const { root, dispatchRoot, commands, supervisorSessionId } = this.validateRunInitialization(story, graph, task, policy, operationalCommands, options);
 		const inputs = parseRunInputs(options.inputs ?? []);
 		const runId = `run_${randomUUID()}`;
 		const definition = graphDefinition(graph);
@@ -1135,7 +1194,7 @@ export class GraphStore {
 		const policyJson = stableStringify(policy);
 		const digest = policyDigest(policy);
 		return this.transaction(() => {
-			this.db.query("INSERT INTO runs(id,story,graph_name,task,status,policy_json,policy_digest,created_at,updated_at,workspace_root,inputs_json,dispatch_workspace_root) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run(
+			this.db.query("INSERT INTO runs(id,story,graph_name,task,status,policy_json,policy_digest,created_at,updated_at,workspace_root,inputs_json,dispatch_workspace_root,supervisor_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
 				runId,
 				story,
 				graph,
@@ -1148,6 +1207,7 @@ export class GraphStore {
 				root,
 				JSON.stringify(inputs),
 				dispatchRoot,
+				supervisorSessionId,
 			);
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
@@ -1364,6 +1424,82 @@ export class GraphStore {
 			candidateId: row.candidate_id, observation, decision, cleanup: "pending", acceptance,
 			startedAt: row.started_at, finishedAt: row.finished_at, supersededAt: row.superseded_at,
 		};
+	}
+
+	/**
+	 * The runs a supervisor session initialized: the ownership the automatic collector reconciles, so a
+	 * second session attached to the same database never collects another supervisor's workers.
+	 */
+	runsForSupervisor(sessionId: string): string[] {
+		return this.db.query<{ id: string }, [string]>("SELECT id FROM runs WHERE supervisor_session_id=? ORDER BY created_at").all(sessionId).map((row) => row.id);
+	}
+
+	/**
+	 * The first moment a completion signal was seen for this attempt, kept across every later sweep. The
+	 * retry deadline is measured from it, so a crash cannot restart an attempt's retry budget.
+	 */
+	observeCollectionCandidate(attemptKey: string): CollectionState {
+		return this.transaction(() => {
+			this.db.query("UPDATE runtime_attempts SET collection_first_seen_at=COALESCE(collection_first_seen_at,?) WHERE attempt_key=?").run(this.iso(), attemptKey);
+			return this.collectionState(attemptKey);
+		});
+	}
+
+	/** Counts one attempted collection, so a retrying sweep stays inside its own bound. */
+	countCollectionAttempt(attemptKey: string): CollectionState {
+		return this.transaction(() => {
+			this.db.query("UPDATE runtime_attempts SET collection_attempts=collection_attempts+1 WHERE attempt_key=?").run(attemptKey);
+			return this.collectionState(attemptKey);
+		});
+	}
+
+	/**
+	 * Records that the supervisor has this attempt's outcome in hand, whether the sweep delivered it or the
+	 * supervisor collected it itself. First write wins: a repeated delivery cannot re-open a notified attempt.
+	 */
+	markCollectionNotified(attemptKey: string): CollectionState {
+		return this.transaction(() => {
+			this.db.query("UPDATE runtime_attempts SET collection_notified_at=COALESCE(collection_notified_at,?) WHERE attempt_key=?").run(this.iso(), attemptKey);
+			return this.collectionState(attemptKey);
+		});
+	}
+
+	/**
+	 * Records that automatic collection gave up on this attempt, with the reason. The attempt is not settled:
+	 * its outcome stays open so `op=collect` can still capture whatever the worker left. First write wins.
+	 */
+	recordCollectionFailure(attemptKey: string, reason: string): CollectionState {
+		return this.transaction(() => {
+			this.db.query("UPDATE runtime_attempts SET collection_failed_at=COALESCE(collection_failed_at,?), collection_failure=COALESCE(collection_failure,?) WHERE attempt_key=?").run(this.iso(), reason, attemptKey);
+			return this.collectionState(attemptKey);
+		});
+	}
+
+	/** The collector's record for one attempt: how to read an attempt's automatic collection without changing it. */
+	collectionState(attemptKey: string): CollectionState {
+		const row = this.db.query<{ collection_first_seen_at: string | null; collection_attempts: number; collection_notified_at: string | null; collection_failed_at: string | null; collection_failure: string | null }, [string]>(
+			"SELECT collection_first_seen_at,collection_attempts,collection_notified_at,collection_failed_at,collection_failure FROM runtime_attempts WHERE attempt_key=?",
+		).get(attemptKey);
+		if (!row) throw new Error("unknown runtime attempt");
+		return { firstSeenAt: row.collection_first_seen_at, attempts: row.collection_attempts, notifiedAt: row.collection_notified_at, failedAt: row.collection_failed_at, failure: row.collection_failure };
+	}
+
+	/**
+	 * Attempts of these runs the owning supervisor has not been told about yet: captured ones, and ones whose
+	 * collection gave up. This is what a crash between capture and delivery leaves behind, what a rejected
+	 * wake-up leaves behind, and what a reattached supervisor replays.
+	 * A superseded attempt is not pending: its replacement owns the outcome from then on.
+	 */
+	pendingCollectionNotifications(runIds: readonly string[]): CollectionNotificationTarget[] {
+		if (!runIds.length) return [];
+		const placeholders = runIds.map(() => "?").join(",");
+		return this.db.query<{ run_id: string; operation_id: string; attempt_key: string; agent_name: string | null }, string[]>(
+			`SELECT a.run_id,a.operation_id,a.attempt_key,g.name AS agent_name
+			 FROM runtime_attempts a
+			 LEFT JOIN agents g ON g.id=a.agent_id
+			 WHERE a.run_id IN (${placeholders}) AND (a.outcome_json IS NOT NULL OR a.collection_failed_at IS NOT NULL) AND a.superseded_at IS NULL AND a.collection_notified_at IS NULL
+			 ORDER BY a.started_at,a.attempt_key`,
+		).all(...runIds).map((row) => ({ runId: row.run_id, operationId: row.operation_id, attemptKey: row.attempt_key, agentName: row.agent_name }));
 	}
 
 	private runtimeDecision(attemptKey: string): RuntimeDecision | null {
@@ -1885,12 +2021,15 @@ export class GraphStore {
 			parseAcpAgent(input.acpAgent);
 			parseAcpxState(input.acpxState);
 		}
+		// A run directory is recorded only after the ownership check, and only when the worker's cancel
+		// script sits inside it; a refused path throws RunDirectoryError and registers nothing.
+		if (input.runDirectory !== undefined) runDirectoryOfAgent(this.dbPath, { run_directory: input.runDirectory, acpx_cancel_script: input.acpxCancelScript ?? null });
 		const id = input.id ?? `agent_${randomUUID()}`;
 		const now = this.iso();
 		this.transaction(() => {
 			this.db
-				.query(`INSERT INTO agents(id,run_id,name,node,role,transport,herdr_agent,tab_id,policy_digest,selected_model,model_attempt,acp_agent,acpx_record_id,acpx_session_id,acpx_state,acpx_attempt_key,agentfs_session_id,agentfs_db_path,herdr_pane_id,acpx_cancel_script,status,current_task,created_at,last_activity_at)
-					VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+				.query(`INSERT INTO agents(id,run_id,name,node,role,transport,herdr_agent,tab_id,policy_digest,selected_model,model_attempt,acp_agent,acpx_record_id,acpx_session_id,acpx_state,acpx_attempt_key,agentfs_session_id,agentfs_db_path,herdr_pane_id,acpx_cancel_script,run_directory,status,current_task,created_at,last_activity_at)
+					VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 				.run(
 					id,
 					input.runId,
@@ -1912,6 +2051,7 @@ export class GraphStore {
 					input.agentFsDbPath ?? null,
 					input.herdrPaneId ?? null,
 					input.acpxCancelScript ?? null,
+					input.runDirectory ?? null,
 					"pending",
 					input.currentTask,
 					now,
@@ -2288,6 +2428,10 @@ export class GraphStore {
 	 * exact — `cancel-acpx.sh` sits three levels below its run directory — rather than guessing at
 	 * `/tmp` names. Filesystem removal runs after the commit, so a failure there cannot resurrect a row
 	 * that a rollback would have kept while its files were already gone.
+	 *
+	 * A row is not trusted to name a directory. A cancel script that is not at `<run>/acpx/<worker>/`
+	 * inside the run root names no run directory, and its row is pruned while its files are left alone
+	 * (lib/run-directory.ts). A run id that is not a single path component removes no evidence either.
 	 */
 	prune(days: number): number {
 		if (!Number.isFinite(days) || days < 0) throw new Error("days must be non-negative");
@@ -2297,18 +2441,31 @@ export class GraphStore {
 			.all(cutoff);
 		const runDirectories = new Set<string>();
 		for (const row of rows) {
-			const scripts = this.db.query<{ acpx_cancel_script: string | null }, [string]>("SELECT acpx_cancel_script FROM agents WHERE run_id=?").all(row.id);
-			for (const script of scripts) if (script.acpx_cancel_script) runDirectories.add(dirname(dirname(dirname(script.acpx_cancel_script))));
+			const workers = this.db.query<{ run_directory: string | null; acpx_cancel_script: string | null }, [string]>("SELECT run_directory,acpx_cancel_script FROM agents WHERE run_id=?").all(row.id);
+			for (const worker of workers) {
+				if (!worker.run_directory && !worker.acpx_cancel_script) continue;
+				try {
+					runDirectories.add(runDirectoryOfAgent(this.dbPath, worker));
+				} catch (error) {
+					if (!(error instanceof RunDirectoryError)) throw error;
+				}
+			}
 		}
 		this.transaction(() => {
 			for (const row of rows) this.db.query("DELETE FROM runs WHERE id=?").run(row.id);
 		});
 		const home = dirname(this.dbPath);
 		for (const row of rows) {
-			rmSync(join(home, "evidence", row.id), { recursive: true, force: true });
-			rmSync(join(home, "failures", row.id), { recursive: true, force: true });
+			removeNamedChild(join(home, "evidence"), row.id);
+			removeNamedChild(join(home, "failures"), row.id);
 		}
-		for (const directory of runDirectories) rmSync(directory, { recursive: true, force: true });
+		for (const directory of runDirectories) {
+			try {
+				removeRunDirectory(this.dbPath, directory);
+			} catch (error) {
+				if (!(error instanceof RunDirectoryError)) throw error;
+			}
+		}
 		return rows.length;
 	}
 

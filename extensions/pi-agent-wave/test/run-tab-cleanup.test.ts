@@ -89,8 +89,8 @@ describe("tab cleanup through the tool", () => {
 			// the run by exhaustion and `resolve abort` is reachable.
 			const seed = new Database(process.env.DELEGATE_GRAPH_DB);
 			try { seed.query("UPDATE operations SET transient_attempts=3 WHERE id=?").run(operation.id); } finally { seed.close(); }
-			const cancelScript = join(root, "run-private", "acpx", "dg-tab-worker", "cancel-acpx.sh");
-			mkdirSync(join(root, "run-private", "acpx", "dg-tab-worker"), { recursive: true });
+			const cancelScript = join(root, "runs", "delegate-graph-herdr-run-private", "acpx", "dg-tab-worker", "cancel-acpx.sh");
+			mkdirSync(join(root, "runs", "delegate-graph-herdr-run-private", "acpx", "dg-tab-worker"), { recursive: true });
 			writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n");
 			chmodSync(cancelScript, 0o700);
 			const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 3, selectedModel: model, agent: selectAcpAgent(model) });
@@ -99,7 +99,7 @@ describe("tab cleanup through the tool", () => {
 			// An earlier, already-settled worker of the same run whose tab is still open.
 			store.registerAgent({ runId, name: "dg-old-worker", node: "thinker_plan", role: "thinker", transport: "herdr", herdrAgent: "dg-old-worker", tabId: "w1:tC", herdrPaneId: "w1:pC", policyDigest: store.policy(runId).digest, selectedModel: model, modelAttempt: 0, currentTask: operation.task });
 			store.close();
-			rmSync(join(root, "run-private"), { recursive: true });
+			rmSync(join(root, "runs", "delegate-graph-herdr-run-private"), { recursive: true });
 
 			const herdr = fakeHerdr([{ tab_id: "w1:t1", label: "1" }, { tab_id: "w1:tB", label: `${runId}-${operation.id}: thinker [exact] @ dead-route` }, { tab_id: "w1:tC", label: `${runId}-${operation.id}: thinker [exact] @ dead-route` }]);
 			const { default: extension } = await import(`../index.ts?tab-cleanup=${Date.now()}`);

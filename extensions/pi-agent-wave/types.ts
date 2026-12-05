@@ -143,6 +143,29 @@ export interface RunInitializationOptions {
 	readonly workspaceRoot?: string;
 	readonly dispatchWorkspaceRoot?: string;
 	readonly inputs?: readonly RunInput[];
+	/** The session that owns this run's collection; absent when the caller has no session identity. */
+	readonly supervisorSessionId?: string;
+}
+
+/** The automatic collector's own record for one attempt: first signal, retry budget and delivery. */
+export interface CollectionState {
+	readonly firstSeenAt: string | null;
+	readonly attempts: number;
+	readonly notifiedAt: string | null;
+	/**
+	 * When the collector gave up capturing this attempt, and why. This is a fact about collection, not about
+	 * the worker: the attempt keeps no outcome, its run directory is kept, and `op=collect` can still capture it.
+	 */
+	readonly failedAt: string | null;
+	readonly failure: string | null;
+}
+
+/** One captured attempt whose outcome the owning supervisor has not yet been told about. */
+export interface CollectionNotificationTarget {
+	readonly runId: string;
+	readonly operationId: string;
+	readonly attemptKey: string;
+	readonly agentName: string | null;
 }
 
 export interface RunRow {
@@ -160,6 +183,8 @@ export interface RunRow {
 	/** Canonical initialization cwd; null preserves the legacy session-cwd fallback. */
 	dispatch_workspace_root: string | null;
 	inputs_json: string;
+	/** The session that owns this run's automatic collection; null when no session identity was available. */
+	supervisor_session_id: string | null;
 }
 
 export interface StateRow {

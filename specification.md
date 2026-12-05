@@ -94,6 +94,56 @@ phase diagnostics, and emit progress. The supervisor reports the blocker and red
 rather than retrying a nonexistent attempt. Settlement asks to discard the launched candidate before
 repair; existing HEAD/preimage checks, sibling fences, topology and ownership defaults are unchanged.
 
+## Automatic worker collection
+
+The work order is `tasks/handoff-automatic-worker-collection.md`.
+
+Four facts are separate and separately readable: **process completion** (the worker wrote its
+`worker-result.json`, or its process is provably gone), **result capture**
+(`runtime_attempts.outcome_json`), **supervisor notification**
+(`runtime_attempts.collection_notified_at`), and the **candidate decision** (`runtime_decisions`, which
+only `op=decide` ever writes). `op=status` renders all four and settles nothing.
+
+A run records the supervisor session that initialized it (`runs.supervisor_session_id`, v16) and, at
+init and dispatch, the extension adds the run to an in-process ownership set. The owning supervisor
+reconciles its unsettled attempts on `session_start` and every `AUTO_COLLECT_INTERVAL_MS` (default
+2000, bounded 250..60000) while at least one owned run has one, with no user message and no open
+view. Runs the supervisor does not own are never read: ownership is the recorded session id or the
+run having been created or dispatched in this process, which is what headless supervisors without a
+session identity have.
+
+Detection reads the worker's own `worker-result.json`, or a `workerLiveness` classification of
+`orphaned` after the launch grace; the sweep never reads pane text, and `end_turn` on a terminal is
+neither necessary nor sufficient. An absent result file settles nothing: a slow but live worker stays
+`running`, and an unreadable process table stays `unknown` and untouched.
+
+Collection is the existing path (`index.ts:collectRuntimeAttempt`, settlement from durable evidence,
+retention before cleanup, then `finalizeRunDirectory`), driven by the run owner instead of the
+operator. It is fenced per run, operation and attempt identity — the current, non-superseded attempt
+of a `running` operation on an `active` run — and serialized per attempt key within the supervisor
+process. Manual `op=collect`, the periodic sweep and restart reconciliation therefore converge on one
+retained record, and `settleRuntimeAttempt` refuses a second, conflicting settlement.
+
+A collection that throws is retried, bounded by `AUTO_COLLECT_MAX_ATTEMPTS` (5) and
+`AUTO_COLLECT_DEADLINE_MS` (default 90 000) measured from the first observation of a completion
+signal. A result file the launcher's own settlement evidence has not caught up with is not a
+collection failure: capture reports the cause, the retry budget absorbs it, and the next sweep
+returns. The wait a worker's mere absence makes necessary is the launch grace `workerLiveness`
+already applies before it will call a missing process `orphaned`.
+Past either bound the attempt is settled failed with a retained diagnostic naming the attempt, the
+cause and the recovery action, and the supervisor receives that failure — never `running` and never an
+empty success. Existing exit classification is untouched: a worker that exited nonzero still settles
+as that exit, and a valid report still becomes a candidate whose verdict is not a collection error.
+
+After durable capture the owning supervisor is woken with `pi.sendUserMessage`: run, operation, node,
+attempt key, candidate id and kind, `acceptance=pending`, and the `op=decide` template
+`collectRuntimeAttempt` already returns. A wake-up decides nothing and creates no successor;
+`op=collect` remains available for inspection and recovery. The delivery is recorded only after the
+message was handed to the session, so a crash between capture and delivery leaves it pending and it
+is replayed on the next `session_start` or sweep. Replay repeats a signal and can never repeat work,
+because capture is settled and idempotent. A superseded attempt or a cancelled run is marked notified
+and named rather than woken.
+
 ---
 
 ## 1. Process model and IPC
@@ -537,6 +587,16 @@ decision row is never updated: a correction is a second row that names the first
 verdict the supervisor originally recorded and which one the operator supplied afterwards. Additive
 only; no earlier row is rewritten.
 
+### 2.12d v16 — collection ownership and delivery
+
+Additive, through `ensureColumn`: `runs.supervisor_session_id TEXT` (the session that initialized the
+run; null when no session identity was available), and on `runtime_attempts`
+`collection_first_seen_at TEXT`, `collection_attempts INTEGER NOT NULL DEFAULT 0` and
+`collection_notified_at TEXT`. Historical rows keep null/zero, which reads as "never observed by the
+automatic collector", so an upgraded store inherits no pending wake-up for work already finished. No
+table is rebuilt and no row is rewritten; every earlier version migrates to v16 without touching
+outcome, candidate, decision or ledger bytes.
+
 ### 2.13 Single-writer, transaction and retention rules
 
 - Every state change is inside `BEGIN IMMEDIATE` (`store.ts:transaction`, migration bodies,
@@ -894,9 +954,11 @@ materializes any credential, and raises a `[dispatch_precondition]` naming the l
 the remedy (a shorter `DELEGATE_GRAPH_DB` location). `index.ts` takes a `start` failure carrying that
 marker through `retryRuntimeAttempt` like a credential-preflight block (permanent
 `dispatch-precondition`, run `awaiting_user`, run directory discarded, `blocked: "precondition"`).
-Codex and Claude workers are not checked; their limits were not measured. The AgentFS grant stays `--no-default-allows --allow <run-dir>`; with the root
-under `$HOME` a worker cannot write the database, `runtime-content/`, `evidence/`, `failures/` or a
-sibling run directory, and the grant still delivers `worker-result.json` to the host when the run
+Codex and Claude workers are not checked; their limits were not measured. The AgentFS grant is `--no-default-allows --allow <run-dir>/acpx/<worker>`, the
+attempt directory (narrowed from the run directory on 2026-12-05): everything a worker writes on the
+host is inside it, and the launcher's `state.json` in the run directory is outside it. With the root
+under `$HOME` a worker cannot write `state.json`, the database, `runtime-content/`, `evidence/`,
+`failures/` or a sibling run directory, and the grant still delivers `worker-result.json` to the host when the run
 directory lies inside a home run's copy-on-write base (both verified with real AgentFS).
 
 ### 5.1a Home runs (`workspace_root`)
@@ -1291,6 +1353,102 @@ and the queue starts no extra run while a hook holds the resource. Nothing in th
 hook, deletes a shared container, or changes a global Ryuk setting, and nothing in the graph core
 knows about Docker.
 
+### 5.11 Automatic collection (`lib/auto-collect.ts`)
+
+`sweepAutoCollection(deps)` performs one sweep; `WorkerCollector` owns the interval, the in-flight
+guard and the `unref()`ed timer. Both take their clock, process table, collection call and delivery
+call from the caller, so the bounds below are exercised with injected time rather than by sleeping.
+
+Ownership. `deps.runIds()` returns the runs this supervisor owns. A supervisor with a session id
+(`ctx.sessionManager.getSessionId()`) owns exactly `store.runsForSupervisor(sessionId)`, the persisted
+`runs.supervisor_session_id`, and nothing else. A supervisor without one owns the runs this process
+initialized that record no session (`identitylessRunsThisProcess`); a run an identified session
+initialized is never held in that process-local set, so a session switch inside one process cannot
+carry it to the next session. A run outside the owned set is never read, so two supervisors on one
+graph database, or two sessions of one process, cannot collect each other's workers, and a run whose
+owner is gone stays collectable by hand. Replacing or ending the owner disposes its collector
+(`WorkerCollector.dispose`): `deps.active()` is false from then on, it is checked before each capture
+starts and before each delivery, and a sweep already in flight therefore delivers nothing. A capture
+already running finishes and is retained; its wake-up stays pending for the owning session.
+
+Candidates. For each owned run whose status is `active`, for each current operation whose status is
+`running`, the operation's current runtime attempt is a candidate when it is unsettled
+(`outcome_json IS NULL`), not superseded, and its agent records an `acpx_cancel_script` naming an
+attempt directory. Anything else is skipped with a reason, never settled.
+
+Detection. `workerLiveness` classifies the candidate: `awaiting-collect` (the worker wrote its own
+`worker-result.json`) and `orphaned` (process gone after the launch grace, or the attempt directory
+gone) are actionable; `alive` and `unknown` are not, and produce no settlement, no failure and no
+message. The result file is the signal, not the launcher's `runtime-settlement-*.json`: a result that
+is present while that evidence is still incomplete makes the capture fail with its cause, which the
+retry budget absorbs and the next sweep returns from. The one wait is the launch grace — a collector
+started before its worker must not read a missing process as an exit — and it bounds the `orphaned`
+classification only, never the result-file signal. Pane text and `end_turn` are never consulted.
+
+Bounds. `collection_attempts` increments once per attempted collection. The sweep stops retrying an
+attempt when the increment reaches `maxAttempts` (5) or when the elapsed time since
+`collection_first_seen_at` reaches `deadlineMs` (90 000). Reaching a bound without a successful
+capture records a collection failure (`recordCollectionFailure`: `collection_failed_at`,
+`collection_failure`, schema v18) with a retained diagnostic naming the attempt, the last collection
+error and the recovery action. The attempt is not settled: a timeout or a repeated capture error says
+nothing certain about the worker, whose result may still be on disk, and a settled attempt is never
+captured again. Its run directory is left in place, later sweeps skip it
+(`collection-failed-awaiting-collect`), and the supervisor is told. `op=collect` then captures it by
+hand under no automatic bound; when that capture throws as well, `op=collect` settles the attempt
+failed, leaves the run directory untouched, and `op=retry` replaces it. A bound that has passed is
+therefore always reported, and never costs a recoverable result.
+
+Each capture is itself bounded. Its budget is what is left of the deadline, never below
+`AUTO_COLLECT_MIN_TIMEOUT_MS` (1 000), and it is passed to `deps.collect` as `CollectionLimits`
+(`timeoutMs`, and an `AbortSignal` that fires when the budget is spent). The shipped capture gives the
+launcher half the budget as `wait --timeout-ms`, its bound on waiting for the result file, so the
+launcher tears the attempt down and reports in order; the signal stops the launcher process outright
+(`pi.exec` terminates `scripts/delegate.ts`, which forwards the signal to the Python launcher and
+exits only after it has). A capture stopped this way settles nothing and is reported by the sweep as
+a collection failure. A manual `op=collect` passes no limit and keeps the launcher's `PI_DELEGATE_WAIT_TIMEOUT_MS`.
+
+Captures of one sweep run concurrently, and each timer tick is its own pass: an attempt whose capture
+(automatic or manual) is still in flight is skipped as `collection-in-flight`, so one slow capture
+never delays the detection or delivery of another attempt. The attempt's lock (`serializeCollection`)
+is released only when the capture's promise settles, that is, when the launcher has exited. A capture
+that has not stopped `AUTO_COLLECT_STOP_GRACE_MS` (10 000) after its abort is reported as a collection
+failure while it keeps the lock.
+
+One collector per attempt across processes (`lib/collection-lock.ts`). `serializeCollection` orders
+captures inside one process only; two supervisors on one graph database (the owner's sweep and another
+session's manual `op=collect`) are kept apart by a lock file `<graph home>/locks/collect-<digest>.lock`,
+created exclusively and naming the holder's pid. The sweep takes it without waiting, before it counts
+an attempt, and stands back (`collection-locked-by-another-process`) when another live process holds
+it; manual `op=collect` waits for it, up to ten minutes. Whoever holds the lock rereads the attempt
+before acting, so a capture the other process finished is reused, not repeated
+(`settled-by-another-collector`). The lock covers capture, settlement and run-directory finalization
+and is released when the capture settles. A lock whose holder's pid no longer exists is taken over.
+
+Delivery. A captured attempt produces one message carrying run, operation, node, attempt key,
+candidate id and kind, `acceptance=pending`, `decision=none`, the `decide` template and its note, and
+then the retained answer `decisionBrief` read: at most `WAKE_ANSWER_BYTES` (16 384), cut on a
+character boundary, inside `<retained-answer>` markers, with the shown and total byte counts stated
+when it is a prefix. The supervisor can review from the wake-up alone; `op=collect` is needed only for
+the remainder of a longer answer. A failed one carries the reason and the recovery action. Delivery is `pi.sendUserMessage`, which returns before the session has accepted the prompt and
+reports a rejection (Pi refuses a prompt during compaction, without a model or without a credential)
+only to Pi's own error handler. Its return is therefore not a delivery. `deps.deliver` resolves true
+only once the session acknowledges that message (`WakeAcknowledgements`): an `input` event carrying a
+streaming behaviour (the message is being queued behind the running turn) or `before_agent_start` with
+the message as its prompt (a turn started on it), within `WAKE_ACK_TIMEOUT_MS` (5 000).
+`markCollectionNotified` runs only after that. An unacknowledged wake-up stays pending and is submitted
+again after a pause that doubles from `WAKE_RETRY_FLOOR_MS` (5 000) to `WAKE_RETRY_CEILING_MS`
+(60 000); a repeat can duplicate a message, never work. `pendingCollectionNotifications` — current,
+owned attempts that are settled or whose collection failed, with `collection_notified_at IS NULL` — is
+replayed at `session_start` and on each sweep, so a crash between capture and delivery, or a refused
+prompt, delays the wake-up instead of losing it. A
+superseded attempt or a cancelled run is marked notified without a message: a late signal must never
+revive or advance work that no longer exists.
+
+Manual `op=collect` and `op=decide` mark the attempt notified after they return, because the
+supervisor has then seen the result in its own context; neither is required for the sweep to work, and
+neither changes what the sweep does. `op=status` and `op=watch` stay read-only: they render
+`process`, `capture`, `notify` and `decision` and never mark, settle or deliver.
+
 ## 6. The live-view pipeline
 
 ### 6.1 Sources
@@ -1371,6 +1529,8 @@ configuration overrides and tests use temporary agent directories.
 | `PI_DELEGATE_HERDR_LIVENESS_INTERVAL_S` | launcher | Herdr liveness probe interval; default `5` | `scripts/delegate_core.py:HERDR_LIVENESS_INTERVAL_S` |
 | `PI_DELEGATE_WORKER_EXIT_TIMEOUT_MS` | launcher | wait for process exit after the result; default `30000` | `scripts/delegate_core.py:WORKER_EXIT_TIMEOUT_MS` |
 | `PI_GRAPH_WATCH_INTERVAL_MS` | extension | redraw interval; default 2000, floor 50 | `index.ts:watchIntervalMs` |
+| `PI_AUTO_COLLECT_INTERVAL_MS` | extension | automatic collection sweep interval; default 2000, bounded 250..60000 | `lib/auto-collect.ts:collectIntervalMs` |
+| `PI_AUTO_COLLECT_DEADLINE_MS` | extension | bound on retrying one attempt's collection; default 90000 | `lib/auto-collect.ts:collectDeadlineMs` |
 | `PI_ACPX_CONFIG` | worker | private per-attempt worker config path | `scripts/acpx-worker.ts:main` |
 | `PI_ACPX_CANCEL_CONFIG` | cancel script | private per-attempt cancel config path | `scripts/acpx-cancel.ts:main` |
 | `PI_RUNTIME_SETTLE_CONFIG` | settlement | private per-attempt settle config path | `scripts/runtime-settle.ts:main` |
@@ -1482,7 +1642,10 @@ The test tree (top-level `test/*.test.ts`) covers, by area:
   `runtime-output.test.ts`, `runtime-process.test.ts`, `runtime-candidate-integration.test.ts`,
   `runtime-integration.test.ts`, `story-ledger.test.ts`, `commands.test.ts`,
   `supervisor-contract.test.ts`, `runtime-contract-command.test.ts`.
-- **Lifecycle and transport:** `acpx-headless-lifecycle.test.ts`, `runtime-lifecycle-python.test.ts`,
+- **Lifecycle and transport:** `cleanup-containment.test.ts` (cleanup removes only inside the run directory),
+  `delegate-stop-forwarding.test.ts`, `auto-collect.test.ts` (ownership, the interval and deadline bounds,
+detection, delivery and its replay, races and failure reporting), `acpx-headless-lifecycle.test.ts`,
+`runtime-lifecycle-python.test.ts`,
   `acpx-worker-launch.test.ts`, `acpx-cancellation.test.ts`, `acpx-cleanup.test.ts`,
   `runtime-tool-lifecycle.test.ts`, `runtime-dispatch-evidence.test.ts`,
   `run-directory-finalization.test.ts`, `unlaunched-settlement.test.ts`,

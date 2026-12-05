@@ -160,7 +160,7 @@ with tempfile.TemporaryDirectory(prefix="provider-runtime-") as directory:
     linked.symlink_to(outside)
     records.extend([{**record, "link": str(linked)}, {**record, "link": str(outside)}])
     core.ACTIVE_TRANSPORT = "headless"
-    core.abort_acpx_attempt({"attempt_dir": str(attempt), "acpx_home": str(acpx_home), "run_dir": str(preserved), "operation_id": "fixture", "provider_links": records})
+    core.abort_acpx_attempt(root, {"attempt_dir": str(attempt), "acpx_home": str(acpx_home), "run_dir": str(preserved), "operation_id": "fixture", "provider_links": records})
     bundle = json.loads((preserved / "failure-fixture.json").read_text())
     retained = bundle.get("changedConfiguration", [])
     retained_file = Path(retained[0]["retainedPath"]) if retained else None

@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { GraphStore } from "../store.ts";
+import { GraphStore, CURRENT_SCHEMA_VERSION } from "../store.ts";
 import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
@@ -284,6 +284,16 @@ test("the worker prompt asks for exactly the verdicts the tool accepts", () => {
 	assert.deepEqual(JSON.parse(run.stdout), VERDICT_VOCABULARY, "scripts/delegate_core.py drifted from graph-core.ts:VERDICT_VOCABULARY");
 });
 
+/** A table's columns, so a later migration's added column is read by name instead of by position. */
+function columnsOf(db: Database, table: string): string[] {
+	return db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map((column) => column.name);
+}
+
+/** Every row of one table, ordered by insertion, which is the order a migration must preserve. */
+function rowsOf(db: Database, table: string, columns: readonly string[] = columnsOf(db, table)): Record<string, unknown>[] {
+	return db.query<Record<string, unknown>, []>(`SELECT ${columns.join(",")} FROM ${table} ORDER BY rowid`).all();
+}
+
 test("a v14 store gains the correction table and keeps its rows byte-for-byte", () => {
 	const dir = mkdtempSync(join(tmpdir(), "recoverable-v14-")); dirs.push(dir);
 	const { store, dbPath } = instrumented(dir);
@@ -293,15 +303,16 @@ test("a v14 store gains the correction table and keeps its rows byte-for-byte", 
 	const seeded = new Database(dbPath);
 	seeded.exec("DROP TRIGGER runtime_decision_corrections_immutable; DROP TRIGGER runtime_decision_corrections_delete; DROP INDEX runtime_decision_corrections_attempt; DROP TABLE runtime_decision_corrections");
 	seeded.exec("DELETE FROM schema_version; INSERT INTO schema_version(version) VALUES (14)");
-	const before = (["runs", "operations", "events"] as const).map((table) => seeded.query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY rowid`).all());
+	const before = ([ "runs", "operations", "events" ] as const).map((table) => [table, columnsOf(seeded, table), rowsOf(seeded, table)] as const);
 	seeded.close();
 
 	const migrated = new GraphStore({ dbPath });
 	assert.equal(migrated.getRun(state.runId).story, "seeded-v14");
 	migrated.close();
 	const db = new Database(dbPath, { readonly: true });
-	assert.equal(db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_version").get()?.version, 15);
-	assert.deepEqual((["runs", "operations", "events"] as const).map((table) => db.query<Record<string, unknown>, []>(`SELECT * FROM ${table} ORDER BY rowid`).all()), before, "v15 rewrites nothing it did not add");
+	assert.equal(db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_version").get()?.version, CURRENT_SCHEMA_VERSION);
+	// Columns added by a later migration are read by name, so an added nullable column cannot hide a changed value.
+	assert.deepEqual(before.map(([table, columns]) => [table, rowsOf(db, table, columns)]), before.map(([table, columns, rows]) => [table, rows]), "the migration chain rewrites nothing it did not add");
 	assert.ok(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_decision_corrections'").get(), "the correction table exists after the migration");
 	db.close();
 

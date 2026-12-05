@@ -1,5 +1,5 @@
 #!/usr/bin/env -S node --experimental-strip-types
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseWorkerTransportKind, type WorkerTransportKind } from "../lib/worker-transport.ts";
@@ -56,9 +56,12 @@ function main(): void {
 	const parsed = parse(process.argv.slice(2));
 	const transport = selectTransport(process.env, parsed.requested);
 	const invocation = delegateInvocation(transport, parsed.rest, process.env);
-	const result = spawnSync(invocation.file, invocation.args, { stdio: "inherit", env: process.env, shell: false });
-	if (result.error) throw result.error;
-	process.exitCode = result.status ?? 128;
+	const child = spawn(invocation.file, invocation.args, { stdio: "inherit", env: process.env, shell: false });
+	// A stop sent to this wrapper stops the launcher as well, and the wrapper exits only after it has: the
+	// supervisor holds an attempt's collection lock until this process is gone.
+	for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, () => { child.kill(signal); });
+	child.on("error", (error) => { console.error(error.message); process.exitCode = 2; });
+	child.on("close", (status) => { process.exitCode = status ?? 128; });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

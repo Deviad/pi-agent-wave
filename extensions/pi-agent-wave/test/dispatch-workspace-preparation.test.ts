@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GraphStore } from "../store.ts";
@@ -22,7 +22,8 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 	process.env.DELEGATE_GRAPH_DB = join(fx.root, "graph.db");
 	writeFileSync(join(fx.agentDir, "model-routing.jsonc"), JSON.stringify({ default_tier: "tools", tiers: { tools: { models: [MODEL], thinking: "off", session: true } }, roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])) }));
 	writeFileSync(join(fx.agentDir, "models.json"), JSON.stringify({ providers: {} }));
-	const { default: extension } = await import(`../index.ts?preparation=${fx.root}`);
+	const loaded = await import(`../index.ts?preparation=${fx.root}`);
+	const { default: extension } = loaded;
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0] | undefined;
 	const invocations: string[] = [];
 	let launchCount = 0;
@@ -40,7 +41,13 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 				const transport = get("--transport") === "herdr" ? "herdr" : "headless";
 				const agent = `fixture-${launchCount}`, tab = `fixture-tab-${launchCount}`, pane = `fixture-pane-${launchCount}`;
 				const identity = resolveAcpxPlan({ runId: get("--run-id"), operationId: get("--operation-id"), role: args[args.indexOf("start") + 2], selectedModel: get("--model"), modelAttempt: Number(get("--model-attempt")), transientAttempt: Number(get("--transient-attempt")), transport, herdrAgent: agent, herdrTabId: tab, herdrPaneId: pane });
-				return { code: 0, stdout: JSON.stringify({ agent, tab, pane, "acpx-session": `session-${launchCount}`, "acp-agent": "pi", "acpx-attempt-key": identity.attemptKey, "agentfs-session": `fixture-fs-${launchCount}`, "agentfs-db": join(fx.root, `fixture-fs-${launchCount}.db`), "acpx-cancel-script": join(fx.root, `cancel-${launchCount}.sh`) }), stderr: "", killed: false };
+				// The launcher's own layout, <run>/acpx/<worker>/cancel-acpx.sh, inside the run directory `init` created.
+				// A script anywhere else makes the run directory derived from it point outside the fixture.
+				const attemptDirectory = join(args[args.indexOf("start") + 1], "acpx", agent);
+				mkdirSync(attemptDirectory, { recursive: true, mode: 0o700 });
+				const cancelScript = join(attemptDirectory, "cancel-acpx.sh");
+				writeFileSync(cancelScript, "#!/bin/sh\n", { mode: 0o700 });
+				return { code: 0, stdout: JSON.stringify({ agent, tab, pane, "acpx-session": `session-${launchCount}`, "acp-agent": "pi", "acpx-attempt-key": identity.attemptKey, "agentfs-session": `fixture-fs-${launchCount}`, "agentfs-db": join(fx.root, `fixture-fs-${launchCount}.db`), "acpx-cancel-script": cancelScript }), stderr: "", killed: false };
 			}
 			const result = spawnSync(executable, args, { cwd: options?.cwd, encoding: "utf8" });
 			if (args.includes("init") && result.status === 0) assert.equal(dirname(result.stdout.trim()), join(fx.root, "runs"), "init stdout must name a directory inside the test fixture");
@@ -68,7 +75,13 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 			return { runId: run.runId, operations: store.next(run.runId).operations.map((operation) => operation.id) };
 		} finally { store.close(); }
 	};
-	return { ...fx, execute, init, implementations, invocations, get launches() { return launchCount; }, get task() { return lastTask; }, cleanup() { fx.cleanup(); for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key]; Object.assign(process.env, saved); } };
+	return { ...fx, execute, init, implementations, invocations, get launches() { return launchCount; }, get task() { return lastTask; }, cleanup() {
+		// The collector's timer outlives the test otherwise and sweeps a fixture that no longer exists.
+		loaded.stopAutoCollector();
+		fx.cleanup();
+		for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+		Object.assign(process.env, saved);
+	} };
 }
 
 for (const transport of ["headless", "herdr"] as const) {
@@ -171,14 +184,24 @@ test("operations runs bypass automatic preparation", async () => {
 });
 
 test("home runs retain their existing dispatch behaviour with an unapproved preparation recipe", async () => {
-	const fx = await fixture(homedir(), false);
+	// A home run needs a workspace under the home directory. The test gets a home of its own, so nothing
+	// it creates, registers or removes can reach the operator's real one.
+	const realHome = process.env.HOME;
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "preparation-home-")));
+	process.env.HOME = home;
+	let fx: Awaited<ReturnType<typeof fixture>> | undefined;
 	try {
+		fx = await fixture(home, false);
 		const run = await fx.init("build", { workspaceRoot: fx.workspace });
 		const result = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(result.error, undefined, JSON.stringify(result));
 		assert.equal(result.preparation, null);
 		assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
-	} finally { fx.cleanup(); }
+	} finally {
+		fx?.cleanup();
+		if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("an interrupted launcher retains its reservation and blocks dependency refresh", async () => {

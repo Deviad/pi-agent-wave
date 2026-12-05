@@ -55,7 +55,7 @@ if public_collect:
     sys.exit(0)
 core.observe_presentation_identity = lambda _: {"presentationVerified":True, "identityMatches":True}
 core.close_acpx_attempt = lambda _: {"closed":True}
-core.abort_acpx_attempt = lambda _: []
+core.abort_acpx_attempt = lambda *_: []
 core.verify_provider_links = lambda *a, **kw: True
 core.verify_cleanup_absence = lambda *a, **kw: private / "cleanup.json"
 try:

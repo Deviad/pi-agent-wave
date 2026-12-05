@@ -2,7 +2,7 @@ import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { captureRunInputs, INPUT_FILE_LIMIT } from "../lib/run-inputs.ts";
@@ -11,6 +11,7 @@ import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { materializeRuntimeEvidence } from "../index.ts";
 import { renderStatus } from "../commands.ts";
 import { Database } from "../sqlite.ts";
+import { isOutsideTmpScratch, outsideTmpScratch, outsideTmpScratchUnavailable, removeOutsideTmpScratch } from "./support/outside-tmp-scratch.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -20,7 +21,8 @@ afterEach(() => {
 			const point = line.split(" on ")[1]?.replace(/ \(.*$/, "");
 			if (point?.startsWith(`${root}/`)) spawnSync("umount", ["-f", point]);
 		}
-		rmSync(root, { recursive: true, force: true });
+		if (isOutsideTmpScratch(root)) removeOutsideTmpScratch(root);
+		else rmSync(root, { recursive: true, force: true });
 	}
 });
 function scratch(): string {
@@ -109,7 +111,9 @@ test("legacy runs still dispatch in the session workspace", () => {
 
 test("agentfs reads the materialized input", (t) => {
 	if (spawnSync("agentfs", ["--version"]).error) { t.skip("AgentFS is not installed"); return; }
-	const root = realpathSync(mkdtempSync(join(homedir(), ".run-input-sandbox-"))); roots.push(root);
+	const unavailable = outsideTmpScratchUnavailable();
+	if (unavailable) { t.skip(unavailable); return; }
+	const root = outsideTmpScratch("run-input-sandbox-"); roots.push(root);
 	const workspace = join(root, "workspace"); const runDir = join(root, "attempt"); const home = join(runDir, "agentfs-home");
 	mkdirSync(workspace); mkdirSync(home, { recursive: true });
 	const source = join(root, "source"); writeFileSync(source, "snapshot inside AgentFS");

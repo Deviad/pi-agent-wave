@@ -1,8 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { GraphStore } from "../store.ts";
 import { finalizeRunDirectory } from "../index.ts";
@@ -78,7 +77,8 @@ describe("candidate-less failure bundle, live", () => {
 
 	test("the store retains that bundle and tail durably, and the settle reports where they went", () => {
 		const report = exercise();
-		const store = new GraphStore({ dbPath: join(mkdtempSync(join(tmpdir(), "failure-bundle-store-")), "graph.db") });
+		// The store sits beside the driver's run root, so the driver's run directory is one of its own.
+		const store = new GraphStore({ dbPath: join(report.root, "graph.db") });
 		try {
 			const runId = "run_failure_bundle_live";
 			const result: Record<string, unknown> = { diagnosticsPath: report.diagnosticsPath, captureRetainedPath: report.captureRetainedPath };

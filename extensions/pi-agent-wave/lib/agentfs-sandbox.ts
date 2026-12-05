@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, parse, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { Database } from "../sqlite.ts";
@@ -312,23 +312,80 @@ export function agentFsAuditErrorMessage(errors: readonly AgentFsAuditError[]): 
 	return `AgentFS audit error (${errors.length} total): ${errors.map((error) => `${error.path} [${error.kind}] ${error.detail}`).join("; ")}`;
 }
 
+/** An export was refused because a change does not name a path strictly inside the workspace. Nothing was written or removed. */
+export class AgentFsExportPathError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "AgentFsExportPathError";
+	}
+}
+
+/**
+ * The host path an audited change is applied to, or a thrown AgentFsExportPathError.
+ *
+ * The export writes and removes in the operator's workspace, and its removal is recursive, so it does not
+ * rely on the audit having been built honestly: every change is checked again here, on the path that is
+ * about to be touched. A change is applied only when its path is relative, has no `.` or `..` component,
+ * names something strictly below the workspace (never the workspace itself), and reaches it without
+ * passing through a symbolic link that leads outside the workspace.
+ */
+export function agentFsExportTarget(realBase: string, changePath: unknown): string {
+	if (typeof changePath !== "string" || !changePath) throw new AgentFsExportPathError("refusing an AgentFS change with an empty path");
+	if (changePath.includes("\0")) throw new AgentFsExportPathError("refusing an AgentFS change whose path contains NUL");
+	if (isAbsolute(changePath)) throw new AgentFsExportPathError(`refusing AgentFS change ${changePath}: the path must be relative to the workspace`);
+	const parts = changePath.split("/");
+	if (parts.some((part) => part === "" || part === "." || part === "..")) {
+		throw new AgentFsExportPathError(`refusing AgentFS change ${changePath}: the path has an empty, '.' or '..' component`);
+	}
+	const target = resolve(realBase, changePath);
+	const fromBase = relative(realBase, target);
+	if (!fromBase || fromBase === ".." || fromBase.startsWith(`..${sep}`) || isAbsolute(fromBase)) {
+		throw new AgentFsExportPathError(`refusing AgentFS change ${changePath}: it does not name a path inside ${realBase}`);
+	}
+	// The entry itself may be a symbolic link (removing or replacing a link touches the link, not what it
+	// points to); every directory on the way to it must really be inside the workspace.
+	const realParent = realpathExistingPrefix(dirname(target));
+	const parentFromBase = relative(realBase, realParent);
+	if (parentFromBase === ".." || parentFromBase.startsWith(`..${sep}`) || isAbsolute(parentFromBase)) {
+		throw new AgentFsExportPathError(`refusing AgentFS change ${changePath}: ${dirname(target)} leads outside ${realBase}`);
+	}
+	return target;
+}
+
+/** The workspace an export may touch: an existing directory that is not a filesystem root. */
+function exportBase(baseDir: string): string {
+	if (!isAbsolute(baseDir)) throw new AgentFsExportPathError(`refusing to export into ${baseDir}: the workspace path must be absolute`);
+	const realBase = realpathSync(baseDir);
+	if (!statSync(realBase).isDirectory()) throw new AgentFsExportPathError(`refusing to export into ${realBase}: it is not a directory`);
+	if (parse(realBase).root === realBase) throw new AgentFsExportPathError(`refusing to export into ${realBase}: a filesystem root is not a workspace`);
+	return realBase;
+}
+
 /** Applies only audited owned changes from the AgentFS delta to the host workspace. */
 export function exportOwnedAgentFsChanges(agentFsExecutable: string, dbPath: string, baseDir: string, audit: AgentFsAudit): void {
 	if (audit.errors?.length) throw new Error(agentFsAuditErrorMessage(audit.errors));
 	if (audit.violations.length) throw new Error(`AgentFS contains unowned changes: ${audit.violations.map((change) => change.path).join(", ")}`);
+	// Every path is checked before the first one is applied, so a refused change leaves the workspace untouched.
+	const realBase = exportBase(baseDir);
+	const target = new Map<AgentFsChange, string>(audit.owned.map((change) => [change, agentFsExportTarget(realBase, change.path)]));
+	const at = (change: AgentFsChange): string => target.get(change)!;
 	const directories = audit.owned.filter((change) => change.kind === "directory").sort((left, right) => left.path.length - right.path.length);
 	const files = audit.owned.filter((change) => change.kind === "file");
 	const deletes = audit.owned.filter((change) => change.kind === "delete").sort((left, right) => right.path.length - left.path.length);
-	for (const change of directories) mkdirSync(resolve(baseDir, change.path), { recursive: true, mode: change.mode });
+	for (const change of directories) mkdirSync(at(change), { recursive: true, mode: change.mode });
 	for (const change of files) {
-		const target = resolve(baseDir, change.path);
+		const target = at(change);
 		mkdirSync(dirname(target), { recursive: true });
 		const result = spawnSync(agentFsExecutable, ["fs", dbPath, "cat", `/${change.path}`], { encoding: null, shell: false, maxBuffer: Infinity });
 		if (result.error || result.status !== 0) throw new Error(`failed to export AgentFS path ${change.path}`);
 		writeFileSync(target, result.stdout, { mode: change.mode });
 		if (change.mode !== undefined) chmodSync(target, change.mode);
 	}
-	for (const change of deletes) rmSync(resolve(baseDir, change.path), { recursive: true, force: true });
+	for (const change of deletes) {
+		// Checked a second time at the moment of removal: an earlier step of this export may have changed
+		// what lies on the way to the path.
+		rmSync(agentFsExportTarget(realBase, change.path), { recursive: true, force: true });
+	}
 }
 
 export function expectedAgentFsDb(homeDir: string, sessionId: string): string {

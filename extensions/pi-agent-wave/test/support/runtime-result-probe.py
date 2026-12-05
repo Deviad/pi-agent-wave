@@ -154,7 +154,7 @@ def main():
             os.chdir(original_cwd)
             if resource is not None:
                 try:
-                    failures = core.abort_acpx_attempt(resource)
+                    failures = core.abort_acpx_attempt(Path(str(resource["run_dir"])), resource)
                     result["cleanupFailures"] = failures
                     if not failures:
                         for command in [["ps", "-axo", "pid="], ["mount"]]:

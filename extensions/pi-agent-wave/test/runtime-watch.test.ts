@@ -72,7 +72,7 @@ test("op=watch renders what each running worker is doing from its own terminal a
 		setPaneReaderForTests(stubPaneReader);
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
-		const attemptDir = join(dir, "private-run", "acpx", "worker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
+		const attemptDir = join(dir, "runs", "delegate-graph-herdr-private-run", "acpx", "worker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
 		const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 		const agentId = store.registerAgent({ runId, name: "worker-1", node: operation.node, role: "thinker", transport: "herdr", herdrAgent: "herdr-worker-1", tabId: "w1:t9", herdrPaneId: "w1:p9", acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
 		store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
@@ -130,7 +130,7 @@ test("/graph watch --follow keeps the overview on screen, refreshes on r, opens 
 
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
-		const attemptDir = join(dir, "private-run", "acpx", "worker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
+		const attemptDir = join(dir, "runs", "delegate-graph-herdr-private-run", "acpx", "worker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
 		const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 		setPaneReaderForTests(stubPaneReader);
 		const agentId = store.registerAgent({ runId, name: "worker-1", node: operation.node, role: "thinker", transport: "herdr", herdrAgent: "herdr-worker-1", tabId: "w1:t9", herdrPaneId: "w1:p9", acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
@@ -218,7 +218,7 @@ interface Registered { attemptKey: string; agentId: string; attemptDir: string; 
 function registerWorker(store: GraphStore, dir: string, runId: string, operationId: string, name: string, options: { transport?: "headless" | "herdr"; transientAttempt?: number } = {}): Registered {
 	const operation = store.getOperation(operationId);
 	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: roleOf(operation.node), modelAttempt: operation.model_attempt, transientAttempt: options.transientAttempt ?? operation.transient_attempts, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
-	const attemptDir = join(dir, "private-run", "acpx", name); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
+	const attemptDir = join(dir, "runs", "delegate-graph-herdr-private-run", "acpx", name); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
 	const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 	const transport = options.transport ?? "headless";
 	const paneId = `w1:p-${name}`;
@@ -241,7 +241,7 @@ test("agent list opens on registered dispatch only", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "agent-list-open-")); dirs.push(dir);
 	const originalEnv = { ...process.env };
 	try {
-		const privateRunDir = join(dir, "private-run"); mkdirSync(privateRunDir, { recursive: true });
+		const privateRunDir = join(dir, "runs", "delegate-graph-herdr-private-run"); mkdirSync(privateRunDir, { recursive: true });
 		let startBehaviour: "register" | "preflight" = "preflight";
 		let planned: ReturnType<typeof createHeadlessAcpxAttemptIdentity> | null = null;
 		const tool = await harnessWith(dir, async (_command, args) => {

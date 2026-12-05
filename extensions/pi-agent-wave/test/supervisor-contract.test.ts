@@ -46,7 +46,7 @@ async function harness(dir: string): Promise<Record<string, any>> {
 function settledThinker(store: GraphStore, dir: string, runId: string, operationId: string, answerText: string): string {
 	const operation = store.getOperation(operationId);
 	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: "thinker", modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel: MODEL, agent: "codex" });
-	const attemptDir = join(dir, "private-run", "acpx", "thinker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
+	const attemptDir = join(dir, "runs", "delegate-graph-herdr-private-run", "acpx", "thinker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
 	const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 	const agentId = store.registerAgent({ runId, name: "thinker-1", node: operation.node, role: "thinker", transport: "headless", selectedModel: MODEL, modelAttempt: operation.model_attempt, acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
 	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
@@ -147,7 +147,7 @@ test("a thinker without a retained candidate is pointed at op=retry, not op=deci
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const operation = store.getOperation(operationId);
 		const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: "codex" });
-		const attemptDir = join(dir, "private-run", "acpx", "thinker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
+		const attemptDir = join(dir, "runs", "delegate-graph-herdr-private-run", "acpx", "thinker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
 		const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 		const agentId = store.registerAgent({ runId, name: "thinker-1", node: operation.node, role: "thinker", transport: "headless", selectedModel: MODEL, modelAttempt: 0, acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
 		store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });

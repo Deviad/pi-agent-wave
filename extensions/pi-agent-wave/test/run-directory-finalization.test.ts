@@ -12,8 +12,10 @@ afterEach(() => { for (const directory of directories.splice(0)) rmSync(director
 function fixture(): { root: string; runId: string; privateRunDir: string; store: GraphStore } {
 	const root = mkdtempSync(join(tmpdir(), "run-finalize-"));
 	directories.push(root);
-	const privateRunDir = join(root, "run-private");
-	mkdirSync(privateRunDir, { mode: 0o700 });
+	// The launcher's own location and name: <graph home>/runs/delegate-graph-herdr-<label>. Finalization
+	// refuses anything else (lib/run-directory.ts).
+	const privateRunDir = join(root, "runs", "delegate-graph-herdr-run-finalize.fixture");
+	mkdirSync(privateRunDir, { recursive: true, mode: 0o700 });
 	const store = new GraphStore({ dbPath: join(root, "graph.db") });
 	return { root, runId: "run_finalize", privateRunDir, store };
 }

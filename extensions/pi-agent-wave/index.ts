@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
 import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeAttempt, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
 import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
@@ -23,10 +23,13 @@ import routePicker from "./route-picker.ts";
 import { requireRuntime } from "./require-runtime.ts";
 import { GraphStore, roleForNode } from "./store.ts";
 import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, processLabel, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation } from "./agent-list.ts";
+import { collectDeadlineMs, collectIntervalMs, serializeCollection, WakeAcknowledgements, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import { waitForCollectionLock } from "./lib/collection-lock.ts";
 import { parseAcpAgent } from "./lib/acpx-types.ts";
 import { parseWorkerTransportKind } from "./lib/worker-transport.ts";
 import { DEFAULT_IGNORED_PATHS, ownedRelativePaths, realpathExistingPrefix } from "./lib/agentfs-sandbox.ts";
 import { ORPHAN_RECOVERY, runLiveness } from "./lib/liveness.ts";
+import { assertRunDirectory, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { selectTransport } from "./scripts/delegate.ts";
 import { resolveAgentDir } from "./lib/agent-paths.mjs";
 import { attachHostServices, loadHostServices, resolveHostServicesPath, type AttachedHostService } from "./lib/host-services.mjs";
@@ -388,11 +391,12 @@ interface RunInitializationRequest {
 	readonly workspaceRoot?: string;
 	readonly dispatchWorkspaceRoot?: string;
 	readonly inputs?: readonly RunInputDeclaration[];
+	readonly supervisorSessionId?: string;
 }
 
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
-	const options = { workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd };
+	const options = { workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, supervisorSessionId: request.supervisorSessionId };
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	const base = validated.root ?? validated.dispatchRoot ?? cwd;
 	const issues = taskPathIssues(request.task, base);
@@ -681,11 +685,23 @@ function settlementFromEvidence(attemptKey: string, evidencePath: string): Runti
  * leaves a directory that no `collect` will ever reach and therefore that `finalizeRunDirectory` can
  * never remove. A registered worker keeps its directory; nothing here touches a live attempt.
  */
-function discardUnlaunchedRunDirectory(privateRunDir: string): void {
-	rmSync(privateRunDir, { recursive: true, force: true });
+function discardUnlaunchedRunDirectory(graphStore: GraphStore, privateRunDir: string): void {
+	// This runs while another failure is being reported, so a refused path removes nothing and does not
+	// replace that failure. Removal itself goes through the ownership check (lib/run-directory.ts).
+	try {
+		removeRunDirectory(graphStore.dbPath, privateRunDir);
+	} catch (error) {
+		if (!(error instanceof RunDirectoryError)) throw error;
+	}
 }
 
+/**
+ * Retains the records a collection reported inside the run directory, then removes the directory.
+ * Throws RunDirectoryError before copying or removing anything when `privateRunDir` is not a run
+ * directory of this graph database: a path derived from a database row is never removed on trust.
+ */
 export function finalizeRunDirectory(graphStore: GraphStore, runId: string, privateRunDir: string, result: Record<string, unknown>): void {
+	assertRunDirectory(graphStore.dbPath, privateRunDir);
 	for (const key of ["settlementEvidencePath", "cleanupEvidencePath", "captureRetainedPath", "diagnosticsPath"] as const) {
 		const value = result[key];
 		// Diagnostics and failure bundles found during collection were already retained and reported under
@@ -694,7 +710,7 @@ export function finalizeRunDirectory(graphStore: GraphStore, runId: string, priv
 		if (typeof value !== "string" || !value || !value.startsWith(`${privateRunDir}/`) || !existsSync(value)) continue;
 		result[key] = retainRunRecord(graphStore, runId, value);
 	}
-	rmSync(privateRunDir, { recursive: true, force: true });
+	removeRunDirectory(graphStore.dbPath, privateRunDir);
 }
 
 /**
@@ -711,9 +727,20 @@ async function closeEndedRunTabs(graphStore: GraphStore, pi: ExtensionAPI, runId
 	return { tabCleanup: tabs, tabCleanupEvidencePath: path };
 }
 
-async function collectRuntimeAttempt(graphStore: GraphStore, pi: ExtensionAPI, runId: string, operationId: string, agent: AgentRow, privateRunDir: string, progress: (kind: string, details: Record<string, unknown>) => void): Promise<Record<string, unknown>> {
+/**
+ * `limits` is the bound automatic collection runs under; a manual `op=collect` passes none and keeps the
+ * launcher's own wait. Under a limit the launcher is told how long to wait for the result file (half the
+ * budget, so it can tear the attempt down and report in order), and the abort signal stops the launcher
+ * process outright when the whole budget is spent. This function returns or throws only after that
+ * process has exited, which is what lets the caller hold the attempt's lock until then.
+ */
+async function collectRuntimeAttempt(graphStore: GraphStore, pi: ExtensionAPI, runId: string, operationId: string, agent: AgentRow, privateRunDir: string, progress: (kind: string, details: Record<string, unknown>) => void, limits?: CollectionLimits): Promise<Record<string, unknown>> {
 	const attemptKey = agent.acpx_attempt_key;
 	if (!attemptKey) throw new Error(`operation ${operationId} has no runtime attempt key`);
+	// Nothing below may settle, wait on or read a directory that is not a run directory. The launcher
+	// refuses such a path too (delegate_core.py: require_run_dir); stopping here keeps that refusal from
+	// being recorded as an ordinary worker failure and followed by a removal.
+	assertRunDirectory(graphStore.dbPath, privateRunDir);
 	const registered = graphStore.runtimeAttempt(attemptKey);
 	const postSettlementFailures: string[] = [];
 	const configurationSelfWrites: Record<string, unknown>[] = [];
@@ -742,12 +769,18 @@ async function collectRuntimeAttempt(graphStore: GraphStore, pi: ExtensionAPI, r
 			progress("runtime_attempt_failed", { runId, operationId, agentName: agent.name, attemptKey, diagnosticsPath: tornDown.diagnosticsPath, via: "retained-teardown" });
 			return { runId, operationId, agentName: agent.name, attempt, settled: true, candidate: null, reason: tornDown.reason, diagnosticsPath: tornDown.diagnosticsPath, state: graphStore.getState(runId), operation: graphStore.getOperation(operationId) };
 		}
-		const execute = executor(pi);
 		const delegate = join(EXTENSION_DIR, "scripts", "delegate.ts");
-		const waited = await execute(process.execPath, ["--experimental-strip-types", delegate, "--transport", agent.transport, "--", "wait", privateRunDir, agent.name]);
-		if (waited.exitCode !== 0) {
-			const reason = (waited.stderr || waited.stdout || "worker wait failed").trim();
+		const waitArgs = ["--experimental-strip-types", delegate, "--transport", agent.transport, "--", "wait", privateRunDir, agent.name];
+		if (limits) waitArgs.push("--timeout-ms", String(Math.max(1000, Math.floor(limits.timeoutMs / 2))));
+		const exited = await pi.exec(process.execPath, waitArgs, limits ? { signal: limits.signal } : undefined);
+		const waited = { exitCode: exited.code, stdout: exited.stdout, stderr: exited.stderr };
+		const stopped = limits?.signal.aborted === true && exited.killed === true;
+		if (waited.exitCode !== 0 || stopped) {
+			const reason = stopped ? `collection stopped after ${limits.timeoutMs} ms: the launcher was terminated before it reported` : (waited.stderr || waited.stdout || "worker wait failed").trim();
 			settlementEvidencePath = runtimeSettlementFile(privateRunDir);
+			// A launcher stopped mid-flight proves nothing about the worker, so nothing is settled from it: the
+			// caller's retry bound decides, and the next capture reads whatever the launcher left behind.
+			if (!settlementEvidencePath && stopped) throw new Error(reason);
 			if (!settlementEvidencePath) {
 				const diagnostics = retainedFailureDiagnostics(privateRunDir, graphStore, runId);
 				const attempt = graphStore.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", exitCode: null, error: diagnostics ? `${reason}\nretained worker diagnostics: ${diagnostics}` : reason } });
@@ -777,6 +810,102 @@ async function collectRuntimeAttempt(graphStore: GraphStore, pi: ExtensionAPI, r
 
 const ANSWER_PREVIEW_BYTES = 16 * 1024;
 const VERDICT_TAIL_BYTES = 4 * 1024;
+
+/**
+ * The session's automatic collector: one interval per session, started when this session owns work that can
+ * finish and stopped as soon as it owns nothing active, so an idle supervisor leaves no timer behind.
+ */
+let autoCollector: WorkerCollector | null = null;
+/** Wake-ups submitted to the session and not yet acknowledged by its `input` or `before_agent_start` event. */
+const wakeAcknowledgements = new WakeAcknowledgements();
+/** How long a manual `op=collect` waits for another process that is collecting the same attempt. */
+const MANUAL_COLLECT_LOCK_WAIT_MS = 10 * 60_000;
+let autoCollectorOwner: string | null = null;
+
+/**
+ * Runs this process initialized for a supervisor that has no session identity. Such a run records no owner,
+ * so the process that created it is the only thing that can claim it; a second supervisor on the same
+ * database owns none of them. A run initialized by an identified session is never kept here: its owner is
+ * the recorded `runs.supervisor_session_id`, which survives a session switch inside one process.
+ */
+const identitylessRunsThisProcess = new Set<string>();
+
+/** The collector's identity: the session that owns it, or this process for a supervisor without one. */
+function collectorOwnerOf(ctx: ExtensionContext | undefined): { sessionId: string | null; owner: string } {
+	const sessionId = ctx?.sessionManager?.getSessionId?.() ?? null;
+	return { sessionId, owner: sessionId ?? `process-${process.pid}` };
+}
+
+/** Records a run this process initialized; only a run with no recorded session is owned by the process. */
+export function rememberOwnedRun(runId: string, supervisorSessionId: string | null | undefined): void {
+	if (supervisorSessionId === null || supervisorSessionId === undefined) identitylessRunsThisProcess.add(runId);
+}
+
+/**
+ * Ends this module's collector and forgets its owner. A sweep still in flight delivers nothing afterwards,
+ * so a wake-up never lands in the session that replaced the owner. A test calls it before removing its
+ * scratch directories.
+ */
+export function stopAutoCollector(): void {
+	autoCollector?.dispose();
+	autoCollector = null;
+	autoCollectorOwner = null;
+}
+
+/**
+ * Starts (or reuses) the collector for the calling supervisor. An identified session owns exactly the runs
+ * recorded for it; a supervisor without an identity owns the unrecorded runs this process created. Anything
+ * else is never read, so two supervisors, or two sessions of one process, never collect one worker.
+ */
+export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | undefined, store: () => GraphStore): WorkerCollector | null {
+	const { sessionId, owner } = collectorOwnerOf(ctx);
+	if (autoCollector && autoCollectorOwner === owner) { autoCollector.start(); return autoCollector; }
+	stopAutoCollector();
+	const owned = (): string[] => {
+		if (sessionId !== null) {
+			try { return store().runsForSupervisor(sessionId); } catch { return []; /* a refusing store owns nothing */ }
+		}
+		const runIds: string[] = [];
+		for (const runId of identitylessRunsThisProcess) {
+			try {
+				if (store().getRun(runId).supervisor_session_id === null) runIds.push(runId);
+				else identitylessRunsThisProcess.delete(runId);
+			} catch { identitylessRunsThisProcess.delete(runId); }
+		}
+		return runIds;
+	};
+	const collector = new WorkerCollector({
+		store: store(),
+		runIds: owned,
+		collect: (candidate: CollectionCandidate, limits: CollectionLimits) => collectOwnedAttempt(store(), pi, candidate, limits),
+		brief: (runId, operationId, attempt) => decisionBrief(store(), runId, operationId, attempt),
+		deliver: async (message: string) => {
+			// In-session only: the queued user message is the wake. `sendUserMessage` returns before the session
+			// has taken the prompt, so the delivery counts only once the session's own event acknowledges it.
+			const accepted = await wakeAcknowledgements.submit(message, (text) => pi.sendUserMessage(text, { deliverAs: "followUp" }));
+			if (accepted) { try { ctx?.ui?.notify(message.split("\n")[0], "info"); } catch { /* a UI failure never blocks the wake */ } }
+			return accepted;
+		},
+		// The session this collector was built for must still be the one the context reports.
+		active: () => collectorOwnerOf(ctx).owner === owner,
+		idle: () => owned().every((runId) => { try { return store().getRun(runId).status !== "active"; } catch { return true; } }),
+		deadlineMs: collectDeadlineMs(),
+	}, collectIntervalMs());
+	autoCollector = collector;
+	autoCollectorOwner = owner;
+	collector.start();
+	return collector;
+}
+
+/** The capture half of `op=collect`, shared with the sweep so both settle and retain identically. */
+async function collectOwnedAttempt(store: GraphStore, pi: ExtensionAPI, candidate: CollectionCandidate, limits: CollectionLimits): Promise<Record<string, unknown>> {
+	const agent = store.agents(candidate.runId).find((item) => item.id === candidate.agentId);
+	if (!agent?.acpx_cancel_script) throw new Error(`operation ${candidate.operationId} has no collectable worker`);
+	const privateRunDir = runDirectoryOfAgent(store.dbPath, agent);
+	const captured = await collectRuntimeAttempt(store, pi, candidate.runId, candidate.operationId, agent, privateRunDir, () => {}, limits);
+	finalizeRunDirectory(store, candidate.runId, privateRunDir, captured);
+	return captured;
+}
 
 /**
  * What the supervisor needs in order to decide a settled candidate, so it never has to find the answer on disk.
@@ -966,8 +1095,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		promptSnippet: "Use delegate_graph for every /delegate graph transition; never invent or skip edges.",
 		promptGuidelines: [
 			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
-			"Per operation: op=next, op=dispatch, op=collect, op=decide, then op=next again. op=cancel with runId ends the whole run; an operationId does not limit it to one step.",
-			"op=collect returns the retained answer, its VERDICT line and a decide template: reuse that template's operationId, verdict and payload shape in op=decide, and send the verdict it names rather than one you derive from the answer's prose.",
+			"Per operation: op=next, op=dispatch, then wait: a finished worker's result is collected and delivered to this session automatically, as its retained answer, VERDICT line and decide template. Never poll for it and never open a view to trigger it. op=cancel with runId ends the whole run; an operationId does not limit it to one step.",
+			"The delivered decide template carries the operationId, verdict and payload shape to reuse in op=decide, and its verdict is the one to send rather than one derived from the answer's prose. op=collect captures the same worker by hand and is the recovery path when a delivered outcome reports a failed capture.",
 			"op=decide takes decision accepted or rejected plus a reason; an accepted decision at review, test, audit or source_search also needs one of that node's verdicts, which the collect brief lists with what each one does. A review that finds defects is accepted with FAIL, not rejected: acceptance sends the findings to implement as one more fix iteration. thinker_plan and thinker_split need payload.slices (id, name, task, ownedPaths on the build graph); coding and operational candidates need op=integrate first.",
 			"A run reported as stranded is recovered with op=correct using the candidateId and verdict the status or next response names; the original decision stays in the audit history. Never edit the graph database by hand.",
 			"op=resolve (retry, defer, abort, escalate) is only for a parked run (awaiting_user, deferred, blocked); it is refused while the run is active.",
@@ -980,6 +1109,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
 			try {
 				const graphStore = getStore();
+				// Every graph call by a session with an identity re-arms its collector: a dispatch, a retry and a resume
+				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
+				ensureAutoCollector(pi, ctx, getStore);
 				const progress = (kind: string, details: Record<string, unknown>) => onUpdate?.(textResult({ kind, ...details }));
 				if (params.op === "init") {
 					// Direct/headless initialization is deterministic and never invokes the picker.
@@ -988,7 +1120,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const state = initializePreparedRun(graphStore, {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
 						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, inputs: params.inputs,
+						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					}, resolved, ctx.cwd ?? process.cwd());
+					rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
 					progress("run_created", { runId: state.runId, graph: params.graph ?? "build", status: state.status });
 					return textResult({ state, next: graphStore.next(state.runId), supervisorInstructions: supervisorContract(state.runId, params.graph ?? "build", required(params.task, "task"), graphStore.policy(state.runId)) });
 				}
@@ -1097,6 +1231,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						const initialized = await execute(process.execPath, ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "init", `${runId}-${operationId}`]);
 						if (initialized.exitCode !== 0) throw new Error(initialized.stderr || initialized.stdout || "headless init failed");
 						const privateRunDir = initialized.stdout.trim();
+						// `init` must name a directory inside the run root; anything else is not written to or removed.
+						assertRunDirectory(graphStore.dbPath, privateRunDir);
 						const taskFile = join(privateRunDir, "task.md");
 						let evidence: ReturnType<typeof materializeRuntimeEvidence>;
 						try {
@@ -1104,7 +1240,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							writeFileSync(taskFile, `${operation.task}\n${evidence.taskSuffix}${preparation?.result.status === "ready" ? "\nDependencies are host-prepared. Report missing dependencies to the supervisor; do not install them in the worker.\n" : ""}`, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);
 						} catch (error) {
-							discardUnlaunchedRunDirectory(privateRunDir);
+							discardUnlaunchedRunDirectory(graphStore, privateRunDir);
 							throw error;
 						}
 						progress("runtime_evidence_materialized", { runId, operationId, ledgerPath: evidence.ledgerPath, answers: evidence.answers.length });
@@ -1126,7 +1262,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								const reason = startOutput.slice(precondition.index).split("\n")[0].trim();
 								const refused = graphStore.retryRuntimeAttempt({ runId, operationId, error: reason, launched: { modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts } });
 								progress("dispatch_refused_by_precondition", { runId, operationId, status: refused.state.status });
-								discardUnlaunchedRunDirectory(privateRunDir);
+								discardUnlaunchedRunDirectory(graphStore, privateRunDir);
 								return textResult({ runId, operationId, dispatched: false, blocked: "precondition", reason, state: refused.state, operation: refused.operation });
 							}
 							const preflight = /worker preflight:/.exec(startOutput);
@@ -1135,7 +1271,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								// No worker was registered, so the launch failure is classified through the fenced replacement path.
 								const blocked = graphStore.retryRuntimeAttempt({ runId, operationId, error: reason, launched: { modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts } });
 								progress("dispatch_blocked_by_preflight", { runId, operationId, reason, status: blocked.state.status, modelAttempt: blocked.operation.model_attempt });
-								discardUnlaunchedRunDirectory(privateRunDir);
+								discardUnlaunchedRunDirectory(graphStore, privateRunDir);
 								return textResult({
 									runId,
 									operationId,
@@ -1147,7 +1283,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 									retry: blocked.retry ?? null,
 								});
 							}
-							discardUnlaunchedRunDirectory(privateRunDir);
+							discardUnlaunchedRunDirectory(graphStore, privateRunDir);
 							throw new Error(started.stderr || started.stdout || "headless start failed");
 						}
 						const launch: unknown = JSON.parse(started.stdout);
@@ -1159,7 +1295,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						};
 						const agentName = launchText("agent");
 						const sessionId = launchText("acpx-session");
-						const agentId = graphStore.registerAgent({ runId, name: agentName, node: operation.node, role, transport: workerTransport, herdrAgent: workerTransport === "herdr" ? launchText("agent") : undefined, tabId: workerTransport === "herdr" ? launchText("tab") : undefined, herdrPaneId: workerTransport === "herdr" ? launchText("pane") : undefined, policyDigest: next.policy.digest, selectedModel, modelAttempt: operation.model_attempt, acpAgent: parseAcpAgent(launchText("acp-agent")), acpxRecordId: sessionId, acpxSessionId: sessionId, acpxState: "alive", acpxAttemptKey: launchText("acpx-attempt-key"), agentFsSessionId: launchText("agentfs-session"), agentFsDbPath: launchText("agentfs-db"), acpxCancelScript: launchText("acpx-cancel-script"), currentTask: operation.task });
+						const agentId = graphStore.registerAgent({ runId, name: agentName, node: operation.node, role, transport: workerTransport, herdrAgent: workerTransport === "herdr" ? launchText("agent") : undefined, tabId: workerTransport === "herdr" ? launchText("tab") : undefined, herdrPaneId: workerTransport === "herdr" ? launchText("pane") : undefined, policyDigest: next.policy.digest, selectedModel, modelAttempt: operation.model_attempt, acpAgent: parseAcpAgent(launchText("acp-agent")), acpxRecordId: sessionId, acpxSessionId: sessionId, acpxState: "alive", acpxAttemptKey: launchText("acpx-attempt-key"), agentFsSessionId: launchText("agentfs-session"), agentFsDbPath: launchText("agentfs-db"), acpxCancelScript: launchText("acpx-cancel-script"), runDirectory: privateRunDir, currentTask: operation.task });
 						{
 							// The launch identity is re-derived from frozen graph facts and must reproduce the worker's attempt key.
 							const identity = resolveAcpxPlan({ runId, operationId, role, modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel, transport: workerTransport, herdrAgent: workerTransport === "herdr" ? launchText("agent") : undefined, herdrTabId: workerTransport === "herdr" ? launchText("tab") : undefined, herdrPaneId: workerTransport === "herdr" ? launchText("pane") : undefined });
@@ -1183,9 +1319,31 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const agent = graphStore.agents(runId).find((candidate) => candidate.id === operation.agent_id);
 					if (!agent) throw new Error(`operation ${operationId} has no registered runtime attempt to collect`);
 					if (!agent.acpx_cancel_script) throw new Error(`operation ${operationId} has no collectable worker`);
-					const privateRunDir = dirname(dirname(dirname(agent.acpx_cancel_script)));
-					const collected = await collectRuntimeAttempt(graphStore, pi, runId, operationId, agent, privateRunDir, progress);
-					finalizeRunDirectory(graphStore, runId, privateRunDir, collected);
+					const attemptKey = graphStore.runtimeAttemptByOperation(operationId)?.attemptKey;
+					// One queue per attempt: the sweep and this call must never capture the same worker twice.
+					const collected = await serializeCollection(attemptKey ?? operationId, async () => {
+						// Another process may be collecting this attempt (its owner's automatic sweep): wait for it,
+						// then read the attempt again inside collectRuntimeAttempt, so its capture is reused, not raced.
+						const unlock = await waitForCollectionLock(graphStore.dbPath, attemptKey ?? operationId, MANUAL_COLLECT_LOCK_WAIT_MS);
+						try {
+							const privateRunDir = runDirectoryOfAgent(graphStore.dbPath, agent);
+							const capture = await collectRuntimeAttempt(graphStore, pi, runId, operationId, agent, privateRunDir, progress);
+							finalizeRunDirectory(graphStore, runId, privateRunDir, capture);
+							return capture;
+						} catch (error) {
+							// Automatic collection had already given up on this attempt and pointed here. When the manual
+							// capture cannot be made either, the attempt is settled failed so op=retry can replace it;
+							// the run directory is left as it is, because nothing was captured from it.
+							const gaveUp = attemptKey ? graphStore.collectionState(attemptKey) : null;
+							if (!attemptKey || !gaveUp?.failedAt || graphStore.runtimeAttempt(attemptKey).outcome) throw error;
+							const reason = `manual collection failed after automatic collection gave up: ${error instanceof Error ? error.message : String(error)}\n${gaveUp.failure ?? ""}`.trim();
+							const attempt = graphStore.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", exitCode: null, error: reason } });
+							progress("runtime_attempt_failed", { runId, operationId, agentName: agent.name, attemptKey, diagnosticsPath: null, via: "manual-collect-after-collection-failure" });
+							return { runId, operationId, agentName: agent.name, attempt, settled: true, candidate: null, reason, note: "Nothing could be captured, and nothing was removed. The attempt is settled failed; replace it with op=retry.", state: graphStore.getState(runId), operation: graphStore.getOperation(operationId) };
+						} finally { unlock(); }
+					});
+					// This result is the delivery: the same outcome must not also arrive as a background wake-up.
+					if (attemptKey) graphStore.markCollectionNotified(attemptKey);
 					return textResult(collected);
 				}
 				if (params.op === "integrate") {
@@ -1265,7 +1423,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			const resolved = await resolvePolicy(policyInput, executor(pi));
 			const story = `${slug(selected.task)}-${Date.now().toString(36)}`;
 			try {
-				const state = initializePreparedRun(getStore(), { story, graph: selected.graph, task: selected.task }, resolved, ctx.cwd ?? process.cwd());
+				const state = initializePreparedRun(getStore(), { story, graph: selected.graph, task: selected.task, supervisorSessionId: ctx.sessionManager?.getSessionId?.() }, resolved, ctx.cwd ?? process.cwd());
+				rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
 				pi.setSessionName(`delegate: ${story}`);
 				pi.sendUserMessage(supervisorContract(state.runId, selected.graph, selected.task, getStore().policy(state.runId)));
 			} catch (error) {
@@ -1275,7 +1434,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_shutdown", () => { closeAgentList("session ended"); stopFollow("session ended"); });
+	// A resumed session parks nothing: arming here replays any delivery a shutdown interrupted, with no tool call.
+	pi.on("session_start", (_event, ctx) => { ensureAutoCollector(pi, ctx, getStore); });
+	// The session's acknowledgement of a wake-up: queued behind a running turn, or a turn started on it.
+	pi.on("input", (event) => { if (event.streamingBehavior) wakeAcknowledgements.acknowledge(event.text); });
+	pi.on("before_agent_start", (event) => { wakeAcknowledgements.acknowledge(event.prompt); });
+	pi.on("session_shutdown", () => { closeAgentList("session ended"); stopFollow("session ended"); stopAutoCollector(); });
 
 	pi.registerCommand("graph", {
 		description: "Inspect, focus, resume, or prune Delegate Graph runs.",

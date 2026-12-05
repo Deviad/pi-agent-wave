@@ -14,7 +14,7 @@ The package provides `/delegate`, `/graph`, `/failover`, the `delegate_graph` an
 
 ## How it works
 
-A **supervisor** (Pi running the `delegate_graph` tool) coordinates a run without doing the work itself. It reads the next pending operation from a shared **GraphStore**, dispatches one **worker** for it, collects the worker's evidence, and advances the graph only when that evidence satisfies the operation's gate. Workers never talk to each other; every hand-off flows through the supervisor and the GraphStore event ledger.
+A **supervisor** (Pi running the `delegate_graph` tool) coordinates a run without doing the work itself. It reads the next pending operation from a shared **GraphStore**, dispatches one **worker** for it, and advances the graph only when that worker's evidence satisfies the operation's gate. Workers never talk to each other; every hand-off flows through the supervisor and the GraphStore event ledger. The supervisor does not poll for a worker: its extension collects the attempt by itself the moment the worker finishes and wakes it with a message carrying the recorded outcome and the `op=decide` template, so a supervisor that has moved on to other work, or is idle in another window, still advances the run.
 
 Each worker is one ACPX agent, chosen by the run's frozen model policy for its role: `openai-codex/*` models run on Codex, `claude-code/*` models run on Claude, and every other model runs on Pi. The worker executes inside an AgentFS sandbox with a materialized, provider-scoped credential and a private configuration snapshot.
 
@@ -25,7 +25,7 @@ flowchart TB
     subgraph SUP["Supervisor: Pi running delegate_graph"]
         next["op=next<br/>pending operation + frozen route"]
         dispatch["op=dispatch<br/>launch one worker"]
-        collect["op=collect<br/>settle from evidence"]
+        collect["automatic collect<br/>settle when the worker finishes"]
         decide["op=decide<br/>advance the graph"]
     end
 

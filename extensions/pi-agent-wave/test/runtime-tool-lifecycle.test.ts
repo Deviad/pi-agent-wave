@@ -52,7 +52,7 @@ test("an enabled adapter lets a runtime-v1 run initialize, settle from durable e
 		// Register the worker attempt the way dispatch does, with its private run directory on disk, but no live worker.
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
-		const privateRunDir = join(dir, "private-run"); const attemptDir = join(privateRunDir, "acpx", "worker-1"); mkdirSync(attemptDir, { recursive: true });
+		const privateRunDir = join(dir, "runs", "delegate-graph-herdr-private-run"); const attemptDir = join(privateRunDir, "acpx", "worker-1"); mkdirSync(attemptDir, { recursive: true });
 		const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 		const agentId = store.registerAgent({ runId, name: "worker-1", node: operation.node, role: "thinker", transport: "headless", acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, policyDigest: store.policy(runId).digest, selectedModel: "openai-codex/gpt-5.6-sol", modelAttempt: 0, currentTask: operation.task });
 		store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
@@ -97,7 +97,7 @@ test("a transient runtime failure is replaced through op=retry and only the next
 
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
-		const privateRunDir = join(dir, "private-run"); const attemptDir = join(privateRunDir, "acpx", "worker-1"); mkdirSync(attemptDir, { recursive: true });
+		const privateRunDir = join(dir, "runs", "delegate-graph-herdr-private-run"); const attemptDir = join(privateRunDir, "acpx", "worker-1"); mkdirSync(attemptDir, { recursive: true });
 		const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 		const agentId = store.registerAgent({ runId, name: "worker-1", node: operation.node, role: "thinker", transport: "headless", acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, policyDigest: store.policy(runId).digest, selectedModel: "openai-codex/gpt-5.6-sol", modelAttempt: 0, currentTask: operation.task });
 		store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });

@@ -54,7 +54,7 @@ async function startDeadAttempt(dir: string, options: { cancelExit: number; stat
 	const init = parsed(await tool.execute("init", { op: "init", story: "dead-attempt", graph: "build", task: "Plan the wave" }, undefined, () => {}, {} as ExtensionContext));
 	if (init.error) throw new Error(`init failed: ${init.error}`);
 	const operation = init.next.operations[0];
-	const privateRunDir = join(dir, "run-private");
+	const privateRunDir = join(dir, "runs", "delegate-graph-herdr-run-private");
 	const attemptDir = join(privateRunDir, "acpx", "dg-dead-thinker");
 	mkdirSync(attemptDir, { recursive: true });
 	const diagnosticsPath = join(privateRunDir, `failure-${operation.id}.json`);

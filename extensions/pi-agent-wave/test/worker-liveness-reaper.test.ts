@@ -36,7 +36,7 @@ function staleAttempt(root: string, dbPath = join(root, "graph.db"), transientAt
 		const seed = new Database(dbPath);
 		try { seed.query("UPDATE operations SET transient_attempts=? WHERE id=?").run(transientAttempts, operation.id); } finally { seed.close(); }
 	}
-	const attemptDir = join(root, "run-private", "acpx", "dg-stale-thinker");
+	const attemptDir = join(root, "runs", "delegate-graph-herdr-run-private", "acpx", "dg-stale-thinker");
 	mkdirSync(attemptDir, { recursive: true });
 	const cancelScript = join(attemptDir, "cancel-acpx.sh");
 	writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
@@ -118,7 +118,7 @@ async function withOrphan(transientAttempts: number, body: (input: { runId: stri
 		const seeded = staleAttempt(root, dbPath, transientAttempts);
 		const { runId, operationId } = seeded;
 		seeded.store.close();
-		rmSync(join(root, "run-private"), { recursive: true });
+		rmSync(join(root, "runs", "delegate-graph-herdr-run-private"), { recursive: true });
 		const { default: extension } = await import(`../index.ts?liveness=${Date.now()}-${transientAttempts}`);
 		let tool: Record<string, any> = {};
 		extension({

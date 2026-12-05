@@ -123,7 +123,7 @@ describe("story ledger", () => {
 				.run("run_reclaimed", "story-a", "build", "Old task", "cancelled", "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z");
 			// A run directory is three levels above its operation's cancel launcher, which is how prune
 			// resolves it exactly instead of guessing at /tmp names.
-			const runDirectory = join(root, "delegate-graph-herdr-run-reclaimed-op-1.abc");
+			const runDirectory = join(root, "runs", "delegate-graph-herdr-run-reclaimed-op-1.abc");
 			const attempt = join(runDirectory, "acpx", "dg_reclaimed_thinker_0001");
 			mkdirSync(attempt, { recursive: true, mode: 0o700 });
 			writeFileSync(join(attempt, "cancel-acpx.sh"), "#!/bin/sh\n", { mode: 0o700 });
