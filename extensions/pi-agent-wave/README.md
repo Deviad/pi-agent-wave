@@ -4,6 +4,22 @@ pi-agent-wave gives Pi a durable, evidence-gated delegation graph. A supervisor 
 
 This document is the reference for installing, configuring, and operating the package. The repository root README covers the product overview and the Air journey.
 
+## Independent review and dispatch
+
+For a closed question, call `delegate_graph` from the repository root, for example:
+
+```json
+{"op":"init","graph":"build","story":"coverage-review","task":"Check the exclusion regression and state limitations.","reviewPaths":["scripts/check-changed-coverage.sh","tests/architecture/test_hook_gates.py"],"modelPolicy":{"kind":"auto"}}
+```
+
+This creates a separate review, never a shortcut in a running build. Include every file needed for execution, including relevant untracked files. Wave snapshots HEAD and the before/after bytes and executable bits of 1–128 named regular files (32 MiB combined), including deletions. The reviewer gets a projected working tree, a separate base directory and declared `inputs`, not the live checkout as its working directory. This is not a host-read security boundary. No dependency installation or host services. Set `evidenceOnly:true` to omit the ACP terminal; choose a reviewer capable of reading evidence without it.
+
+Use `op:next` with `compact:true` and the run ID. Send each `actions[].dispatch` unchanged. Pass a non-null `after` back to `next` for another page; request a fresh page if the cursor is stale. Omit `compact` for operation details. A null revision denotes a workflow without a frozen review. A launch marked for reconciliation may already have started: inspect its records before taking further action.
+
+Wait for collection. Verify the cases, commands, findings, results and limitations. The report must include `REVISION: <digest>` and end with `VERDICT: PASS` or `VERDICT: FAIL`. Accept a credible report with `op:decide`, its verdict and a reason. FAIL records findings; neither outcome substitutes for build gates. Check `op:status` before reuse: a historical result is not approval. A digest covers named inputs only and cannot lock out external editors. An identical request returns the latest review in that story and workspace if it still matches. To replace it, authorize the changes and supply `previousRunId` at init. The reviewer must repeat checks, including unresolved regressions; a report retained at replacement time accompanies the request.
+
+Optional `autoDispatch:true` on `decide` authorizes the owning session to dispatch fresh read-only successors when that decision advances the node. It does not decide, retry, authorize services, integrate or commit. Restart reconciles unclaimed work for that session. Stop on blockers and resolve them explicitly. Default dispatch remains manual.
+
 ## Contents
 
 | Section | What it covers |

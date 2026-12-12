@@ -86,6 +86,8 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		`run ${runId} | graph=${state.graph} | node=${state.currentNode} | status=${state.status} | round=${state.round} | fix=${state.fixIteration} | policy=${policy} | digest=${frozen.digest}${workspace ? ` | workspace=home:${workspace}` : ""}`,
 		"agent | node | transport | policy | tier | model | attempt | status | current task | last activity",
 	];
+	const review = store.reviewStatus(runId);
+	if (review) lines.splice(1, 0, `independent review ${review.revision} | ${review.current ? "current" : "historical, not approval"} | verdict=${review.verdict ?? "pending"}${review.blocker ? ` | ${review.blocker}` : ""}`);
 	{
 		for (const operation of store.next(runId).operations) {
 			const attempt = operation.runtimeAttempt;

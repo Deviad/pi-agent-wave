@@ -9,7 +9,9 @@ import { GraphStore, CURRENT_SCHEMA_VERSION } from "../store.ts";
 import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
-import { decisionBrief } from "../index.ts";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { decisionBrief, initializePreparedRun, materializeRuntimeEvidence } from "../index.ts";
 import { VERDICT_VOCABULARY } from "../graph-core.ts";
 
 /**
@@ -20,8 +22,80 @@ import { VERDICT_VOCABULARY } from "../graph-core.ts";
  */
 
 const dirs: string[] = [];
+
+for (const verdict of ["PASS", "FAIL"]) test(`independent ${verdict} binds frozen bytes, not later edits`, () => {
+	const dir = mkdtempSync(join(tmpdir(), "wave-review-")); dirs.push(dir);
+	const repo = join(dir, "repo"); mkdirSync(repo);
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+	git("init", "-q"); writeFileSync(join(repo, "gone"), "original"); git("add", "gone");
+	git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base");
+	rmSync(join(repo, "gone")); writeFileSync(join(repo, "new"), Buffer.from([0, 255]));
+	const path = join(dir, "test-input"); writeFileSync(path, "a");
+	const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+	try {
+		const init = (previousRunId?: string) => initializePreparedRun(store, { graph: "build", story: "scope", task: "check exclusion", reviewPaths: ["new", "gone"], inputs: [{ name: "test", path }], previousRunId }, POLICY, repo);
+		const { runId } = init(); assert.equal(init().runId, runId);
+		const [op] = store.next(runId).operations; assert.equal(op.node, "review"); assert.equal(op.read_only, 1);
+		const revision = store.review(runId)!.revision;
+		const { attemptKey } = settle(store, runId, op.id, `REVISION: ${revision}\nRegression checked\nVERDICT: ${verdict}`);
+		const decide = () => store.decideRuntimeCandidate({ attemptKey, decision: "accepted", reason: "checked", verdict });
+		writeFileSync(join(repo, "new"), "B");
+		const snapshot = materializeRuntimeEvidence(store, runId, join(dir, "private"));
+		assert.deepEqual(readFileSync(join(snapshot.reviewRoot!, "new")), Buffer.from([0, 255]));
+		assert.throws(decide, /new/); assert.throws(() => init(), /previousRunId/);
+		writeFileSync(join(repo, "new"), Buffer.from([0, 255])); writeFileSync(path, "b"); assert.throws(decide, /test/);
+		writeFileSync(path, "a"); writeFileSync(join(repo, "gone"), "original"); assert.throws(decide, /gone/);
+		rmSync(join(repo, "gone"));
+		const check = store.checkReview.bind(store);
+		store.checkReview = id => {
+			if (store.getState(id).status === "terminal") writeFileSync(path, "changed during decision");
+			check(id);
+		};
+		assert.throws(decide, /input test changed/);
+		assert.equal(store.getState(runId).status, "active");
+		assert.equal(store.runtimeAttempt(attemptKey).decision, null);
+		store.checkReview = check;
+		writeFileSync(path, "a");
+		assert.equal(decide().state.status, "terminal");
+		writeFileSync(join(repo, "new"), "B"); assert.throws(decide, /new/);
+		const next = init(runId); assert.notEqual(next.runId, runId);
+		const replacement = materializeRuntimeEvidence(store, next.runId, join(dir, "next"));
+		assert.match(replacement.taskSuffix, /repeat all checks/);
+		assert.match(readFileSync(join(dir, "next", "runtime-evidence", "previous-review.txt"), "utf8"), /Regression checked/);
+		assert.equal(store.reviewStatus(runId)?.current, false);
+		const second = settle(store, next.runId, store.next(next.runId).operations[0]!.id, verdict === "PASS" ? "VERDICT: PASS" : `REVISION: ${store.review(next.runId)!.revision}`);
+		assert.throws(() => store.decideRuntimeCandidate({ attemptKey: second.attemptKey, decision: "accepted", verdict: "PASS", reason: "incomplete" }), /missing or conflicting/);
+		assert.equal(store.getState(next.runId).status, "active");
+	} finally { store.close(); }
+});
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 function parsed(result: unknown): Record<string, any> { return JSON.parse((result as { content: { text: string }[] }).content[0].text); }
+test("only an authorized decision queues fresh successors; restart cannot claim twice", () => {
+	const dir = mkdtempSync(join(tmpdir(), "wave-actions-")); dirs.push(dir);
+	const dbPath = join(dir, "graph.db");
+	const store = new GraphStore({ dbPath });
+	const { runId } = store.initRun("fan", "research", "look up", POLICY, undefined, { supervisorSessionId: "owner" });
+	const operationId = store.next(runId).operations[0]!.id;
+	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: selectAcpAgent(MODEL) });
+	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest });
+	const answer = store.retainRuntimeContent(Buffer.from("split"));
+	store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: identity.sessionName, requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
+	assert.deepEqual(store.authorizedSuccessors(runId, "owner"), []);
+	const decision = { attemptKey: identity.attemptKey, decision: "accepted" as const, reason: "split", dispatchSession: "owner", payload: { slices: ["a", "b"].map(id => ({ id, name: id, task: id.repeat(50000) })) } };
+	store.decideRuntimeCandidate(decision); store.close();
+	const reopened = new GraphStore({ dbPath });
+	try {
+		reopened.decideRuntimeCandidate(decision);
+		assert.deepEqual(reopened.authorizedSuccessors(runId, "other"), []);
+		const successors = reopened.authorizedSuccessors(runId, "owner"); assert.equal(successors.length, 2);
+		for (const id of successors) {
+			reopened.claimDispatch(runId, id, 0, 0, []);
+			assert.throws(() => reopened.claimDispatch(runId, id, 0, 0, []), /claimed/);
+		}
+		assert.deepEqual(reopened.authorizedSuccessors(runId, "owner"), []);
+	} finally { reopened.close(); }
+});
+
 const ROLES = ["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"];
 const MODEL = "openai-codex/gpt-5.6-sol";
 const POLICY = {

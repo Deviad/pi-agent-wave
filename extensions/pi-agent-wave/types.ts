@@ -140,6 +140,9 @@ export interface RunInput {
 }
 
 export interface RunInitializationOptions {
+	readonly reviewPaths?: readonly string[];
+	readonly previousRunId?: string;
+	readonly evidenceOnly?: boolean;
 	readonly workspaceRoot?: string;
 	readonly dispatchWorkspaceRoot?: string;
 	readonly inputs?: readonly RunInput[];

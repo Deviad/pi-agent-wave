@@ -15,7 +15,7 @@ const MODEL = "nosuchproviderxyz/preparation-fixture";
 function record(value: unknown): Record<string, unknown> { assert.ok(value && typeof value === "object" && !Array.isArray(value)); return value as Record<string, unknown>; }
 function parsed(value: unknown): Record<string, unknown> { const result = record(value); const content = result.content as { text: string }[]; return record(JSON.parse(content[0].text)); }
 
-async function fixture(parent?: string, expectPreparation = true, interruptedStart = false) {
+async function fixture(parent?: string, expectPreparation = true, interruptedStart = false, session?: string) {
 	const fx = preparationFixture(parent);
 	const saved = { ...process.env };
 	process.env.PI_CODING_AGENT_DIR = fx.agentDir;
@@ -38,6 +38,7 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 				if (interruptedStart) return { code: -1, stdout: "", stderr: "launcher interrupted", killed: true };
 				const get = (name: string) => { const i = args.indexOf(name); assert.ok(i >= 0); return args[i + 1]; };
 				lastTask = readFileSync(get("--task-file"), "utf8");
+				if (lastTask.includes("REVISION:")) assert.equal(readFileSync(join(options!.cwd!, "example"), "utf8"), "A");
 				const transport = get("--transport") === "herdr" ? "herdr" : "headless";
 				const agent = `fixture-${launchCount}`, tab = `fixture-tab-${launchCount}`, pane = `fixture-pane-${launchCount}`;
 				const identity = resolveAcpxPlan({ runId: get("--run-id"), operationId: get("--operation-id"), role: args[args.indexOf("start") + 2], selectedModel: get("--model"), modelAttempt: Number(get("--model-attempt")), transientAttempt: Number(get("--transient-attempt")), transport, herdrAgent: agent, herdrTabId: tab, herdrPaneId: pane });
@@ -55,7 +56,7 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 		},
 	} as ExtensionAPI);
 	assert.ok(tool);
-	const execute = async (params: Record<string, unknown>, signal?: AbortSignal) => parsed(await tool!.execute("fixture", params, signal, () => {}, { cwd: fx.workspace, mode: "headless", ui: { notify() {} } } as unknown as ExtensionContext));
+	const execute = async (params: Record<string, unknown>, signal?: AbortSignal) => parsed(await tool!.execute("fixture", params, signal, () => {}, { cwd: fx.workspace, mode: "headless", sessionManager: session ? { getSessionId: () => session } : undefined, ui: { notify() {} } } as unknown as ExtensionContext));
 	const init = async (graph = "build", extra: Record<string, unknown> = {}) => {
 		const result = await execute({ op: "init", story: "preparation", graph, task: "prepare local change", ...extra });
 		assert.equal(result.error, undefined, JSON.stringify(result));
@@ -83,6 +84,53 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 		Object.assign(process.env, saved);
 	} };
 }
+
+for (const autoDispatch of [true, false]) test(`research split launches each search once (autoDispatch=${autoDispatch})`, async () => {
+	const fx = await fixture(undefined, false, false, "owner");
+	try {
+		fx.approve();
+		const run = await fx.init("research");
+		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
+		try {
+			const identity = createHeadlessAcpxAttemptIdentity({ ...run, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: "pi" });
+			store.beginRuntimeAttempt({ identity, sessionId: "split", requestId: null, policyDigest: store.policy(run.runId).digest });
+			const answer = store.retainRuntimeContent(Buffer.from("split"));
+			store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: "split", requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
+			const call = { ...run, op: "decide", decision: "accepted", reason: "authorized split", autoDispatch, payload: { slices: ["a", "b"].map(id => ({ id, name: id, task: id.repeat(50000) })) } };
+			assert.equal(fx.launches, 0);
+			const result = await fx.execute(call); assert.equal(result.error, undefined, String(result.error));
+			if (!autoDispatch) {
+				assert.equal(fx.launches, 0);
+				const page = await fx.execute({ op: "next", runId: run.runId, compact: true });
+				assert.ok(Array.isArray(page.actions));
+				assert.equal(page.actions.length, 2);
+				assert.ok(JSON.stringify(page).length < 12000);
+				for (const action of page.actions) assert.equal((await fx.execute(record(record(action).dispatch))).error, undefined);
+			}
+			assert.equal(fx.launches, 2);
+			await fx.execute(call); assert.equal(fx.launches, 2);
+			assert.deepEqual(store.next(run.runId).operations.map(op => op.status), ["running", "running"]);
+		} finally { store.close(); }
+	} finally { fx.cleanup(); }
+});
+
+test("compact review action rejects tampering and dispatches once against frozen material", async () => {
+	const fx = await fixture(undefined, false);
+	try {
+		writeFileSync(join(fx.workspace, "example"), "A");
+		const { runId } = await fx.init("build", { reviewPaths: ["example"] });
+		writeFileSync(join(fx.workspace, "example"), "B");
+		const next = await fx.execute({ op: "next", runId, compact: true });
+		assert.ok(Array.isArray(next.actions)); assert.equal(next.actions.length, 1);
+		const action = record(next.actions[0]); assert.equal(action.node, "review");
+		const call = record(action.dispatch);
+		for (const mutation of [{ policyDigest: "0".repeat(64) }, { modelAttempt: 1 }, { transientAttempt: 1 }]) assert.match(String((await fx.execute({ ...call, ...mutation })).error), /stale/);
+		assert.equal(fx.launches, 0);
+		const result = await fx.execute(call); assert.equal(result.error, undefined, JSON.stringify(result));
+		assert.ok(fx.task.includes(`REVISION: ${action.revision}`));
+		assert.ok((await fx.execute(call)).error); assert.equal(fx.launches, 1);
+	} finally { fx.cleanup(); }
+});
 
 for (const transport of ["headless", "herdr"] as const) {
 	test(`dispatch prepares real npm workspace before ${transport} launch and reuses it for sibling workers`, async () => {

@@ -238,7 +238,7 @@ function newRun(store: GraphStore, story: string): { runId: string; operationId:
 function select(tui: FakeTui, number: number): void { for (const digit of String(number)) assert.deepEqual(tui.input(digit), { consume: true }); assert.deepEqual(tui.input(ENTER), { consume: true }); }
 function snapshot(store: GraphStore, runId: string): string { return JSON.stringify([store.getState(runId), store.operations(runId, true), store.agents(runId).map((a) => [a.id, a.status])]); }
 
-test("agent list opens on registered dispatch only", async () => {
+test("agent list opens on registered dispatch only", async t => {
 	const dir = mkdtempSync(join(tmpdir(), "agent-list-open-")); dirs.push(dir);
 	const originalEnv = { ...process.env };
 	try {
@@ -269,10 +269,16 @@ test("agent list opens on registered dispatch only", async () => {
 
 		startBehaviour = "register";
 		const retried = blocked.operation; // the fenced replacement operation after the preflight block
+		const deadline = Date.parse(retried.retry_not_before);
+		t.mock.timers.enable({ apis: ["Date"], now: deadline - 1 });
+		const early = parsed(await tool.execute("dispatch", { op: "dispatch", runId, operationId: retried.id, transport: "headless" }, undefined, () => {}, tui.ctx));
+		assert.match(early.error, /retry not ready/);
+		t.mock.timers.tick(1);
 		planned = createHeadlessAcpxAttemptIdentity({ runId, operationId: retried.id, role: "thinker", modelAttempt: retried.model_attempt, transientAttempt: retried.transient_attempts, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
 		const events: string[] = [];
 		const dispatched = parsed(await tool.execute("dispatch", { op: "dispatch", runId, operationId: retried.id, transport: "headless" }, undefined, (u: unknown) => events.push(parsed(u).kind as string), tui.ctx));
 		assert.equal(dispatched.error, undefined, JSON.stringify(dispatched));
+		t.mock.timers.reset();
 		assert.ok(events.includes("runtime_attempt_registered"));
 		assert.equal(agentListState().open, true);
 		assert.deepEqual(agentListState().entries.map((e) => [e.number, e.attemptKey]), [[1, planned.attemptKey]]);

@@ -1,5 +1,11 @@
 # pi-agent-wave — Technical Specification
 
+## Revision-aware review (target contract)
+
+`delegate_graph init` with `reviewPaths` selects a distinct single-node build definition at creation only. Freeze repository HEAD, explicit relative regular-file paths, base and working blobs (including absence and modes), task requirements and named input identities in a hashed graph definition using runtime content storage. Reject ambiguous paths. Deduplicate under the store writer transaction. Require `previousRunId` to replace a review in the same story and workspace; retain prior reports and require rerunning checks. A reviewer works on a disposable projection, not the live checkout. An evidence-only request omits terminal access. Require one revision line and a matching final review verdict in the retained report. Record attempt, candidate and verdict against that revision; recheck before and after the terminal transition and on reuse. Historical verdicts cannot authorize another revision or satisfy any build gate. Filesystem writers outside Wave do not take SQLite locks: approval is for the digest only, never a lease on a checkout.
+
+Return paged, complete dispatch arguments from frozen routes and current attempt counters before diagnostics, validating echoed identities. Opt-in successor dispatch uses the existing next and dispatch paths with durable per-attempt claims; reconcile on session recovery and never relaunch an ambiguous claim. No automatic decision, retry, integration, host grant or commit. Preserve existing graphs and manual operation defaults.
+
 This is the implementation-level specification of `@dpugliese/pi-agent-wave`, written from the
 current source at revision `50f05b5`. It is detailed enough to reimplement the product in another
 language or to run it as a standalone product. Every claim carries the file and symbol it was read

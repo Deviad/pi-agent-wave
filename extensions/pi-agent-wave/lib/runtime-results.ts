@@ -75,6 +75,7 @@ export interface RuntimeDecision {
 }
 
 export interface RuntimeDecisionInput {
+	readonly dispatchSession?: string;
 	readonly attemptKey: string;
 	readonly decision: RuntimeDecisionKind;
 	readonly reason: string;

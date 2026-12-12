@@ -1,5 +1,11 @@
 # pi-agent-wave — Product Description
 
+## Independent revision review
+
+For a closed question, explicitly request one read-only reviewer over named repository files and declared inputs. This is a separate one-node workflow, not a shortcut through a build or research run. A credible FAIL closes the review with findings; a PASS applies only to the frozen revision. Changed bytes invalidate reuse, never erase evidence. A replacement explicitly links prior findings and repeats the checks. No implicit inclusion of local edits, host permissions or provider calls for semantic decisions.
+
+Show dispatch-ready actions before diagnostics. Allow explicit authorization of deterministic successor dispatch, stopping at decisions, joins, permission boundaries and blockers. See `tasks/handoff-revision-aware-review.md` for acceptance scenarios.
+
 `@dpugliese/pi-agent-wave` turns a Pi session into a **supervisor** for ordered, evidence-gated multi-agent work. It runs Pi, Codex and Claude workers through ACPX, gives each attempt its own AgentFS copy-on-write sandbox, and records every run in a durable SQLite graph that JetBrains Air or a terminal can drive and inspect. Herdr is an optional presentation layer, never a requirement.
 
 This document describes the product and every user-facing feature. Each claim is read from the current source and cites the file and symbol it came from; where the behavior is proven only by the shipped documentation or the retained evidence, the citation says so.

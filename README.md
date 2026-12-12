@@ -1,5 +1,11 @@
 # pi-agent-wave
 
+### Review a specific change
+
+Ask the supervisor for an **independent review** and name the repository files, requirements and test inputs. Wave freezes those files and sends one read-only reviewer a disposable copy. This answers a scoped question; it does not approve a build. Use research for open questions. Check `/graph status` with the run ID before relying on a finding. If the files change, authorize a replacement linked to the previous run.
+
+The supervisor can request compact dispatch actions and explicitly authorize read-only successors with a decision. Evidence still returns for human or supervisor judgment. See the [tool options](extensions/pi-agent-wave/README.md#independent-review-and-dispatch).
+
 pi-agent-wave turns Pi into a supervisor for ordered, evidence-gated multi-agent work. It runs Pi, Codex, and Claude workers through ACPX, gives each attempt its own AgentFS copy-on-write sandbox, and records every run in a durable graph that JetBrains Air or a terminal can drive and inspect. Herdr is an optional presentation layer, never a requirement.
 
 ## Why use it?

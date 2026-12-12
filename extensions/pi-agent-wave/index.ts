@@ -1,4 +1,6 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+import { dispatchPage } from "./lib/dispatch-actions.ts";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
 import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeAttempt, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
@@ -8,6 +10,7 @@ import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-str
 import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { RuntimeIntegration } from "./lib/runtime-integration.ts";
+import { projectReview } from "./lib/review-revision.ts";
 import { prepareWorkspace, WorkspacePreparationError, type PreparationGuard } from "./lib/workspace-preparation.ts";
 import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
@@ -199,6 +202,12 @@ const GraphParams = Type.Object({
 	op: Type.Union([Type.Literal("init"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("correct"), Type.Literal("retry"), Type.Literal("watch")]),
 	runId: Type.Optional(Type.String()),
 	story: Type.Optional(Type.String()),
+	reviewPaths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 128 })),
+	previousRunId: Type.Optional(Type.String()),
+	evidenceOnly: Type.Optional(Type.Boolean()),
+	compact: Type.Optional(Type.Boolean()),
+	after: Type.Optional(Type.String()),
+	autoDispatch: Type.Optional(Type.Boolean()),
 	graph: Type.Optional(Type.Union([Type.Literal("build"), Type.Literal("research"), Type.Literal("operations")])),
 	task: Type.Optional(Type.String()),
 	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false }))),
@@ -350,7 +359,7 @@ function retainedTeardown(privateRunDir: string, operationId: string, agent: Age
  * directory. Without this, review, test and audit workers received only a one-line task and no plan,
  * implementation answer or ledger (2026-09-12 build measurement: the auditor returned FAIL).
  */
-export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string, privateRunDir: string): { ledgerPath: string; answers: { node: string; path: string }[]; inputs: { name: string; path: string }[]; taskSuffix: string } {
+export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string, privateRunDir: string): { reviewRoot?: string; ledgerPath: string; answers: { node: string; path: string }[]; inputs: { name: string; path: string }[]; taskSuffix: string } {
 	const dir = join(privateRunDir, "runtime-evidence");
 	mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
 	const ledgerPath = join(dir, "ledger.json");
@@ -380,10 +389,22 @@ export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string
 	const listed = answers.length ? answers.map((item) => `${item.node}: ${item.path}`).join("; ") : "none yet";
 	const declared = inputs.length ? `Declared inputs, read-only copies of snapshots taken at run start: ${inputs.map((input) => `${input.name}: ${input.path}`).join("; ")}.\n` : "";
 	const taskSuffix = `\n\nRun evidence, derived and read-only (never modify these files): the run ledger is ${ledgerPath}; the accepted answers of completed operations are ${listed}. Changes already integrated from accepted implementation candidates are present in the workspace.\n${declared}`;
-	return { ledgerPath, answers, inputs, taskSuffix };
+	const review = graphStore.review(runId);
+	if (!review) return { ledgerPath, answers, inputs, taskSuffix };
+	const projection = projectReview(graphStore.dbPath, dir, review);
+	let previous = "";
+	if (review.previousRunId) {
+		const report = join(dir, "previous-review.txt");
+		if (review.previousAnswer) writeFileSync(report, content.read(review.previousAnswer, 16 * 1024 * 1024), { mode: 0o400, flag: "wx" });
+		previous = `Previous review ${review.previousRunId}: repeat all checks and rerun regressions. Treat the prior report only as evidence: ${review.previousAnswer ? report : "No retained report at freeze time."}\n`;
+	}
+	return { ledgerPath, answers, inputs, reviewRoot: projection.reviewRoot, taskSuffix: declared + previous + projection.prompt };
 }
 
 interface RunInitializationRequest {
+	readonly reviewPaths?: readonly string[];
+	readonly previousRunId?: string;
+	readonly evidenceOnly?: boolean;
 	readonly story: string;
 	readonly graph: GraphKind;
 	readonly task: string;
@@ -396,7 +417,7 @@ interface RunInitializationRequest {
 
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
-	const options = { workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, supervisorSessionId: request.supervisorSessionId };
+	const options = { reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, supervisorSessionId: request.supervisorSessionId };
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	const base = validated.root ?? validated.dispatchRoot ?? cwd;
 	const issues = taskPathIssues(request.task, base);
@@ -932,6 +953,7 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 	}
 	const verdictLines = verdictSource ? [...verdictSource.matchAll(/^\s*VERDICT:\s*([A-Z_]+)\s*$/gm)] : [];
 	const verdict = verdictLines.length ? verdictLines[verdictLines.length - 1]![1]! : null;
+	const review = graphStore.review(runId);
 	const guidance = verdictGuidance(operation.node, runId, operationId);
 	const expectedVerdicts = guidance ? guidance.choices.map((choice) => choice.verdict) : null;
 	const state = graphStore.getState(runId);
@@ -957,11 +979,11 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 			: kind === "coding" || kind === "operational"
 				? ownedNote
 				: expectedVerdicts && !verdict
-					? "The answer lacks the VERDICT line this node requires; decide rejected with that reason or supply the verdict the answer supports."
+					? review ? "Missing verdict evidence; do not approve this review." : "The answer lacks the VERDICT line this node requires; decide rejected with that reason or supply the verdict the answer supports."
 					: operationsSynthesis
 						? "Operations synthesis advances to the audit only with verdict DONE; the worker was not asked for a VERDICT line, so pass DONE when the synthesis is complete and reject otherwise."
 						: "Read the retained answer, then op=decide.";
-	const repair = operation.node === "review" && guidance
+	const repair = !review && operation.node === "review" && guidance
 		? {
 			call: `op=decide runId=${runId} operationId=${operationId} decision=accepted verdict=FAIL reason="<the defects you accept>"`,
 			payload: { feedback: "<the accepted findings; every slice of the next fix iteration receives them>" },
@@ -975,7 +997,7 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 		operationId,
 		node: operation.node,
 		graph: state.graph,
-		choices: guidance,
+		choices: review ? { revision: review.revision, choices: ["PASS", "FAIL"].map(verdict => ({ verdict, effect: "Close only this independent review; FAIL records findings, not approval." })) } : guidance,
 		decide,
 		repair,
 		correction: strandedCorrectionCall(graphStore, runId),
@@ -1087,7 +1109,23 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 	let store: GraphStore | undefined;
 	const getStore = () => (store ??= new GraphStore());
 
-	pi.registerTool({
+	async function advance(runId: string, ctx: ExtensionContext) {
+		const session = ctx.sessionManager?.getSessionId?.();
+		if (!session) return;
+		const store = getStore();
+		for (const id of store.authorizedSuccessors(runId, session)) {
+			const next = store.next(runId);
+			const action = dispatchPage(store, { ...next, operations: next.operations.filter(op => op.id === id) }).actions[0];
+			if (!action || action.dispatch.hostServices || !store.authorizedSuccessors(runId, session).includes(id)) continue;
+			const result = await graphTool.execute("authorized-successor", action.dispatch, undefined, undefined, ctx);
+			const details = result.details;
+			const blocker = isRecord(details) && (details.error || details.blocked);
+			ctx.ui?.notify?.(`${runId} ${action.node} ${id} ${action.revision ?? ""}: ${blocker || "dispatched; awaiting evidence"}`, blocker ? "warning" : "info");
+			if (blocker) break;
+		}
+	}
+
+	const graphTool: ToolDefinition<typeof GraphParams> = {
 		name: "delegate_graph",
 		label: "Delegate Graph",
 		description:
@@ -1119,17 +1157,22 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const resolved = await resolvePolicy(policyInput, executor(pi));
 					const state = initializePreparedRun(graphStore, {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
+						reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
 						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					}, resolved, ctx.cwd ?? process.cwd());
 					rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
 					progress("run_created", { runId: state.runId, graph: params.graph ?? "build", status: state.status });
+					const review = graphStore.review(state.runId);
+					if (review) return textResult({ state, review: graphStore.reviewStatus(state.runId), revision: review.revision, next: graphStore.next(state.runId), supervisorInstructions: "Dispatch only the independent reviewer. Accept a matching retained PASS or FAIL to close this revision only. No build approval." });
 					return textResult({ state, next: graphStore.next(state.runId), supervisorInstructions: supervisorContract(state.runId, params.graph ?? "build", required(params.task, "task"), graphStore.policy(state.runId)) });
 				}
 				const runId = required(params.runId, "runId");
 				graphStore.getRun(runId);
 				if (params.op === "next") {
 					const next = graphStore.next(runId);
+					const page = dispatchPage(graphStore, next, params.after);
+					if (params.compact) return textResult({ ...page, state: next.state });
 					const liveness = runLiveness(graphStore, runId);
 					// The stored status stays `running`; a worker that is provably gone is reported as what it is.
 					const operations = next.operations.map((operation) => {
@@ -1137,7 +1180,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						return live?.state === "orphaned" ? { ...operation, status: "orphaned" as const, storedStatus: operation.status, orphanReason: live.reason, recovery: ORPHAN_RECOVERY } : operation;
 					});
 					progress("operations_ready", { runId, operationCount: next.operations.length, orphaned: operations.filter((operation) => operation.status === "orphaned").length, status: next.state.status });
-					return textResult({ ...next, operations, correction: strandedCorrectionCall(graphStore, runId) });
+					return textResult({ ...page, ...next, operations, correction: strandedCorrectionCall(graphStore, runId) });
 				}
 				if (params.op === "status") {
 					const state = graphStore.getState(runId);
@@ -1159,7 +1202,14 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const operation = next.operations.find((candidate) => candidate.id === operationId);
 					if (!operation) throw new Error(`pending operation ${operationId} not found`);
 					if (!operation.route) throw new Error(`operation ${operationId} has no frozen route`);
-					const selectedModel = operation.route.chain[operation.model_attempt] ?? operation.route.chain[0];
+					const selectedModel = operation.route.chain[operation.model_attempt];
+					const info = graphStore.dispatchInfo(operation);
+					if (operation.status !== "pending" || info.waiting ||
+						(params.modelPolicy !== undefined && !isDeepStrictEqual(params.modelPolicy, next.policy.input)) ||
+						(params.policyDigest !== undefined && params.policyDigest !== next.policy.digest) ||
+						(params.selectedModel !== undefined && params.selectedModel !== selectedModel) ||
+						(params.modelAttempt !== undefined && params.modelAttempt !== operation.model_attempt) ||
+						(params.transientAttempt !== undefined && params.transientAttempt !== operation.transient_attempts)) throw new Error("stale dispatch or retry not ready; request next again");
 					if (!selectedModel) throw new Error(`operation ${operationId} has no selected model`);
 					// A parameter error, refused before anything is created: no run directory, record or retry.
 					const hostServices: AttachedHostService[] = params.hostServices
@@ -1213,7 +1263,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						}
 					}
 					let preparation: PreparationGuard | undefined;
-					if (!homeRoot && run.graph_name !== "operations") {
+					const review = graphStore.review(runId);
+					if (review && hostServices.length) throw new Error("independent review does not grant host services");
+					if (!review && !homeRoot && run.graph_name !== "operations") {
 						try {
 							preparation = await prepareWorkspace({ workspace: dispatchCwd, agentDir: resolveAgentDir(), dbPath: graphStore.dbPath, runId, operationId, signal: _signal, progress: (phase, details) => progress("workspace_preparation", { phase, ...details }) });
 							progress("workspace_preparation_complete", { runId, operationId, ...preparation.result });
@@ -1226,6 +1278,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						}
 					}
 					try {
+						if (info.claimed) throw new Error("attempt already claimed; reconcile the launch before dispatch");
 						preparation?.beginLaunch();
 						const delegate = join(EXTENSION_DIR, "scripts", "delegate.ts");
 						const initialized = await execute(process.execPath, ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "init", `${runId}-${operationId}`]);
@@ -1246,8 +1299,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						progress("runtime_evidence_materialized", { runId, operationId, ledgerPath: evidence.ledgerPath, answers: evidence.answers.length });
 						const role = roleForNode(operation.node);
 						const startArgs = ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "start", privateRunDir, role, "--policy", "auto", "--policy-digest", next.policy.digest, "--model", selectedModel, "--reason", "Air/headless extension-owned dispatch", "--thinking", operation.route.thinking, "--session", String(operation.route.session), "--node", operation.node, "--run-id", runId, "--operation-id", operationId, "--owned-paths-json", homeRoot && operation.read_only !== 1 ? JSON.stringify(["."]) : operation.owned_paths_json, "--ignored-paths-json", JSON.stringify(DEFAULT_IGNORED_PATHS), "--access-mode", operation.read_only === 1 ? "read-only" : "owned-write", "--workspace-mode", homeRoot ? "home" : "repository", "--model-attempt", String(operation.model_attempt), "--transient-attempt", String(operation.transient_attempts), "--task-file", taskFile];
+						if (evidence.reviewRoot) dispatchCwd = evidence.reviewRoot;
+						if (review?.evidenceOnly) startArgs.push("--no-terminal");
 						if (operation.command_json) startArgs.push("--command-json", operation.command_json);
 						if (hostServices.length) startArgs.push("--host-services-json", JSON.stringify(hostServices));
+						try { graphStore.claimDispatch(runId, operationId, operation.model_attempt, operation.transient_attempts, hostServices.map(service => service.name)); }
+						catch (error) { discardUnlaunchedRunDirectory(graphStore, privateRunDir); throw error; }
 						preparation?.retainLaunch();
 						const startResult = await pi.exec(process.execPath, startArgs, { cwd: dispatchCwd });
 						if (preparation && startResult.killed) throw new Error(`launcher execution interrupted; worker status unconfirmed. Keep ${privateRunDir} and reconcile the worker before redispatch or dependency refresh`);
@@ -1366,7 +1423,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (!attempt) throw new Error(`operation ${operationId} has no registered runtime attempt`);
 					if (params.decision === "retry" || params.decision === "defer" || params.decision === "abort" || params.decision === "escalate") throw new Error(`op=decide takes accepted or rejected with a reason; ${params.decision} is an op=resolve choice for a parked run`);
 					const decision = parseRuntimeDecisionKind(params.decision);
-					const decided = graphStore.decideRuntimeCandidate({ attemptKey: attempt.attemptKey, decision, reason: required(params.reason, "reason"), verdict: params.verdict, payload: params.payload });
+					const dispatchSession = params.autoDispatch ? required(ctx.sessionManager?.getSessionId?.(), "supervisor session") : undefined;
+					const decided = graphStore.decideRuntimeCandidate({ attemptKey: attempt.attemptKey, decision, reason: required(params.reason, "reason"), verdict: params.verdict, payload: params.payload, dispatchSession });
+					if (dispatchSession) await advance(runId, ctx);
 					progress("runtime_candidate_decided", { runId, operationId, decision, status: decided.state.status, node: decided.state.currentNode });
 					return textResult({ runId, operationId, ...decided, next: decided.state.status === "active" ? graphStore.next(runId) : null, ...(await closeEndedRunTabs(graphStore, pi, runId)) });
 				}
@@ -1410,7 +1469,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				return textResult({ error: error instanceof Error ? error.message : String(error), ...(error instanceof TaskPreparationError ? { pathIssues: error.pathIssues } : {}) });
 			}
 		},
-	});
+	};
+	pi.registerTool(graphTool);
 
 	pi.registerCommand("delegate", {
 		description: "Start a build or research delegation graph.",
@@ -1435,7 +1495,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 	});
 
 	// A resumed session parks nothing: arming here replays any delivery a shutdown interrupted, with no tool call.
-	pi.on("session_start", (_event, ctx) => { ensureAutoCollector(pi, ctx, getStore); });
+	pi.on("session_start", async (_event, ctx) => {
+		ensureAutoCollector(pi, ctx, getStore);
+		const session = ctx.sessionManager?.getSessionId?.();
+		if (session) for (const runId of getStore().runsForSupervisor(session)) await advance(runId, ctx);
+	});
 	// The session's acknowledgement of a wake-up: queued behind a running turn, or a turn started on it.
 	pi.on("input", (event) => { if (event.streamingBehavior) wakeAcknowledgements.acknowledge(event.text); });
 	pi.on("before_agent_start", (event) => { wakeAcknowledgements.acknowledge(event.prompt); });

@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
+import { assertCurrentReview, freezeReview, type Review } from "./lib/review-revision.ts";
 import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
 import { classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
 import { parseAcpAgent, parseAcpxState, type AcpAgent, type AcpxState } from "./lib/acpx-types.ts";
@@ -1178,6 +1179,32 @@ export class GraphStore {
 	}
 
 	/** Initializes a run and freezes the selected graph definition plus its immutable policy snapshot. */
+	review(runId: string): Review | undefined {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
+		if (!row) throw new Error("missing graph identity");
+		const definition: { initialNode: string; review?: Review } = JSON.parse(row.definition_json);
+		if (definition.initialNode !== "review" && !definition.review) return undefined;
+		if (!definition.review?.revision || graphHash(definition) !== row.sha256) throw new Error("missing or conflicting review identity");
+		return definition.review;
+	}
+
+	reviewStatus(runId: string) {
+		const review = this.review(runId);
+		if (!review) return undefined;
+		const verdict = this.operations(runId)[0]?.verdict;
+		try {
+			this.checkReview(runId);
+			return { revision: review.revision, current: true, verdict, blocker: null };
+		} catch (error) {
+			return { revision: review.revision, current: false, verdict, blocker: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	checkReview(runId: string): void {
+		const review = this.review(runId);
+		if (review) assertCurrentReview(this.dbPath, this.getRun(runId).dispatch_workspace_root!, review, this.runInputs(runId));
+	}
+
 	initRun(
 		story: string,
 		graph: GraphKind,
@@ -1189,11 +1216,28 @@ export class GraphStore {
 		const { root, dispatchRoot, commands, supervisorSessionId } = this.validateRunInitialization(story, graph, task, policy, operationalCommands, options);
 		const inputs = parseRunInputs(options.inputs ?? []);
 		const runId = `run_${randomUUID()}`;
-		const definition = graphDefinition(graph);
+		const original = graphDefinition(graph);
+		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
+		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
+		const review: Review | undefined = options.reviewPaths ? { ...freezeReview(this.dbPath, dispatchRoot!, options.reviewPaths, task, inputs, options.evidenceOnly ?? false), previousRunId: options.previousRunId } : undefined;
+		const definition = review ? { name: graph, initialNode: "review" as const, nodes: original.nodes.filter(n => n.name === "review"), review } : original;
 		const now = this.iso();
 		const policyJson = stableStringify(policy);
 		const digest = policyDigest(policy);
 		return this.transaction(() => {
+			if (review) {
+				assertCurrentReview(this.dbPath, dispatchRoot!, review, inputs);
+				const prior = this.db.query<{ id: string }, [string,string]>("SELECT id FROM runs WHERE story=? AND dispatch_workspace_root=? ORDER BY rowid DESC").all(story, dispatchRoot!).find(r => this.review(r.id));
+				if (prior && this.review(prior.id)?.revision === review.revision) {
+					this.checkReview(prior.id);
+					return this.getState(prior.id);
+				}
+				if (prior) {
+					const previous = this.operations(prior.id)[0]!;
+					review.previousAnswer = this.runtimeAttemptByOperation(previous.id)?.candidate?.answer ?? undefined;
+				}
+				if (prior?.id !== review.previousRunId) throw new Error(`changed review inputs: ${review.files.map(f => f.path).join(", ")}; expected previousRunId ${prior?.id ?? "none"}`);
+			}
 			this.db.query("INSERT INTO runs(id,story,graph_name,task,status,policy_json,policy_digest,created_at,updated_at,workspace_root,inputs_json,dispatch_workspace_root,supervisor_session_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
 				runId,
 				story,
@@ -1391,6 +1435,36 @@ export class GraphStore {
 			runtimeAttempt: this.runtimeAttemptForOperation(operation.id),
 		}));
 		return { state: this.getState(runId), operations, policy };
+	}
+
+	private launchEvent(operationId: string, type: string) {
+		return this.db.query<EventRow, [string,string]>("SELECT * FROM events WHERE operation_id=? AND type=? ORDER BY id DESC LIMIT 1").get(operationId, type);
+	}
+
+	dispatchInfo(operation: OperationRow) {
+		const event = this.launchEvent(operation.id, "dispatch_claimed");
+		const last: { modelAttempt: number; transientAttempt: number; services: string[] } | undefined = event && JSON.parse(event.payload_json);
+		const claimed = last?.modelAttempt === operation.model_attempt && last.transientAttempt === operation.transient_attempts;
+		const waiting = operation.retry_not_before !== null && !(Date.parse(operation.retry_not_before) <= this.now().getTime());
+		return { claimed, waiting, services: last?.services ?? [] };
+	}
+
+	authorizedSuccessors(runId: string, session: string): string[] {
+		const run = this.getRun(runId);
+		if (!session || run.supervisor_session_id !== session || run.status !== "active") return [];
+		return this.operations(runId, true).filter(op => op.status === "pending" && !op.model_attempt && !op.transient_attempts && !op.retry_not_before && this.launchEvent(op.id, "successor_authorized") && !this.launchEvent(op.id, "dispatch_claimed")).map(op => op.id);
+	}
+
+	/** Claim immediately before process launch. An uncertain launch is never replayed on restart. */
+	claimDispatch(runId: string, operationId: string, modelAttempt: number, transientAttempt: number, services: string[]): void {
+		this.transaction(() => {
+			const op = this.operations(runId, true).find(o => o.id === operationId);
+			if (!op || this.getRun(runId).status !== "active" || op.status !== "pending" || op.model_attempt !== modelAttempt || op.transient_attempts !== transientAttempt) throw new Error("stale dispatch");
+			const info = this.dispatchInfo(op);
+			if (info.claimed || info.waiting) throw new Error("attempt already claimed or retry deadline not reached; reconcile before dispatch");
+			if (info.services.some(name => !services.includes(name))) throw new Error("retry missing required host services");
+			this.event({ runId, operationId, type: "dispatch_claimed", payload: { modelAttempt, transientAttempt, services } });
+		});
 	}
 
 	retainRuntimeContent(bytes: Uint8Array): RuntimeContent {
@@ -1760,6 +1834,14 @@ export class GraphStore {
 			if (!reason) throw new Error("runtime decision requires a reason");
 			const attempt = this.runtimeAttempt(input.attemptKey);
 			const verdict = input.verdict?.trim().toUpperCase() || null;
+			const review = this.review(attempt.runId);
+			if (review && decision === "accepted") {
+				this.checkReview(attempt.runId);
+				const answer = attempt.candidate?.answer;
+				if (!answer) throw new Error("review requires retained evidence");
+				const lines = new RuntimeContentStore(this.dbPath).read(answer, 16 * 1024 * 1024).toString().trim().split(/\r?\n/).map(line => line.trim());
+				if (lines.filter(line => line.startsWith("REVISION:")).length !== 1 || !lines.includes(`REVISION: ${review.revision}`) || lines.filter(line => line.startsWith("VERDICT:")).length !== 1 || lines.at(-1) !== `VERDICT: ${verdict}`) throw new Error("missing or conflicting revision or verdict evidence");
+			}
 			const result = () => ({ attempt: this.runtimeAttempt(input.attemptKey), state: this.getState(attempt.runId), operation: this.getOperation(attempt.operationId) });
 			if (attempt.decision) {
 				if (attempt.decision.decision !== decision || attempt.decision.reason !== reason || attempt.decision.verdict !== verdict) throw new Error("conflicting runtime decision");
@@ -1793,7 +1875,7 @@ export class GraphStore {
 			const now = this.iso();
 			this.db.query("INSERT INTO runtime_decisions(attempt_key,candidate_id,decision,verdict,reason,integration_id,payload_json,decided_at) VALUES (?,?,?,?,?,?,?,?)")
 				.run(input.attemptKey, attempt.candidateId, decision, verdict, reason, integrationId, input.payload ? canonical(input.payload) : null, now);
-			this.event({ runId: run.id, operationId: operation.id, agentId: attempt.agentId ?? undefined, type: "runtime_candidate_decided", node: operation.node, payload: { attemptKey: input.attemptKey, candidateId: attempt.candidateId, decision, verdict, reason, integrationId } });
+			this.event({ runId: run.id, operationId: operation.id, agentId: attempt.agentId ?? undefined, type: "runtime_candidate_decided", node: operation.node, payload: { attemptKey: input.attemptKey, candidateId: attempt.candidateId, decision, verdict, reason, integrationId, revision: review?.revision } });
 			if (decision === "rejected") {
 				this.db.query("UPDATE operations SET status='failed',classifier_reason='candidate-rejected',last_error=?,finished_at=? WHERE id=?").run(reason, now, operation.id);
 				if (attempt.agentId) this.db.query("UPDATE agents SET status='failed',last_activity_at=? WHERE id=?").run(now, attempt.agentId);
@@ -1802,6 +1884,16 @@ export class GraphStore {
 				return result();
 			}
 			this.completeOperation(state, operation, { verdict: verdict ?? undefined, payload: input.payload, agentName: undefined, settlingWhileParked: false });
+			if (review) this.checkReview(run.id);
+			if (input.dispatchSession) {
+				if (run.supervisor_session_id !== input.dispatchSession) throw new Error("successor dispatch requires the owning session");
+				const advanced = this.getState(run.id);
+				if (advanced.status === "active" && advanced.currentNode !== state.currentNode) {
+					for (const successor of this.operations(run.id, true)) {
+						if (successor.status === "pending" && successor.read_only === 1) this.event({ runId: run.id, operationId: successor.id, type: "successor_authorized", payload: { decision: input.attemptKey } });
+					}
+				}
+			}
 			return result();
 		});
 	}
@@ -2204,7 +2296,9 @@ export class GraphStore {
 		if (operation.agent_id) this.db.query("UPDATE agents SET status='completed',last_activity_at=? WHERE id=?").run(now, operation.agent_id);
 
 		const allComplete = this.allCurrentComplete(state);
-		const transition = decideTransition({ ...state, verdict: input.verdict, allComplete });
+		const transition = operation.node === "review" && this.review(state.runId)
+			? { kind: "terminal" as const, nextNode: "terminal" as const, replyTo: "user" as const, round: state.round, fixIteration: state.fixIteration, reason: "independent review recorded" }
+			: decideTransition({ ...state, verdict: input.verdict, allComplete });
 		this.event({
 			runId: state.runId,
 			type: "result",
