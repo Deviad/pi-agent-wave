@@ -49,6 +49,24 @@ export default function (pi: Pick<ExtensionAPI, "registerProvider" | "registerCo
 		api: "anthropic-messages",
 		models: [
 			{
+				id: "claude-fable-5-2",
+				name: "Claude Fable 5.2 (Claude Code)",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+				contextWindow: 1000000,
+				maxTokens: 128000,
+			},
+			{
+				id: "claude-opus-5-5",
+				name: "Claude Opus 5.5 (Claude Code)",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+				contextWindow: 1000000,
+				maxTokens: 128000,
+			},
+			{
 				id: "claude-opus-5",
 				name: "Claude Opus 5 (Claude Code)",
 				reasoning: true,

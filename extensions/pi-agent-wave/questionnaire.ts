@@ -187,6 +187,9 @@ function renderAnswerSummary(answers: Answer[]): string {
 }
 
 export default function questionnaire(pi: ExtensionAPI) {
+	// Pi Agent Studio (VS Code) injects its own `questionnaire` tool via -e;
+	// registering ours too makes Pi abort with a tool-name conflict.
+	if (process.env.PI_VSCODE_BRIDGE_TOKEN) return;
 	requireRuntime();
 	pi.registerTool({
 		name: "questionnaire",

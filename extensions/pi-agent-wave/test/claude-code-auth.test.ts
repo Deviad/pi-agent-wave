@@ -28,7 +28,9 @@ test('provider registration exposes the header command without invoking credenti
   assert.deepEqual([...providers.keys()], ['claude-code']);
   assert.deepEqual([...commands.keys()], ['claude-headers']);
   assert.equal(providers.get('claude-code')?.streamSimple, streamClaudeCodeAnthropic);
-  assert.ok(providers.get('claude-code')?.models?.some(item => item.id === 'claude-opus-5'));
+  for (const id of ['claude-opus-5', 'claude-fable-5-2', 'claude-opus-5-5']) {
+    assert.ok(providers.get('claude-code')?.models?.some(item => item.id === id), `Missing ${id}`);
+  }
 });
 
 test('real SDK sends updated headers and renders text, thoughts and tool calls from a captured response', async () => {
