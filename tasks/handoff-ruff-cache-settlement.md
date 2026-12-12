@@ -1,5 +1,7 @@
 # Handoff: prevent tool caches from invalidating worker edits
 
+**Isolation follow-up (working tree based on `788f399`).** The 24 failures in `suite-final.log` are resolved. View, doctor and command tests supply temporary routing and model files; the fake Herdr launcher exercises credential preflight against synthetic credentials in its own home. No operator routing or login required for these cases. `agent-output/ruff/fix.log`: 61 passed, none failed or skipped. `agent-output/ruff/suite-routing-fixed.log` (isolated suite with scratch outside `/tmp`): 818 tests, 806 passed, 0 failed, 12 skipped. Typecheck and `git diff --check` passed.
+
 **Scope:** reproduce the cache bug and check for similar defects in Wave’s launch, isolation, settlement and cleanup paths. The review and replanning history below is context, not part of this fix.
 
 **Cache audit (working tree based on `e144d60`).** Running `mypy sample` reproduced rejection of an owned edit because `.mypy_cache/` contained unowned databases. Writable launches now override inherited `MYPY_CACHE_DIR` with private attempt storage. Cold and warm launches, including a replacement, retain the edit. The wrapper variable alone does not control direct import-linter or Grimp calls.

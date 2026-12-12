@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { agentForModel, inspectRouteCredential, runDoctor } from "../scripts/doctor.mjs";
+import { isolatedRouting } from "./support/isolated-routing.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
 
 const ROUTE_MODELS = ["openai-codex/gpt-6-astra", "claude-code/claude-opus-5", "alibaba/qwen3.8-flash", "z.ai-sub/glm-5.2", "lmstudio/qwen3.6-27b-mlx"];
@@ -38,14 +39,17 @@ describe("doctor ACPX and AgentFS readiness", () => {
 	test("reports an unusable Codex route with the remedy instead of a silent dispatch failure", () => {
 		const emptyCodexHome = mkdtempSync(join(tmpdir(), "doctor-codex-home-"));
 		const saved = process.env.CODEX_HOME;
+		const dirs: string[] = [];
 		process.env.CODEX_HOME = emptyCodexHome;
 		try {
-			const result = runDoctor(["--agent-dir", join(process.env.HOME ?? "", ".pi", "agent")]);
+			const { agent, routing, models } = isolatedRouting(dirs);
+			const result = runDoctor(["--agent-dir", agent, "--routing", routing, "--models", models]);
 			const entry = result.checks.find((candidate) => candidate.check === "route-credentials");
 			assert.equal(entry?.status, "fail", JSON.stringify(entry));
 			assert.match(entry?.detail ?? "", /codex: no credential at .*auth\.json; run codex logout && codex login \(openai-codex\//);
 			assert.doesNotMatch(JSON.stringify(result.checks), /sk-|Bearer |accessToken|refreshToken/);
 		} finally {
+			for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 			if (saved === undefined) delete process.env.CODEX_HOME;
 			else process.env.CODEX_HOME = saved;
 			rmSync(emptyCodexHome, { recursive: true, force: true });

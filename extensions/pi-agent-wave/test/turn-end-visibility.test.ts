@@ -10,7 +10,7 @@ import { attemptDetail, listRows, noteRegisteredAttempt, processLabel, resetAgen
 import { resetLiveViewsForTests } from "../lib/live-stream.ts";
 import { setPaneReaderForTests } from "../lib/pane-read.ts";
 import { turnEndFor } from "../lib/turn-end.ts";
-import { packageRoot } from "./support/repoRoot.ts";
+import { resolveFixtureModel } from "./support/isolated-routing.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -31,7 +31,7 @@ const MODEL = "openai-codex/gpt-5.6-sol";
 const ROLES = ["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"];
 
 function newRun(store: GraphStore, story: string): { runId: string; operationId: string } {
-	const resolved = JSON.parse(spawnSync("node", [join(packageRoot, "scripts", "policy-resolver.mjs"), "--input", JSON.stringify({ kind: "model", model: MODEL, reason: "fixture" }), "--roles", ROLES.join(",")], { encoding: "utf8" }).stdout);
+	const resolved = resolveFixtureModel(dirs, MODEL, ROLES);
 	const policy = { kind: "model" as const, input: resolved.input, routes: resolved.roles.map((route: Record<string, any>) => ({ role: route.role, tier: route.tier, chain: route.models, thinking: route.thinking ?? "off", session: route.session ?? false, capabilityFloor: route.capabilityFloor ?? "", promoted: route.promoted, promotedFrom: route.promotedFrom, promotionReason: null, selectionSource: "exact-model" })) };
 	const state = store.initRun(story, "research", "Investigate", policy as never);
 	return { runId: state.runId, operationId: store.next(state.runId).operations[0]!.id };

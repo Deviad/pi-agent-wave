@@ -1,3 +1,4 @@
+import { isolatedRouting } from "./support/isolated-routing.ts";
 import { afterEach, describe, expect, test } from "./harness.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
@@ -474,8 +475,16 @@ exit 0
 		// The run root follows the graph database, so a temporary one keeps the real graph home untouched.
 		const graphHome = mkdtempSync(join(tmpdir(), "command-contract-graph-"));
 		dirs.push(graphHome);
+		// The fake Herdr never runs the adapter, but both routes undergo real credential preflight.
+		const codexHome = join(dir, ".codex");
+		const piHome = join(dir, ".pi", "agent");
+		mkdirSync(codexHome);
+		mkdirSync(piHome, { recursive: true });
+		writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "offline-fixture" }), { mode: 0o600 });
+		writeFileSync(join(piHome, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "offline-fixture" } }), { mode: 0o600 });
 		const baseEnv = {
 			...process.env,
+			HOME: dir, CODEX_HOME: codexHome, PI_CODING_AGENT_DIR: piHome,
 			DELEGATE_GRAPH_DB: join(graphHome, "graph.db"),
 			HERDR_ENV: "1",
 			HERDR_PANE_ID: "w-test:p1",
@@ -631,7 +640,8 @@ exit 0
 		const exec = async (command: string, args: string[]) => {
 			expect(command).toBe("node");
 			expect(args[0]).toBe(script);
-			const child = spawnSync("node", args, { encoding: "utf8" });
+			const { routing, models } = isolatedRouting(dirs);
+			const child = spawnSync("node", [...args, "--config", routing, "--models", models], { encoding: "utf8" });
 			return { exitCode: child.status ?? 1, stdout: child.stdout, stderr: child.stderr };
 		};
 		const resolved = await resolvePolicy({ kind: "auto" }, exec);

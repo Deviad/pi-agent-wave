@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { resolveFixtureModel } from "./support/isolated-routing.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GraphStore } from "../store.ts";
 import { Database } from "../sqlite.ts";
@@ -229,7 +230,7 @@ function registerWorker(store: GraphStore, dir: string, runId: string, operation
 function roleOf(node: string): string { return node === "implement" ? "implementer" : node.startsWith("thinker") ? "thinker" : node.startsWith("search") ? "searcher" : node; }
 function streamLine(text: string): string { return JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } }); }
 function newRun(store: GraphStore, story: string): { runId: string; operationId: string } {
-	const resolved = JSON.parse(spawnSync("node", [join(import.meta.dirname, "..", "scripts", "policy-resolver.mjs"), "--input", JSON.stringify({ kind: "model", model: "openai-codex/gpt-5.6-sol", reason: "fixture" }), "--roles", ROLES.join(",")], { encoding: "utf8" }).stdout);
+	const resolved = resolveFixtureModel(dirs, "openai-codex/gpt-5.6-sol", ROLES);
 	const policy = { kind: "model" as const, input: resolved.input, routes: resolved.roles.map((route: Record<string, any>) => ({ role: route.role, tier: route.tier, chain: route.models, thinking: route.thinking ?? "off", session: route.session ?? false, capabilityFloor: route.capabilityFloor ?? "", promoted: route.promoted, promotedFrom: route.promotedFrom, promotionReason: null, selectionSource: "exact-model" })) };
 	const state = store.initRun(story, "research", "Investigate", policy as never);
 	return { runId: state.runId, operationId: store.next(state.runId).operations[0]!.id };

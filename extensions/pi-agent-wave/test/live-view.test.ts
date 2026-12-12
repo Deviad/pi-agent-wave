@@ -1,6 +1,7 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { resolveFixtureModel } from "./support/isolated-routing.ts";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -71,7 +72,7 @@ async function startLiveWorker(): Promise<StartedWorker> {
 
 /** A run with the policy the store needs, so the detail view has real rows to read. */
 function newRun(store: GraphStore, story: string): { runId: string; operationId: string } {
-	const resolved = JSON.parse(spawnSync("node", [join(packageRoot, "scripts", "policy-resolver.mjs"), "--input", JSON.stringify({ kind: "model", model: MODEL, reason: "fixture" }), "--roles", ROLES.join(",")], { encoding: "utf8" }).stdout);
+	const resolved = resolveFixtureModel(dirs, MODEL, ROLES);
 	const policy = { kind: "model" as const, input: resolved.input, routes: resolved.roles.map((route: Record<string, any>) => ({ role: route.role, tier: route.tier, chain: route.models, thinking: route.thinking ?? "off", session: route.session ?? false, capabilityFloor: route.capabilityFloor ?? "", promoted: route.promoted, promotedFrom: route.promotedFrom, promotionReason: null, selectionSource: "exact-model" })) };
 	const state = store.initRun(story, "research", "Investigate", policy as never);
 	return { runId: state.runId, operationId: store.next(state.runId).operations[0]!.id };
