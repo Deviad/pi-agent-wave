@@ -73,6 +73,8 @@ When parallel workers are used, assign every writable path to exactly one worker
 
 ## Tests and proof
 
+The isolated suite always runs the writable Python tool regressions. Put Ruff, mypy, coverage and lint-imports on PATH and point `PI_TEST_PYTEST_PYTHON` at a Python with pytest, Grimp and Ruff if the default Python lacks them. Run just these settlement tests with `extensions/pi-agent-wave/scripts/test-isolated.sh test/acpx-collect-convergence.test.ts`. These cases exercise real AgentFS with a local ACPX double, not provider compatibility.
+
 Write a focused failing test before a behavioral change, then make it pass. Use real reachable dependencies: temporary Pi homes, temporary Git repositories, real SQLite, and real AgentFS where the host permits. Fixtures never stand in for installed Pi versions, npm, Git, SQLite, or the package loader. Literal ACP event inputs prove parser behavior only, never adapter compatibility.
 
 Completion gate, from the repository root:

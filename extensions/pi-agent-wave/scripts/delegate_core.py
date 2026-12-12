@@ -904,6 +904,32 @@ def worker_cwd_precondition(agent: str, agentfs_home: Path, session_name: str) -
     )
 
 
+def private_tool_path(scratch: Path, search_path: str) -> str:
+    """Wrap only installed launch tools; never resolve a relative PATH against the supervisor cwd."""
+    wrappers = scratch / "bin"
+    wrappers.mkdir(mode=0o700)
+    defaults = {
+        "lint-imports": '''for arg do
+    case "$arg" in --cache-dir|--cache-dir=*|--no-cache) exec "$tool" "$@" ;; esac
+done
+set -- --no-cache "$@"
+''',
+        "coverage": '''if [ "${1-}" = xml ]; then
+    shift
+    set -- xml -o "${COVERAGE_XML:?}" "$@"
+fi
+''',
+    }
+    for name, options in defaults.items():
+        executable = shutil.which(name, path=search_path)
+        if not executable or not os.path.isabs(executable):
+            continue
+        wrapper = wrappers / name
+        write_private(wrapper, f"#!/bin/sh\ntool={shlex.quote(executable)}\n" + options + 'exec "$tool" "$@"\n')
+        wrapper.chmod(0o700)
+    return str(wrappers) + os.pathsep + search_path
+
+
 def prepare_acpx_attempt(
     run_dir: Path,
     args: argparse.Namespace,
@@ -956,6 +982,18 @@ def prepare_acpx_attempt(
         prompt += "Terminal capability is disabled. Use ACP filesystem read/search capabilities only; consume recorded host evidence instead of running commands.\n"
     if read_only:
         prompt += "Read-only host mode: all tool activity stays inside AgentFS COW and every overlay change will be discarded. Zero repository paths are exported.\n"
+    elif node == "implement":
+        prompt += (
+            "Keep supplied cache settings. For coverage XML pass -o \"$COVERAGE_XML\" unless producing an owned report. "
+            "Outside the launch PATH (uv run, virtual environments, absolute executables), always pass "
+            "--no-cache or --cache-dir \"$IMPORT_LINTER_CACHE_DIR\" to lint-imports. "
+            "For incremental tsc checks use --tsBuildInfoFile under private scratch, and for Cargo checks "
+            "use --locked and a private --target-dir. For import probes use "
+            "lint-imports --no-cache and grimp.build_graph(..., cache_dir=None); verify the intended copy, "
+            "discovered modules, injected edge and named broken contract. Preserve full check output and exit "
+            "status before summarizing. A failing prerequisite (including a sidecar parse error) is not a "
+            "successful negative probe. Report unresolved failures; never remove pre-existing sidecars.\n"
+        )
     workspace_mode = getattr(args, "workspace_mode", None) or "repository"
     if workspace_mode == "home":
         prompt += HOME_WORKSPACE_INSTRUCTION
@@ -996,7 +1034,11 @@ def prepare_acpx_attempt(
     # The grant is the attempt directory, not the run directory: everything the worker writes on the host
     # (its result, its capture, its private homes) is in there, and `state.json`, which the launcher reads
     # back to stop, settle and clean up this attempt, stays out of the worker's reach.
-    launcher_text = "#!/bin/sh\nexec " + " ".join([
+    launcher_text = "#!/bin/sh\n"
+    if not read_only:
+        # Expand at launch so inherited pytest arguments never enter the persisted worker environment.
+        launcher_text += 'export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"\n'
+    launcher_text += "exec " + " ".join([
         shlex.quote(agentfs_executable), "run", "--session", shlex.quote(session_name),
         "--no-default-allows", "--allow", shlex.quote(str(attempt_dir)),
         shlex.quote(node_executable), "--experimental-strip-types", shlex.quote(str(ACPX_WORKER)),
@@ -1033,7 +1075,18 @@ def prepare_acpx_attempt(
         **provider_environment,
     }
     if not read_only:
-        environment.update(PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS="-p no:cacheprovider")
+        scratch = attempt_dir / "python-tools"
+        scratch.mkdir(mode=0o700)
+        # Coverage's late overlay preserves project discovery and CLI -o, including for python -m coverage.
+        coverage_defaults = scratch / "coverage.ini"
+        write_private(coverage_defaults, "[xml]\noutput = ${COVERAGE_XML}\n")
+        environment.update(
+            COVERAGE_FORCE_CONFIG=str(coverage_defaults),
+            PATH=private_tool_path(scratch, environment["PATH"]),
+            PYTHONDONTWRITEBYTECODE="1", RUFF_NO_CACHE="true",
+            MYPY_CACHE_DIR=str(scratch / "mypy"), IMPORT_LINTER_CACHE_DIR=str(scratch / "imports"),
+            COVERAGE_FILE=str(scratch / ".coverage"), COVERAGE_XML=str(scratch / "coverage.xml"),
+        )
     agentfs_db_path = agentfs_home / ".agentfs" / "run" / session_name / "delta.db"
     base_revision = run(["git", "-C", str(cwd), "rev-parse", "HEAD"], check=False).stdout.strip()
     resource = {
@@ -1931,7 +1984,7 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
         "acpxSession": resource.get("acpx_session"),
         "agentFsSession": resource.get("agentfs_session"),
         "attemptKey": resource.get("acpx_attempt_key"),
-        "reason": redact_failure_text(reason)[:2000],
+        "reason": resource.setdefault("first_failure_reason", redact_failure_text(reason)[:2000]),
         "processExitCode": result.get("processExitCode") if isinstance(result, dict) else None,
         "terminalKind": terminal.get("kind") if isinstance(terminal, dict) else None,
         "workerResult": result,
@@ -2245,18 +2298,12 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
     after it leaves the settlement record and its content in place and is reported as a
     post-settlement failure instead of discarding the attempt.
     """
-    try:
-        wait_for_settled_agent(run_dir, resource, wait_timeout_ms)
-    except DelegateError as error:
-        cleanup_failures = abort_acpx_attempt(run_dir, resource)
-        if cleanup_failures:
-            error = DelegateError(f"{error}\n" + "\n".join(cleanup_failures))
-        raise error
     evidence_path = run_dir / f"runtime-settlement-{slugify(str(resource['agent']))}.json"
     node_name = str(resource.get("node"))
     kind = "coding" if node_name == "implement" else "operational" if node_name == "source_search" else "research"
     post_settlement_failures: list[str] = []
     try:
+        wait_for_settled_agent(run_dir, resource, wait_timeout_ms)
         snapshot: Path | None = None
         if kind in ("coding", "operational"):
             if resource.get("read_only") is True:
@@ -2270,6 +2317,7 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
             if settled.returncode != 0 or parse_json_action(settled.stdout, "runtime_settled") is None:
                 raise DelegateError(f"runtime settlement failed: {redact_failure_text(settled.stderr[-FAILURE_DIAGNOSTIC_STDERR_BYTES:]) or settled.returncode}")
     except DelegateError as error:
+        resource.setdefault("first_failure_reason", redact_failure_text(str(error))[:2000])
         cleanup_failures = abort_acpx_attempt(run_dir, resource)
         if cleanup_failures:
             error = DelegateError(f"{error}\n" + "\n".join(cleanup_failures))

@@ -171,6 +171,8 @@ Apply moves conflicting loose extensions to `migration-backups/pi-agent-wave/`, 
 
 ## Environment and storage
 
+Writable workers start with `RUFF_NO_CACHE=true` and private, disposable `MYPY_CACHE_DIR`, `IMPORT_LINTER_CACHE_DIR`, `COVERAGE_FILE` and `COVERAGE_XML` paths. When installed on the launch PATH, `lint-imports` defaults to `--no-cache` and `coverage xml` defaults to `$COVERAGE_XML` even with `-q` or `--fail-under`. Explicit `-o` wins. Other coverage subcommands and explicit import cache options pass through unchanged. The launcher appends `-p no:cacheprovider` to inherited `PYTEST_ADDOPTS`. Use `coverage xml -o <owned-path>` for a report that must ship. Absolute paths, module invocations and environments that put their own executables first bypass the wrappers. Coverage versions supporting `COVERAGE_FORCE_CONFIG` still use private XML output in these cases. This overrides the project's XML destination, not an explicit `-o`. In those cases pass `--no-cache` to `lint-imports` and `-o "$COVERAGE_XML"` to `coverage xml` for disposable reports. Use `grimp.build_graph(..., cache_dir=None)` for independent negative checks. Report results before settlement: scratch is not part of the candidate. Commands can override these defaults; unowned cache writes still fail settlement. Check the retained diagnostic `reason` for the first failure and the attempt outcome for additional cleanup errors.
+
 | Variable | Read by | Meaning |
 | --- | --- | --- |
 | `PI_CODING_AGENT_DIR` | extension, scripts | Pi agent directory; default `~/.pi/agent` |

@@ -4,6 +4,10 @@
 
 This document describes the product and every user-facing feature. Each claim is read from the current source and cites the file and symbol it came from; where the behavior is proven only by the shipped documentation or the retained evidence, the citation says so.
 
+## Worker tool caches
+
+Writable workers suppress Ruff caches and give mypy and compatible import-linter wrappers private scratch. On the worker’s launch PATH, `lint-imports` defaults to no cache and `coverage xml` writes a temporary report unless given an explicit output. Supported coverage versions also redirect XML from module and virtual-environment invocations; use `-o` for intentional outputs. Import-linter outside the launch PATH needs an explicit cache option. Workers retain inherited pytest options while disabling its cache provider. Explicit output choices remain subject to ownership checks. A rejected overlay stays rejected. Operators see the original failure separately from any cleanup trouble, including after reopening the run.
+
 ## Worker resources increment
 
 The approved resource-delivery design is `tasks/handoff-worker-host-inputs.md`. Agents should receive

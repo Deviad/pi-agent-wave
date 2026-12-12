@@ -102,13 +102,10 @@ describe("candidate-less failure bundle, live", () => {
 		}
 	});
 
-	test("a post-settlement failure replaces the candidate-less reason in the bundle that reports it", () => {
-		// Observed, and recorded rather than hidden: the abort path writes the same failure-<operationId>.json,
-		// so when a later step fails the human-readable reason becomes the abort's. The candidate-less signal
-		// survives in the bundle's workerResult.capture.captureStatus, which is what the assertion below pins.
+	test("a post-settlement failure preserves the candidate-less reason and capture evidence", () => {
 		const report = exercise(["--with-post-settlement-failure"]);
 		assert.ok(report.postSettlementFailures.length > 0, "the unpatched settle steps report their failures");
-		assert.equal(report.bundleReason, "attempt aborted before cleanup", "the abort bundle is the one left at that path");
+		assert.equal(report.bundleReason, "attempt settled without a candidate");
 		assert.equal(report.bundleCaptureStatus, "empty", "and the candidate-less evidence is still inside it");
 		assert.equal(report.bundleRecentEventCount, 20, "with the worker's recent events intact");
 		rmSync(report.root, { recursive: true, force: true });

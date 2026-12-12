@@ -177,6 +177,8 @@ Every run uses one result contract, frozen at creation.
 
 - **`runtime-v1`** is the only result contract. The supervisor retains the worker's public answer and, for implementation and operational sources, its audited AgentFS changes as immutable content before anything is closed or cleaned up. An `exited` attempt with a candidate must then be accepted or rejected with a reason through `op=decide`; a `failed`, `interrupted` or candidate-less attempt is replaced through `op=retry` under a three-attempt same-model budget and the frozen model chain. Its status and remaining work are recorded in [`specification.md`](specification.md). The earlier report contract, `legacy-v1`, was removed on 2026-09-12.
 
+Writable workers disable Ruff caching and provide private paths for mypy, import-linter wrappers and coverage data. On the initial worker PATH, `lint-imports` disables implicit caching and `coverage xml` defaults to private scratch even with flags. Coverage versions supporting `COVERAGE_FORCE_CONFIG` also redirect XML for `python -m coverage` and virtual environments. Explicit `-o` outputs take precedence. Outside the initial PATH, use `lint-imports --no-cache`. [Python tool settings](extensions/pi-agent-wave/README.md#environment-and-storage) stay local to each attempt. Unowned writes still block settlement.
+
 ## Requirements
 
 - Pi `0.84.1` or `0.84.2`.

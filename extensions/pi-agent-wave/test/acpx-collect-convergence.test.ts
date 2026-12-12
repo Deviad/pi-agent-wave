@@ -1,6 +1,6 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -110,7 +110,7 @@ describe("provider preflight at dispatch", () => {
 });
 
 describe("terminated attempt convergence", () => {
-	test("an exit-zero writable worker rejected during collect is failed for a fresh reader", async () => {
+	for (const mode of ["unowned", "cold", "warm", "deliberate", "import-write"]) test(`writable worker settlement survives a fresh reader: ${mode}`, async () => {
 		const dir = mkdtempSync(join(tmpdir(), "collect-rejected-")); dirs.push(dir);
 		const saved = { ...process.env };
 		try {
@@ -121,24 +121,48 @@ describe("terminated attempt convergence", () => {
 				store.settleRuntimeAttempt({ attemptKey: plan.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer: store.retainRuntimeContent(Buffer.from("Plan")), sources: [] } });
 				store.decideRuntimeCandidate({ attemptKey: plan.attemptKey, decision: "accepted", reason: "fixture plan", verdict: "PASS", payload: { slices: [{ id: "tests", name: "tests", task: "Test answer", ownedPaths: ["test_answer.py"] }] } });
 				const op = store.next(runId).operations[0];
-				const worker = spawnSync("python3", ["-B", join(import.meta.dirname, "support", "pytest-worker.py"), dir, "unowned", runId, op.id], { encoding: "utf8", timeout: 60000 });
+				const selectedModel = op.route!.chain[0];
+				const attempt = (transientAttempt: number) => createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: "implementer", modelAttempt: 0, transientAttempt, selectedModel, agent: "codex" });
+				if (mode === "warm") {
+					const prior = attempt(0);
+					const agentId = store.registerAgent({ runId, name: "prior-worker", node: op.node, role: "implementer", transport: "headless", acpAgent: "codex", acpxState: "alive", acpxAttemptKey: prior.attemptKey, acpxRecordId: "prior", acpxSessionId: "prior", agentFsSessionId: "prior", agentFsDbPath: join(dir, "prior.db"), acpxCancelScript: join(dir, "prior.sh"), currentTask: op.task });
+					store.beginRuntimeAttempt({ identity: prior, agentId, sessionId: "prior", requestId: null, policyDigest: store.policy(runId).digest });
+					store.settleRuntimeAttempt({ attemptKey: prior.attemptKey, outcome: { kind: "failed", exitCode: 1, error: "ACPX worker failed" } });
+					assert.equal(store.retryRuntimeAttempt({ runId, operationId: op.id }).state.status, "active");
+				}
+				const worker = spawnSync("python3", ["-B", join(import.meta.dirname, "support", "pytest-worker.py"), dir, mode, runId, op.id], { encoding: "utf8", timeout: 60000 });
 				assert.equal(worker.status, 0, worker.stderr);
 				const r = JSON.parse(worker.stdout);
-				const selectedModel = op.route!.chain[0];
-				const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: "implementer", modelAttempt: 0, transientAttempt: 0, selectedModel, agent: "codex" });
+				const identity = attempt(mode === "warm" ? 1 : 0);
 				assert.equal(r.acpx_attempt_key, identity.attemptKey);
 				const agentId = store.registerAgent({ runId, name: "fixture-worker", node: op.node, role: "implementer", transport: "headless", acpAgent: "codex", acpxState: "alive", acpxAttemptKey: identity.attemptKey, acpxRecordId: r.acpx_session, acpxSessionId: r.acpx_session, agentFsSessionId: r.acpx_session, agentFsDbPath: r.agentfs_db_path, acpxCancelScript: r.acpx_cancel_script, currentTask: op.task });
 				store.beginRuntimeAttempt({ identity, agentId, sessionId: r.acpx_session, requestId: null, policyDigest: store.policy(runId).digest });
 				const collect = { op: "collect", runId, operationId: op.id };
 				const first = parsed(await tool.execute("collect", collect, undefined, () => {}, {} as ExtensionContext));
+				assert.equal(existsSync(join(dir, "runs", "delegate-graph-herdr-fixture")), false, "attempt scratch reclaimed");
+				if (mode === "cold" || mode === "warm") {
+					assert.ok(first.candidate, first.attempt?.outcome?.error ?? first.error);
+					const manifest = JSON.parse(readFileSync(join(dir, "runtime-content", first.attempt.observation.manifest.sha256), "utf8"));
+					assert.deepEqual(manifest.changes.map((change: { path: string }) => change.path), ["test_answer.py"]);
+					const reader = (await toolIn(dir)).tool;
+					const replay = parsed(await reader.execute("collect", collect, undefined, () => {}, {} as ExtensionContext));
+					assert.deepEqual(replay.candidate, first.candidate);
+					assert.deepEqual(replay.attempt, first.attempt);
+					return;
+				}
 				assert.equal(first.operation?.status, "failed", first.error);
 				assert.equal(first.candidate, null);
-				assert.match(first.attempt.outcome.error, /unowned changes: module\.py/);
+				const offending = mode === "unowned" ? "module.py" : mode === "deliberate" ? ".ruff_cache/probe" : ".import_linter_cache/";
+				assert.ok(first.attempt.outcome.error.includes(offending), first.attempt.outcome.error);
+				const diagnostic = JSON.parse(readFileSync(first.diagnosticsPath, "utf8"));
+				assert.ok(diagnostic.reason.includes(offending), diagnostic.reason);
+				if (mode === "deliberate") assert.match(first.attempt.outcome.error, /ACPX cancel\/close error/);
 				const reader = (await toolIn(dir)).tool;
 				const status = (await reader.execute("status", { op: "status", runId }, undefined, () => {}, {} as ExtensionContext)).details;
-				assert.match(status, /module\.py/); assert.match(status, /next=op=cancel/); assert.doesNotMatch(status, /process=running|next=op=retry/);
+				assert.ok(status.includes(offending)); assert.match(status, /next=op=cancel/); assert.doesNotMatch(status, /process=running|next=op=retry/);
 				const second = parsed(await reader.execute("collect", collect, undefined, () => {}, {} as ExtensionContext));
 				assert.deepEqual(second.attempt, first.attempt);
+				assert.deepEqual(JSON.parse(readFileSync(first.diagnosticsPath, "utf8")), diagnostic);
 				assert.equal(store.events(runId).filter(e => e.type === "runtime_attempt_settled" && e.operation_id === op.id).length, 1);
 			} finally { store.close(); }
 		} finally { process.env = saved; }

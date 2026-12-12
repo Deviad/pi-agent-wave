@@ -11,7 +11,9 @@ sys.path.insert(0, str(support.parent.parent / "scripts"))
 import delegate_core as core
 
 root = Path(sys.argv[1]).resolve()
-unowned = sys.argv[2] == "unowned"
+mode = sys.argv[2]
+unowned = mode == "unowned"
+tooling = mode in ("cold", "warm", "deliberate", "import-write")
 python = os.environ.get("PI_TEST_PYTEST_PYTHON", sys.executable)
 core.ACTIVE_TRANSPORT = "headless"
 public_collect = len(sys.argv) == 5
@@ -25,14 +27,100 @@ for name in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTEST_ADDOPTS")
 os.chdir(base)
 Path("module.py").write_text("answer = 42\n")
 Path("test_answer.py").write_text("from module import answer\ndef test_answer(): assert answer == 42\n")
+if tooling:
+    os.environ.update(PYTEST_ADDOPTS="--disable-warnings", RUFF_NO_CACHE="false", MYPY_CACHE_DIR=".mypy_cache",
+                      COVERAGE_FILE="coverage", COVERAGE_XML="coverage.xml")
+    os.environ.pop("IMPORT_LINTER_CACHE_DIR", None)
+    Path("sample").mkdir()
+    Path("sample/__init__.py").touch()
+    Path("sample/one.py").write_text("x = 1\n")
+    Path("sample/two.py").write_text("y = 2\n")
+    Path(".importlinter").write_text("[importlinter]\nroot_package = sample\n[importlinter:contract:one]\nname = one independent\ntype = forbidden\nsource_modules = sample.one\nforbidden_modules = sample.two\n")
+    Path("test_answer.py").write_text('''import subprocess
+import sys
+
+from module import answer
+
+
+def test_answer():
+    assert answer == 42
+    subprocess.run([sys.executable, "-m", "ruff", "check", "sample"], check=True)
+''')
+    Path("check-architecture.sh").write_text('exec lint-imports --cache-dir "${IMPORT_LINTER_CACHE_DIR:-.import_linter_cache}"\n')
+    if mode == "warm":
+        for cache in (".ruff_cache", ".import_linter_cache", ".mypy_cache"):
+            Path(cache).mkdir()
+            Path(cache, "sentinel").write_text("unchanged")
 for argv in (["init", "-q"], ["add", "."], ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base"]):
     subprocess.run(["git", *argv], check=True)
 # Only the paid adapter is substituted. Its prompt child runs in the worker's own environment and cwd.
 bin_dir = private / "bin"; bin_dir.mkdir()
 adapter = bin_dir / "acpx"
-adapter.write_text("#!/bin/sh\nset -eu\ncase \" $* \" in *' --file '*)\n"
+commands = ""
+if tooling:
+    commands = '''export PYTHONPATH=.
+ruff check sample
+ruff format --check sample
+mypy sample
+sh check-architecture.sh
+lint-imports --no-cache
+lint-imports
+coverage run -m sample.one
+coverage xml -q -o "$COVERAGE_XML.explicit"
+coverage xml
+coverage xml -q
+coverage xml --fail-under=90
+test ! -e coverage.xml
+test "$PYTEST_ADDOPTS" = '--disable-warnings -p no:cacheprovider'
+coverage report > "$COVERAGE_XML.log" 2>&1
+if grep -E 'CoverageWarning|file errored' "$COVERAGE_XML.log"; then exit 1; fi
+''' + shlex.quote(python) + ''' - <<'PY'
+import grimp
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+
+for suffix in ('', '.explicit'):
+    assert ET.parse(os.environ['COVERAGE_XML'] + suffix).getroot().get('lines-covered') == '1'
+import sys
+
+# Bypass the launch wrappers, as a virtual environment or module invocation would.
+venv = dict(os.environ, PATH=os.environ['PATH'].split(os.pathsep, 1)[1])
+coverage_cli = shutil.which('coverage', path=venv['PATH'])
+lint_cli = shutil.which('lint-imports', path=venv['PATH'])
+assert coverage_cli and lint_cli and coverage_cli != shutil.which('coverage') and lint_cli != shutil.which('lint-imports')
+xml = Path(os.environ['COVERAGE_XML'])
+for command in ([sys.executable, '-m', 'coverage'], [coverage_cli], ['coverage']):
+    xml.unlink()
+    subprocess.run([*command, 'xml', '-q'], env=venv, check=True)
+    assert not Path('coverage.xml').exists() and ET.parse(xml).getroot().get('lines-covered') == '1'
+subprocess.run([sys.executable, '-m', 'coverage', 'xml', '-o', str(xml) + '.module'], check=True)
+assert ET.parse(str(xml) + '.module').getroot().get('lines-covered') == '1'
+subprocess.run([lint_cli, '--no-cache'], env=venv, check=True)
+probe = Path(os.environ['COVERAGE_FILE']).parent / 'probe'
+shutil.copytree('sample', probe / 'sample')
+shutil.copyfile('.importlinter', probe / '.importlinter')
+(probe / 'sample/one.py').write_text('import sample.two')
+os.chdir(probe)
+graph = grimp.build_graph('sample', cache_dir=None)
+assert {'sample.one', 'sample.two'} <= graph.modules
+assert 'sample.two' in graph.find_modules_directly_imported_by('sample.one')
+result = subprocess.run(['lint-imports', '--no-cache'], text=True, capture_output=True)
+assert result.returncode == 1 and 'one independent BROKEN' in result.stdout, result
+PY
+'''
+    if mode == "deliberate":
+        commands += "mkdir -p .ruff_cache; echo deliberate > .ruff_cache/probe\n"
+    if mode == "import-write":
+        commands += "lint-imports --cache-dir .import_linter_cache\n"
+adapter.write_text("#!/bin/sh\nset -eu\n"
+                   + ('case " $* " in *" close "*|*" cancel "*) exit 1;; esac\n' if mode == "deliberate" else "")
+                   + "case \" $* \" in *' --file '*)\n"
                    "printf '# owned edit\\n' >> test_answer.py\n"
-                   + shlex.quote(python) + " -m pytest -q test_answer.py > " + shlex.quote(str(private / "pytest.log")) + " 2>&1\n"
+                   + shlex.quote(python) + ' -m pytest -q test_answer.py > "$COVERAGE_XML.pytest.log" 2>&1\n'
+                   + commands
                    + ("printf '# unowned edit\\n' >> module.py\n" if unowned else "")
                    + ";; esac\nexec node " + shlex.quote(str(support / "fake-acpx.mjs")) + ' "$@"\n')
 adapter.chmod(0o700)
@@ -42,13 +130,30 @@ model = "openai-codex/gpt-5.6-sol"
 args = core.build_parser().parse_args(["start", str(private), "implementer", "--node", "implement", "--model", model, "--access-mode", "owned-write", "--owned-paths-json", '["test_answer.py"]'])
 if public_collect:
     args.run_id, args.operation_id = sys.argv[3:5]
+    args.transient_attempt = int(mode == "warm")
 r, env = core.prepare_acpx_attempt(private, args, {"run_label":"pytest-fixture"}, "fixture-worker", model, task, "implement")
 r.update(run_dir=str(private), agent="fixture-worker", role="implementer", node="implement", tab=None, pane=None, worker_pid=None)
+assert "--disable-warnings" not in str(r)
 ran = subprocess.run([r["worker_launcher"]], env={**os.environ, **env}, capture_output=True, text=True, timeout=35)
-log = private / "pytest.log"
-assert ran.returncode == 0, (ran.stderr, log.read_text() if log.exists() else "pytest not reached")
+log = Path(env["COVERAGE_XML"] + ".pytest.log")
+assert ran.returncode == 0, (ran.stderr, log.read_text() if log.exists() else "pytest not reached",
+                             [p.read_text()[-1500:] for p in Path(r["attempt_dir"]).rglob("worker.stderr.txt")])
 assert "1 passed" in log.read_text()
 assert json.loads(Path(r["worker_result"]).read_text())["output"]["outcome"] == {"kind":"exited", "exitCode":0}
+if tooling:
+    for cache in (".ruff_cache", ".import_linter_cache", ".mypy_cache"):
+        if mode == "warm":
+            assert list(Path(cache).iterdir()) == [Path(cache, "sentinel")]
+            assert Path(cache, "sentinel").read_text() == "unchanged"
+        else:
+            assert not Path(cache).exists()
+    assert env["RUFF_NO_CACHE"] == "true"
+    mypy_cache = Path(env["MYPY_CACHE_DIR"])
+    assert mypy_cache.is_relative_to(r["attempt_dir"]) and any(mypy_cache.iterdir())
+    scratch = Path(env["IMPORT_LINTER_CACHE_DIR"])
+    assert scratch.is_relative_to(r["attempt_dir"]) and list(scratch.rglob("*.json"))
+    assert all(Path(env[key]).is_relative_to(r["attempt_dir"]) for key in ("COVERAGE_FILE", "COVERAGE_XML"))
+    assert not env["COVERAGE_XML"].startswith(env["COVERAGE_FILE"] + ".")
 if public_collect:
     (private / "state.json").write_text(json.dumps({"resources": [r]}))
     print(json.dumps({key: r[key] for key in ("acpx_attempt_key", "acpx_cancel_script", "agentfs_db_path", "acpx_session")}))
