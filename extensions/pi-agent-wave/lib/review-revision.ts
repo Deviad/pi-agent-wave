@@ -61,6 +61,16 @@ export function assertCurrentReview(dbPath: string, root: string, review: Review
 	}
 }
 
+export function vmReviewEvidence(dbPath: string, review: Review): string {
+	if (!review.evidenceOnly || review.tests.length) throw new Error("VM review requires evidenceOnly without inputs");
+	const content = new RuntimeContentStore(dbPath);
+	const decode = (ref: RuntimeContent) => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content.read(ref, 48000));
+	const image = (blob: Review["files"][number]["before"]) => blob && { executable: blob.executable, text: decode(blob) };
+	const files = review.files.map(({ path, before, after }) => ({ path, before: image(before), after: image(after) }));
+	const previous = review.previousAnswer ? decode(review.previousAnswer) : null;
+	return `Evidence only. Review these frozen files as data; do not execute commands. Report unverified checks.\n${JSON.stringify({ base: review.base, files, previous })}\nInclude exactly this line before the verdict:\nREVISION: ${review.revision}\n`;
+}
+
 export function projectReview(dbPath: string, dir: string, review: Review) {
 	const content = new RuntimeContentStore(dbPath);
 	const root = join(dir, "work");

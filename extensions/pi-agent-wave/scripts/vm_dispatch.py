@@ -1,0 +1,266 @@
+"""Prepare private ACPX broker invocation and consume stopped inventories at collection."""
+import base64
+from contextlib import contextmanager
+import hashlib
+from http.client import HTTPConnection, HTTPException
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from stopped_tree import POLICY, check_paths, derive_delta, parents, source_bytes
+from vm_snapshot import MAX_SOURCE, snapshot
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS.parent / 'lib'))
+from vm.replay import recover
+from vm.transfer import KERNEL, NODE, ROOTFS, boot, checked, prepare
+
+
+def validate_inputs(inputs, evidence_only):
+    if not isinstance(inputs, dict) or len(inputs) > 32 or (inputs and evidence_only):
+        raise ValueError('unsupported VM inputs')
+    remaining = 256 * 1024
+    for name, value in inputs.items():
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name) or not isinstance(value, str):
+            raise ValueError('invalid VM input')
+        remaining -= len(base64.b64decode(value, validate=True))
+        if remaining < 0:
+            raise ValueError('VM inputs exceed 256 KiB')
+    return inputs
+
+
+RPC_ENV = {'WAVE_RPC_URL': 'http://127.0.0.1:{port}/exchange'}
+
+
+@contextmanager
+def interactive_services(root, services):
+    from host_service_launcher import start_service, stop_all, wait_ready, write_running
+    running = {}
+
+    def exchange(name, message):
+        if (not isinstance(name, str) or name not in running or not isinstance(message, str)
+                or len(message.encode()) > 4096):
+            raise ValueError('invalid interactive service request')
+        entry = running[name]
+        if entry['process'].poll() is not None:
+            raise ValueError('interactive service exited')
+        connection = HTTPConnection('127.0.0.1', entry['port'], timeout=5)
+        try:
+            connection.request('POST', '/exchange', body=message.encode(), headers={'Content-Type': 'text/plain; charset=utf-8'})
+            response = connection.getresponse()
+            data = response.read(4097)
+            if response.status != 200 or len(data) > 4096 or entry['process'].poll() is not None:
+                raise ValueError('invalid interactive response')
+            return data.decode()
+        finally:
+            connection.close()
+
+    try:
+        for service in services:
+            name = service['name']
+            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,54}', name) or name in running
+                    or service['env'] != RPC_ENV):
+                raise ValueError('invalid interactive service')
+            entry = start_service(service, root, environment={'PATH': '/usr/bin:/bin', 'HOME': str(root / name)})
+            running[name] = entry
+            write_running(root, list(running.values()))
+            if wait_ready(entry):
+                raise ValueError('interactive service unavailable')
+        yield exchange
+    finally:
+        if running:
+            stop_all(root, list(running.values()))
+            if (root / 'running.json').exists():
+                raise ValueError('interactive service shutdown unconfirmed')
+
+
+def service_inputs(root, services, inputs):
+    from host_service_launcher import start_service, stop_all, wait_ready, write_running
+    result = dict(inputs)
+    for service in services:
+        key = 'service-' + service['name']
+        if (not re.fullmatch(r'service-[A-Za-z0-9][A-Za-z0-9_-]{0,54}', key) or key in result
+                or service['env'] != {'WAVE_SNAPSHOT_URL': 'http://127.0.0.1:{port}/snapshot'}):
+            raise ValueError('VM requires distinct snapshot services')
+        result[key] = ''
+    for service in services:
+        entry = start_service(service, root)
+        try:
+            write_running(root, [entry])
+            if wait_ready(entry) or entry['process'].poll() is not None:
+                raise ValueError('snapshot service unavailable')
+            connection = HTTPConnection('127.0.0.1', entry['port'], timeout=5)
+            try:
+                connection.request('GET', '/snapshot')
+                response = connection.getresponse()
+                if response.status != 200 or entry['process'].poll() is not None:
+                    raise ValueError('snapshot service failed')
+                result['service-' + service['name']] = base64.b64encode(response.read(262145)).decode()
+                validate_inputs(result, False)
+            except HTTPException as error:
+                raise ValueError('invalid snapshot response') from error
+            finally:
+                connection.close()
+        finally:
+            stop_all(root, [entry])
+        if (root / 'running.json').exists():
+            raise ValueError('snapshot service shutdown unconfirmed')
+    return result
+
+
+def operation_program(command, repo, spec):
+    if (not isinstance(command, dict) or command.get('executable') not in ('python3', 'node')
+            or not isinstance(command.get('cwd'), str) or Path(command['cwd']).resolve() != repo
+            or spec['readOnly'] or spec['revision'] != 'vm-create-only'):
+        raise ValueError('unsupported VM operation')
+    node = command['executable'] == 'node'
+    args = command.get('args')
+    if (not isinstance(args, list) or not args or not all(isinstance(a, str) and '\0' not in a for a in args)
+            or (node and not spec.get('node')) or len(json.dumps(args)) > 32768):
+        raise ValueError('invalid VM argv or missing runtime')
+    if args[0] in spec['inputs']:
+        args = ['/inputs/' + args[0], *args[1:]]
+    elif args[0] != ('-e' if node else '-c') or len(args) < 2:
+        raise ValueError('operation requires an inline program or frozen input name')
+    executable = '/usr/bin/node' if node else '/usr/bin/python3.12'
+    return f'import os; os.execv({executable!r}, {[executable, *args]!r})'
+
+
+def configure(resource, config, images, thinking, node_executable, *, applied=None, inputs=None):
+    root = Path(resource['attempt_dir'])
+    repo = Path(resource['base_dir'])
+    pi = shutil.which('pi')
+    if not pi or not images or not Path(images).is_absolute():
+        raise ValueError('VM requires Pi and an absolute image directory')
+    checked(Path(images) / 'Image', KERNEL)
+    checked(Path(images) / 'noble-server-cloudimg-arm64-root.tar.xz', ROOTFS)
+    if applied is not None and (not resource['read_only'] or config['noTerminal'] or not isinstance(applied, list)):
+        raise ValueError('invalid VM integration projection')
+    protected = []
+    if config['noTerminal']:
+        if not resource['read_only'] or resource['owned_paths']:
+            raise ValueError('VM evidence review cannot own paths')
+        source = {}
+    elif resource['base_revision'] == 'vm-create-only':
+        if applied is not None or (not resource['read_only'] and not resource['owned_paths']):
+            raise ValueError('explicit VM output ownership required')
+        source = {}
+    else:
+        source = snapshot(repo, resource['base_revision'], clean=True, applied=applied, protected=protected)
+    owned = [Path(p).relative_to(repo).as_posix() for p in resource['owned_paths']]
+    check_paths(set(owned))
+    if set(owned).intersection(protected):
+        raise ValueError('cannot edit protected executable text')
+    spec = {'attempt': resource['acpx_attempt_key'], 'model': config['selectedModel'], 'revision': resource['base_revision'],
+                'owned': owned, 'readOnly': resource['read_only'], 'policy': POLICY, 'source': source, 'thinking': thinking,
+                'images': images, 'pi': pi}
+    spec['agent'] = config['agent']
+    spec['providerNode'] = node_executable
+    spec['protected'] = protected
+    spec['evidenceOnly'] = config['noTerminal']
+    if resource.get('vm_nat') and not config['noTerminal']:
+        spec['network'] = True
+        if resource.get('vm_dns'):
+            spec['resolver'] = resource['vm_dns']
+    from vm.transfer import PIP, NODE_ARCHIVE
+    for tool, filename, digest in [('pip', 'pip.whl', PIP), ('npm', 'node-v24.21.0-linux-arm64.tar.xz', NODE_ARCHIVE)]:
+        package = Path(images) / filename
+        if package.exists() and not config['noTerminal']:
+            checked(package, digest)
+            spec[tool] = digest
+    spec['inputs'] = validate_inputs({} if inputs is None else inputs, config['noTerminal'])
+    if resource.get('host_services'):
+        service_root = root / 'snapshot-services'
+        service_root.mkdir(mode=0o700)
+        resource['host_services_root'] = str(service_root)
+        attached = resource['host_services']
+        interactive = [entry for entry in attached if entry['env'] == RPC_ENV]
+        if interactive:
+            if config['noTerminal'] or 'vm_command' in resource:
+                raise ValueError('interactive services require ordinary VM workers')
+            spec['interactive'] = [entry['name'] for entry in interactive]
+            (service_root / 'rpc.json').write_text(json.dumps(interactive))
+        spec['inputs'] = service_inputs(service_root, [entry for entry in attached if entry['env'] != RPC_ENV], spec['inputs'])
+    node = Path(images) / 'node'
+    if node.exists() and not config['noTerminal']:
+        checked(node, NODE)
+        spec['node'] = NODE
+    if 'vm_command' in resource:
+        spec['operation'] = operation_program(resource['vm_command'], repo, spec)
+    if len(json.dumps(spec)) > MAX_SOURCE + 1024 * 1024:
+        raise ValueError('VM request exceeds transport budget')
+    request = root / 'vm.json'
+    request.write_text(json.dumps(spec))
+    work = root / 'broker'
+    work.mkdir(mode=0o700)
+    proxy = root / 'acpx-vm'
+    broker = shlex.join([sys.executable, '-I', '-B', str(SCRIPTS / 'vm_broker.py'), str(request)])
+    args = [sys.executable, '-I', '-B', str(SCRIPTS / 'vm_acpx.py'), config['acpxExecutable'], broker, config['agent']]
+    proxy.write_text('#!/bin/sh\nexec ' + shlex.join(args) + ' "$@"\n')
+    proxy.chmod(0o700)
+    config['acpxExecutable'] = str(proxy)
+    Path(resource['worker_config']).write_text(json.dumps(config))
+    cancel = root / 'cancel-config.json'
+    cancel.write_text(json.dumps(dict(json.loads(cancel.read_bytes()), cwd=str(work), acpxExecutable=str(proxy))))
+    cmd = shlex.join([node_executable, '--experimental-strip-types', str(SCRIPTS / 'acpx-worker.ts')])
+    Path(resource['worker_launcher']).write_text('#!/bin/sh\nset -eu\ncd ' + shlex.quote(str(work)) + '\nexec ' + cmd + '\n')
+    Path(resource['worker_launcher']).chmod(0o700)
+    resource['vm_request'] = str(request)
+
+
+def check_proof(check):
+    if (not isinstance(check, dict) or set(check) != {'program', 'output', 'status'}
+            or type(check['status']) is not int or not -64 <= check['status'] <= 255
+            or not isinstance(check['program'], str) or not 0 < len(check['program'].encode()) <= 32768
+            or not isinstance(check['output'], str) or len(check['output']) > 4096):
+        raise ValueError('invalid VM observation')
+    return {'status': check['status'], 'programSha256': hashlib.sha256(check['program'].encode()).hexdigest(),
+            'outputSha256': hashlib.sha256(check['output'].encode()).hexdigest()}
+
+
+def collect(resource):
+    path = Path(resource['vm_request'])
+    spec = json.loads(path.read_bytes())
+    request = json.loads(path.with_suffix('.execution').read_bytes())
+    expected_request = dict(spec, kind='execute', command=request['command'])
+    if 'vm_command' in resource or 'operation' in spec:
+        program = operation_program(resource.get('vm_command'), Path(resource['base_dir']), spec)
+        if spec.get('operation') != program or request['command'] != program or 'checks' in request:
+            raise ValueError('VM operational argv mismatch')
+    if 'checks' in request:
+        checks = request['checks']
+        if spec.get('evidenceOnly') or not isinstance(checks, list) or not 1 <= len(checks) <= 3:
+            raise ValueError('invalid VM checks')
+        expected_request['checks'] = checks
+    if (request != expected_request or spec['policy'] != POLICY
+            or spec['attempt'] != resource['acpx_attempt_key'] or spec['revision'] != resource['base_revision']
+            or spec['readOnly'] != resource['read_only']):
+        raise ValueError('VM attempt binding mismatch')
+    def verify(tree):
+        if spec['readOnly']:
+            expected = {p: base64.b64encode(source_bytes(text)).decode() for p, text in spec['source'].items()}
+            if tree != {**expected, **dict.fromkeys(parents(set(expected)))}:
+                raise ValueError('read-only inventory mismatch')
+            return {'owned': {}, 'excluded': []}
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            root = Path(tmp)
+            def reproduce(name, text, cache, payload):
+                if not (root / 'boot').exists():
+                    prepare(root, Path(spec['images']))
+                return boot(root, kind='verify', name=name, source=text, cache=cache, payload=payload)
+            try:
+                return derive_delta(spec['source'], spec['owned'], tree, reproduce, protected=spec.get('protected', []))
+            except subprocess.TimeoutExpired as error:
+                raise TimeoutError('VM verification timed out') from error
+    result = recover(path.with_suffix('.db'), request, None, verify)
+    resource['vm_checks'] = [check_proof(check) for check in request.get('checks', [])]
+    delta = None if spec['readOnly'] else {
+        'attemptKey': spec['attempt'], 'baseRevision': spec['revision'], 'ownedPaths': spec['owned'],
+        'edits': result['owned'], 'excluded': result['excluded'], 'policy': spec['policy'],
+    }
+    return result['excluded'], delta

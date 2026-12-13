@@ -145,6 +145,33 @@ export class RuntimeIntegration {
 		return row;
 	}
 
+	/** Only retained postimages, never bytes from a dirty working tree. */
+	acceptedVmFiles(runId: string, workspace: string): { revision: string; path: string; text: string }[] {
+		const root = realpathSync(workspace);
+		const rows = this.db.query<{ id: string; candidate_id: string }, [string, string]>(`
+			SELECT i.id, a.candidate_id FROM runtime_attempts a
+			JOIN runtime_decisions d ON d.attempt_key=a.attempt_key AND d.candidate_id=a.candidate_id
+			JOIN runtime_integrations i ON i.id=d.integration_id
+			WHERE a.run_id=? AND a.superseded_at IS NULL AND d.decision='accepted'
+			AND i.workspace=? AND i.state='applied' AND NOT EXISTS (
+				SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)
+			ORDER BY i.id`).all(runId, root);
+		let remaining = 16 * 1024 * 1024;
+		return rows.flatMap(({ id, candidate_id }) => {
+			const row = this.row(id);
+			const manifest = parseManifest(row.manifest_json);
+			if (row.state !== "applied" || manifest.candidateId !== candidate_id || manifest.workspace !== root || !manifest.gitChecks) throw new Error("VM integration binding mismatch");
+			return manifest.entries.map(({ path, after }) => {
+				if (!after || after.mode !== 0o644) throw new Error("unsupported VM integration image");
+				const bytes = this.content.read(after.content, Math.min(4 * 1024 * 1024, remaining));
+				remaining -= bytes.length;
+				const decoded = bytes.toString("utf8");
+				const text = decoded.includes("\0") || !Buffer.from(decoded).equals(bytes) ? "\0" + bytes.toString("base64") : decoded;
+				return { revision: manifest.baseRevision, path, text };
+			});
+		});
+	}
+
 	/** Whether an earlier integration in this workspace already applied this exact path. */
 	private appliedHere(workspace: string, path: string): boolean {
 		const rows = this.db.query<{ manifest_json: string }, [string]>("SELECT manifest_json FROM runtime_integrations WHERE workspace=? AND state='applied'").all(workspace);
@@ -301,6 +328,7 @@ export class RuntimeIntegration {
 				if (seen.some((other) => other === path || other.startsWith(`${path}/`) || path.startsWith(`${other}/`))) throw new Error("overlapping integration entries");
 				seen.push(path);
 				const before = this.snapshot(workspace, path, true, gitChecks);
+				if (before && input.baseRevision === "vm-create-only") throw new Error("VM destination exists");
 				if (gitChecks) {
 					const status = execFileSync("git", ["--literal-pathspecs", "-C", workspace, "status", "--porcelain", "--untracked-files=all", "--", path], { encoding: "utf8", timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
 					// A path this journal already applied and nobody committed is the graph's own doing, not the

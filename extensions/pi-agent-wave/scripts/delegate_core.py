@@ -28,6 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cleanup_tree import remove_run_tree
 from stream_endpoint import probe_stream_endpoint
 
 RESOLVER = SCRIPT_DIR / "resolve-model.mjs"
@@ -83,9 +84,13 @@ def run(
     check: bool = True,
     capture: bool = True,
     env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         argv,
+        cwd=cwd,
+        timeout=timeout,
         check=False,
         text=True,
         capture_output=capture,
@@ -98,7 +103,7 @@ def run(
 
 
 def require_worker_runtime() -> None:
-    for command, expected in (("acpx", "0.13.2"), ("agentfs", "0.6.4")):
+    for command, expected in (("acpx", "0.13.2"),):
         executable = shutil.which(command)
         if executable is None:
             raise DelegateError(f"ACPX-only delegation requires {command} {expected}")
@@ -174,8 +179,11 @@ def run_root() -> Path:
 
 
 def require_run_dir(raw_path: str) -> Path:
-    run_dir = Path(raw_path).resolve()
-    if run_dir.parent not in (run_root().resolve(), LEGACY_RUN_ROOT) or not run_dir.name.startswith(RUN_PREFIX):
+    raw = Path(raw_path)
+    run_dir = raw.resolve()
+    expected = run_root().parent.resolve() / "runs"
+    if (raw.is_symlink() or ".." in raw.parts or run_dir.parent not in (expected, LEGACY_RUN_ROOT)
+            or not run_dir.name.startswith(RUN_PREFIX) or run_dir.name == RUN_PREFIX):
         raise DelegateError(f"invalid Herdr delegate run directory: {run_dir}")
     if not run_dir.is_dir() or not (run_dir / "state.json").is_file():
         raise DelegateError(f"incomplete Herdr delegate run directory: {run_dir}")
@@ -638,6 +646,56 @@ def agent_for_model(model: str) -> str:
     return "pi"
 
 
+def claude_agent_dir(real_home: Path) -> Path:
+    return Path(os.environ.get('PI_CODING_AGENT_DIR') or real_home / '.pi' / 'agent').expanduser().resolve()
+
+
+def claude_oauth(real_home: Path) -> tuple[str, int]:
+    failure = 'worker preflight: valid Pi claude-code OAuth required; sign in to claude-code in Pi'
+    source = claude_agent_dir(real_home) / 'auth.json'
+    try:
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise DelegateError(failure)
+            stored = json.load(handle)
+    except (OSError, ValueError):
+        raise DelegateError(failure) from None
+    entry = stored.get('claude-code') if isinstance(stored, dict) else None
+    if not isinstance(entry, dict) or entry.get('type') != 'oauth':
+        raise DelegateError(failure)
+    token, expires = entry.get('access'), entry.get('expires')
+    if (not isinstance(token, str) or not re.fullmatch(r'sk-ant-oat[!-~]{30,}', token)
+            or type(expires) is not int or expires <= 0):
+        raise DelegateError(failure)
+    if expires <= time.time() * 1000 and not (isinstance(entry.get('refresh'), str) and entry['refresh'].strip()):
+        raise DelegateError(failure)
+    return token, expires
+
+
+def claude_access_token(real_home: Path, private_home: Path, command_runner: Any) -> str:
+    token, expires = claude_oauth(real_home)
+    if expires > time.time() * 1000:
+        return token
+    agent_dir = claude_agent_dir(real_home)
+    # The provider core can otherwise probe the Keychain or run a paid Claude CLI
+    # prompt on refresh failure. Only the absolute Node executable is needed.
+    # A non-directory HOME also prevents the core's CLI credential write-back.
+    env = {'HOME': '/dev/null', 'PATH': '/dev/null', 'PI_CODING_AGENT_DIR': str(agent_dir)}
+    failure = 'Pi claude-code OAuth refresh failed; sign in to claude-code in Pi'
+    try:
+        result = command_runner([NODE, '--experimental-strip-types', str(SCRIPT_DIR / 'claude-vm-oauth.mjs')],
+                                check=False, env=env, cwd=private_home, timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise DelegateError(failure) from None
+    if result.returncode:
+        raise DelegateError(failure)
+    token, expires = claude_oauth(real_home)
+    if expires <= time.time() * 1000 or result.stdout:
+        raise DelegateError(failure)
+    return token
+
+
 def preflight_agent_credentials(agent: str, provider: str, model: str, real_home: Path, command_runner: Any = run) -> str:
     """Check the credential store the executing agent actually reads; structural and offline by design.
 
@@ -657,25 +715,13 @@ def preflight_agent_credentials(agent: str, provider: str, model: str, real_home
             raise DelegateError(f'worker preflight: codex agent credential is unreadable for {model} ({auth}: {error}); run: {remedy}') from error
         if not isinstance(payload, dict):
             raise DelegateError(f'worker preflight: codex agent credential is not an object for {model} ({auth}); run: {remedy}')
-        if payload.get("OPENAI_API_KEY"):
-            return "api_key"
         tokens = payload.get("tokens")
-        if isinstance(tokens, dict) and tokens.get("access_token"):
+        if isinstance(tokens, dict) and isinstance(tokens.get('access_token'), str) and tokens['access_token'].strip():
             return str(payload.get("auth_mode") or "chatgpt")
-        raise DelegateError(f'worker preflight: codex agent credential for {model} has neither OPENAI_API_KEY nor tokens.access_token ({auth}); run: {remedy}')
+        raise DelegateError(f'worker preflight: codex agent credential for {model} requires tokens.access_token ({auth}); run: {remedy}')
     if agent == "claude":
-        token_file = os.environ.get("PI_CLAUDE_OAUTH_TOKEN_FILE")
-        if token_file:
-            source = Path(token_file)
-            if source.is_file() and not source.stat().st_mode & 0o077:
-                return "token-file"
-            raise DelegateError(f'worker preflight: claude agent credential for {model} is not a mode-600 regular file ({source}); run: claude setup-token')
-        credentials = real_home / ".claude" / ".credentials.json"
-        if credentials.is_file():
-            return "credentials-file"
-        raise DelegateError(
-            f'worker preflight: claude agent has no credential for {model}; set PI_CLAUDE_OAUTH_TOKEN_FILE to a mode-600 token file or sign in so {credentials} exists'
-        )
+        claude_oauth(real_home)
+        return 'oauth'
     auth_type, _reason = preflight_provider_credential(provider, model, real_home, command_runner=command_runner)
     return auth_type
 
@@ -741,9 +787,14 @@ def materialize_credential_file(destination: Path, content: str) -> dict[str, st
     }
 
 
-def copy_credential_file(source: Path, destination: Path) -> dict[str, str]:
-    """Copy a live agent credential into the attempt so a refresh cannot write through to the live store."""
-    return materialize_credential_file(destination, source.read_text(encoding="utf-8"))
+def copy_codex_token(source: Path, destination: Path) -> dict[str, str]:
+    try:
+        token = json.loads(source.read_bytes())['tokens']['access_token']
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise DelegateError('Codex credential unavailable after preflight') from error
+    if not isinstance(token, str) or not token.strip():
+        raise DelegateError('invalid Codex access token')
+    return materialize_credential_file(destination, json.dumps({'tokens': {'access_token': token}}))
 
 
 def copy_runtime_file(source: Path, destination: Path, *, mutable_catalog: bool = False, tolerate_self_writes: bool = False, codex_trust_root: Path | None = None) -> dict[str, str]:
@@ -827,22 +878,15 @@ def provider_runtime_environment(attempt_dir: Path, acpx_home: Path, real_home: 
         links.append(materialize_pi_credentials(pi_agent_dir, real_home, provider, selected_model, command_runner=command_runner))
     elif agent == "codex":
         codex_auth = Path(os.environ.get("CODEX_HOME") or (real_home / ".codex")) / "auth.json"
-        links.append(copy_credential_file(codex_auth, codex_home / "auth.json"))
-    else:
-        claude_credentials = real_home / ".claude" / ".credentials.json"
-        if claude_credentials.is_file():
-            links.append(copy_credential_file(claude_credentials, claude_home / ".credentials.json"))
+        links.append(copy_codex_token(codex_auth, codex_home / "auth.json"))
     configuration = {
         "pi": (
             (real_home / ".pi" / "agent" / "models.json", pi_agent_dir / "models.json"),
             (real_home / ".pi" / "agent" / "models-store.json", pi_agent_dir / "models-store.json"),
             (real_home / ".pi" / "agent" / "model-routing.jsonc", pi_agent_dir / "model-routing.jsonc"),
         ),
-        "codex": ((Path(os.environ.get("CODEX_HOME", str(real_home / ".codex"))).expanduser() / "config.toml", codex_home / "config.toml"),),
-        "claude": (
-            (real_home / ".claude.json", acpx_home / ".claude.json"),
-            (real_home / ".claude" / "settings.json", claude_home / "settings.json"),
-        ),
+        "codex": (),
+        "claude": (),
     }
     for source, destination in configuration[agent]:
         if source.exists():
@@ -852,14 +896,14 @@ def provider_runtime_environment(attempt_dir: Path, acpx_home: Path, real_home: 
                 tolerate_self_writes=agent == "claude",
                 codex_trust_root=attempt_dir if agent == "codex" and destination.name == "config.toml" else None,
             ))
-    claude_token_source = os.environ.get("PI_CLAUDE_OAUTH_TOKEN_FILE") if agent == "claude" else None
     claude_token_link: Path | None = None
-    if claude_token_source:
-        source = Path(claude_token_source).resolve()
-        if not source.is_file() or source.stat().st_mode & 0o077:
-            raise DelegateError("PI_CLAUDE_OAUTH_TOKEN_FILE must name a mode-600 regular file")
-        claude_token_link = claude_home / "setup-token"
-        links.append(copy_runtime_file(source, claude_token_link))
+    if agent == 'claude':
+        # This private filename is excluded from startup and configuration evidence.
+        claude_token_link = claude_home / 'setup-token'
+        data = claude_access_token(real_home, claude_home, command_runner).encode('ascii')
+        write_private_bytes(claude_token_link, data)
+        links.append({'kind': 'snapshot', 'link': str(claude_token_link),
+                      'sha256': hashlib.sha256(data).hexdigest(), 'mode': '0o600'})
     write_private(pi_agent_dir / "settings.json", json.dumps(worker_pi_settings(real_home, thinking), indent=2, sort_keys=True) + "\n")
     environment = {
         "PI_CODING_AGENT_DIR": str(pi_agent_dir),
@@ -867,15 +911,7 @@ def provider_runtime_environment(attempt_dir: Path, acpx_home: Path, real_home: 
         "CLAUDE_CONFIG_DIR": str(claude_home),
     }
     if claude_token_link:
-        environment["PI_CLAUDE_OAUTH_TOKEN_FILE"] = str(claude_token_link)
-    if agent == "codex":
-        # macOS refuses a sandbox inside the AgentFS sandbox, so Codex's own Seatbelt wrapper fails every command
-        # (`sandbox_apply: Operation not permitted`). codex-acp reads its starting mode from this variable;
-        # agent-full-access runs commands unsandboxed, confined by AgentFS like Pi and Claude workers.
-        environment["INITIAL_AGENT_MODE"] = "agent-full-access"
-        worker_codex = real_home / ".local/share/pi-agent-wave/runtime-codex/node_modules/.bin/codex"
-        if worker_codex.is_file() and os.access(worker_codex, os.X_OK):
-            environment["CODEX_PATH"] = str(worker_codex)
+        environment["WAVE_PRIVATE_CLAUDE_ACCESS"] = str(claude_token_link)
     return environment, links
 
 
@@ -930,6 +966,15 @@ fi
     return str(wrappers) + os.pathsep + search_path
 
 
+def required_vm_images(args: argparse.Namespace) -> str:
+    images = getattr(args, 'vm_images', None)
+    if images is None:
+        images = os.environ.get('PI_WAVE_VM_IMAGES')
+    if not images or not Path(images).is_absolute():
+        raise DelegateError('[dispatch_precondition] PI_WAVE_VM_IMAGES must identify an absolute VM image directory; host execution is disabled')
+    return images
+
+
 def prepare_acpx_attempt(
     run_dir: Path,
     args: argparse.Namespace,
@@ -940,6 +985,7 @@ def prepare_acpx_attempt(
     node: str,
     thinking: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
+    vm_images = required_vm_images(args)
     result_contract = "runtime-v1"
     cwd = Path.cwd().resolve()
     real_home = Path(os.environ.get("HOME", str(Path.home()))).resolve()
@@ -962,50 +1008,39 @@ def prepare_acpx_attempt(
     attempt_dir = run_dir / "acpx" / agent_name
     attempt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     acpx_home = attempt_dir / "acpx-home"
-    agentfs_home = attempt_dir / "agentfs-home"
+    agentfs_home = attempt_dir / "broker-home"
     acpx_home.mkdir(mode=0o700)
     agentfs_home.mkdir(mode=0o700)
-    refusal = worker_cwd_precondition(agent, agentfs_home, session_name)
-    if refusal:
-        raise DelegateError(refusal)
+    review_revision = getattr(args, 'vm_review_revision', None)
+    if (args.no_terminal != (review_revision is not None) or (review_revision is not None and (
+            node != 'review' or args.access_mode != 'read-only' or not re.fullmatch('[a-f0-9]{64}', review_revision)
+            or task_file.stat().st_size > 48000 or f'REVISION: {review_revision}' not in task_file.read_text().splitlines()))):
+        raise DelegateError('[dispatch_precondition] invalid VM evidence-only review')
+    workspace_mode = getattr(args, 'workspace_mode', None) or 'repository'
+    operations = getattr(args, 'vm_operations', False)
+    if workspace_mode == 'home' and (not cwd.is_relative_to(real_home) or cwd == real_home
+            or any(part.startswith('.') for part in cwd.relative_to(real_home).parts)):
+        raise DelegateError('[dispatch_precondition] VM home requires a dedicated non-hidden subdirectory')
+    services = parsed_host_services(getattr(args, 'host_services_json', None))
+    if (ACTIVE_TRANSPORT != 'headless' or agent != agent_for_model(model) or workspace_mode not in ('repository', 'home')
+            or (services and args.no_terminal) or bool(args.command_json) != (node == 'source_search')
+            or (node == 'source_search' and not operations) or (operations and node not in ('source_search', 'thinker_synthesize', 'audit'))):
+        raise DelegateError('[dispatch_precondition] unsupported VM worker configuration')
     provider_environment, provider_links = provider_runtime_environment(attempt_dir, acpx_home, real_home, model, thinking=thinking)
     prompt_file = attempt_dir / "prompt.md"
     read_only = args.access_mode == "read-only" if args.access_mode is not None else node not in {"implement", "source_search"}
-    # The answer is the assistant's public text and the audited overlay changes; no report file exists to author or repair.
-    prompt = task_file.read_text(encoding="utf-8") + operational_instruction(args.command_json, cwd) + "\n"
-    prompt += "Work from the working directory, the run evidence and the declared input paths listed above. Use attached host services through their supplied variables. Your home is private to this attempt; ~ is not the operator's home. If a required resource is missing, name it and the blocked work in your answer so the supervisor can prepare it; do not replace it with a filesystem-wide search.\n"
-    prompt += "Reply with your complete result as ordinary assistant text. No report file is required or read. The runtime captures your full reply durably, so report your evidence and reasoning once and in full; do not shorten, truncate, or repeatedly reformat it to hit a length or byte target. If a size limit in the task conflicts with reporting the evidence, ignore the size limit and report the evidence completely.\n"
+    prompt = task_file.read_text(encoding='utf-8') + '\n'
+    if args.no_terminal:
+        prompt += 'Terminal capability is disabled. Report only static findings from the supplied evidence.\n'
     verdicts = RUNTIME_VERDICT_NODES.get(node)
     if verdicts:
-        prompt += "End your reply with one final line of the exact form VERDICT: <value>, where <value> is one of " + ", ".join(verdicts) + ". State the verdict exactly once and only after the evidence that supports it.\n"
-    if args.no_terminal:
-        prompt += "Terminal capability is disabled. Use ACP filesystem read/search capabilities only; consume recorded host evidence instead of running commands.\n"
-    if read_only:
-        prompt += "Read-only host mode: all tool activity stays inside AgentFS COW and every overlay change will be discarded. Zero repository paths are exported.\n"
-    elif node == "implement":
-        prompt += (
-            "Keep supplied cache settings. For coverage XML pass -o \"$COVERAGE_XML\" unless producing an owned report. "
-            "Outside the launch PATH (uv run, virtual environments, absolute executables), always pass "
-            "--no-cache or --cache-dir \"$IMPORT_LINTER_CACHE_DIR\" to lint-imports. "
-            "For incremental tsc checks use --tsBuildInfoFile under private scratch, and for Cargo checks "
-            "use --locked and a private --target-dir. For import probes use "
-            "lint-imports --no-cache and grimp.build_graph(..., cache_dir=None); verify the intended copy, "
-            "discovered modules, injected edge and named broken contract. Preserve full check output and exit "
-            "status before summarizing. A failing prerequisite (including a sidecar parse error) is not a "
-            "successful negative probe. Report unresolved failures; never remove pre-existing sidecars.\n"
-        )
-    workspace_mode = getattr(args, "workspace_mode", None) or "repository"
-    if workspace_mode == "home":
-        prompt += HOME_WORKSPACE_INSTRUCTION
-    host_services = parsed_host_services(getattr(args, "host_services_json", None))
-    prompt += host_services_instruction(host_services)
+        prompt += 'End the answer field with exactly one VERDICT: <value> line. Allowed values: ' + ', '.join(verdicts) + '.\n'
     write_private(prompt_file, prompt)
     config_path = attempt_dir / "worker-config.json"
     result_path = attempt_dir / "worker-result.json"
     stdout_path = attempt_dir / "worker.stdout.ndjson"
     stderr_path = attempt_dir / "worker.stderr.txt"
     acpx_executable = shutil.which("acpx") or "acpx"
-    agentfs_executable = shutil.which("agentfs") or "agentfs"
     node_executable = shutil.which("node") or NODE
     config = {
         "schemaVersion": 1,
@@ -1015,7 +1050,7 @@ def prepare_acpx_attempt(
         "sessionName": session_name,
         "workspaceRelative": workspace_relative,
         "node": node,
-        "claudeTokenFile": provider_environment.get("PI_CLAUDE_OAUTH_TOKEN_FILE"),
+        "claudeTokenFile": provider_environment.get("WAVE_PRIVATE_CLAUDE_ACCESS"),
         "acpxHome": str(acpx_home),
         "mode": "prompt",
         "promptFile": str(prompt_file),
@@ -1031,43 +1066,17 @@ def prepare_acpx_attempt(
     config["attemptKey"] = plan["attemptKey"]
     write_private(config_path, json.dumps(config, indent=2, sort_keys=True) + "\n")
     launcher = attempt_dir / "launch-acpx.sh"
-    # The grant is the attempt directory, not the run directory: everything the worker writes on the host
-    # (its result, its capture, its private homes) is in there, and `state.json`, which the launcher reads
-    # back to stop, settle and clean up this attempt, stays out of the worker's reach.
-    launcher_text = "#!/bin/sh\n"
-    if not read_only:
-        # Expand at launch so inherited pytest arguments never enter the persisted worker environment.
-        launcher_text += 'export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p no:cacheprovider"\n'
-    launcher_text += "exec " + " ".join([
-        shlex.quote(agentfs_executable), "run", "--session", shlex.quote(session_name),
-        "--no-default-allows", "--allow", shlex.quote(str(attempt_dir)),
-        shlex.quote(node_executable), "--experimental-strip-types", shlex.quote(str(ACPX_WORKER)),
-    ]) + "\n"
-    write_private(launcher, launcher_text)
-    launcher.chmod(0o700)
-    # Only the worker's first launch runs beside its services. Every later run of the same session (the
-    # close after settlement, a repeat) uses launch-acpx.sh itself, so no service is started twice.
-    host_services_root = attempt_dir / "host-services"
-    service_launcher: Path | None = None
-    if host_services:
-        host_services_spec = attempt_dir / "host-services.json"
-        write_private(host_services_spec, json.dumps(host_services, indent=2, sort_keys=True) + "\n")
-        service_launcher = attempt_dir / "launch-with-host-services.sh"
-        write_private(service_launcher, "#!/bin/sh\nexec " + " ".join([
-            shlex.quote(sys.executable), shlex.quote(str(HOST_SERVICE_LAUNCHER)),
-            "--spec", shlex.quote(str(host_services_spec)), "--state-root", shlex.quote(str(host_services_root)), "--",
-            shlex.quote(str(launcher)),
-        ]) + "\n")
-        service_launcher.chmod(0o700)
+    # Only vm_dispatch.configure may create this launcher, after checking the images.
     cancel_config = attempt_dir / "cancel-config.json"
-    write_private(cancel_config, json.dumps({ "schemaVersion": 1, "acpxExecutable": acpx_executable, "agent": agent, "sessionName": session_name, "recordId": session_name, "attemptKey": plan["attemptKey"], "cwd": str(agentfs_home / ".agentfs" / "run" / session_name / "mnt"), "acpxHome": str(acpx_home), "timeoutSeconds": 30 }, indent=2, sort_keys=True) + "\n")
+    write_private(cancel_config, json.dumps({ "schemaVersion": 1, "acpxExecutable": acpx_executable, "agent": agent, "sessionName": session_name, "recordId": session_name, "attemptKey": plan["attemptKey"], "cwd": str(attempt_dir / 'broker'), "acpxHome": str(acpx_home), "timeoutSeconds": 30 }, indent=2, sort_keys=True) + "\n")
     cancel_launcher = attempt_dir / "cancel-acpx.sh"
     cancel_text = "#!/bin/sh\nPI_ACPX_CANCEL_CONFIG=" + shlex.quote(str(cancel_config)) + " exec " + " ".join([shlex.quote(node_executable), "--experimental-strip-types", shlex.quote(str(ACPX_CANCEL))]) + "\n"
     write_private(cancel_launcher, cancel_text)
     cancel_launcher.chmod(0o700)
     owned_paths = parsed_owned_paths(args.owned_paths_json, cwd)
     ignored_paths = parsed_ignored_paths(getattr(args, "ignored_paths_json", None), cwd)
-    path_parts = [str(Path(node_executable).parent), str(Path(acpx_executable).parent), str(Path(agentfs_executable).parent), os.environ.get("PATH", "")]
+    path_parts = [str(Path(node_executable).parent), str(Path(acpx_executable).parent)]
+    path_parts.append(os.environ.get('PATH', ''))
     environment = {
         "PI_ACPX_CONFIG": str(config_path),
         "HOME": str(agentfs_home),
@@ -1083,14 +1092,17 @@ def prepare_acpx_attempt(
         environment.update(
             COVERAGE_FORCE_CONFIG=str(coverage_defaults),
             PATH=private_tool_path(scratch, environment["PATH"]),
-            PYTHONDONTWRITEBYTECODE="1", RUFF_NO_CACHE="true",
+            PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=str(scratch / "bytecode"),
+            RUFF_NO_CACHE="true",
             MYPY_CACHE_DIR=str(scratch / "mypy"), IMPORT_LINTER_CACHE_DIR=str(scratch / "imports"),
             COVERAGE_FILE=str(scratch / ".coverage"), COVERAGE_XML=str(scratch / "coverage.xml"),
         )
-    agentfs_db_path = agentfs_home / ".agentfs" / "run" / session_name / "delta.db"
-    base_revision = run(["git", "-C", str(cwd), "rev-parse", "HEAD"], check=False).stdout.strip()
+    # The original registration columns require a session and a database for each attempt.
+    agentfs_db_path = attempt_dir / 'vm.db'
+    base_revision = 'vm-create-only' if operations or workspace_mode == 'home' else (
+        review_revision or run(['git', '-C', str(cwd), 'rev-parse', 'HEAD'], check=False).stdout.strip())
     resource = {
-        "execution": "acpx-agentfs",
+        "execution": "acpx-vm",
         "result_contract": result_contract,
         "base_dir": str(cwd),
         "base_revision": base_revision or None,
@@ -1123,10 +1135,26 @@ def prepare_acpx_attempt(
         "workspace_relative": workspace_relative,
         "provider_links": provider_links,
         "transient_attempt": transient_attempt,
-        "host_services": [str(service["name"]) for service in host_services],
-        "host_services_root": str(host_services_root) if host_services else None,
-        "service_launcher": str(service_launcher) if service_launcher else None,
+        "host_services": services, "host_services_root": None, "service_launcher": None,
     }
+    from vm_dispatch import configure
+    try:
+        projection = run_dir / 'vm-applied.json'
+        applied = json.loads(projection.read_bytes()) if projection.exists() else None
+        manifest = run_dir / 'vm-inputs.json'
+        inputs = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+        if not isinstance(inputs, dict):
+            raise ValueError('invalid VM input manifest')
+        if args.command_json:
+            resource['vm_command'] = json.loads(args.command_json)
+        if getattr(args, 'vm_nat', False):
+            resource['vm_nat'] = True
+            if getattr(args, 'vm_dns', None):
+                from ipaddress import IPv4Address
+                resource['vm_dns'] = str(IPv4Address(args.vm_dns))
+        configure(resource, config, vm_images, thinking, node_executable, applied=applied, inputs=inputs)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        raise DelegateError(f'[dispatch_precondition] VM preparation refused: {error}') from error
     return resource, environment
 
 
@@ -1154,11 +1182,10 @@ def launch_headless_worker(resource: dict[str, Any], environment: dict[str, str]
 
 
 def command_start(args: argparse.Namespace) -> None:
+    required_vm_images(args)
     if using_herdr():
-        require_herdr()
-        ensure_pi_integration()
-    else:
-        require_worker_runtime()
+        raise DelegateError('[dispatch_precondition] VM execution requires headless transport')
+    require_worker_runtime()
     run_dir = require_run_dir(args.run_dir)
     route = frozen_route(args)
 
@@ -1434,7 +1461,7 @@ def worker_process_present(resource: dict[str, Any]) -> bool | None:
 
 def wait_for_settled_agent(run_dir: Path, resource: dict[str, Any], timeout_ms: int | None = None) -> None:
     agent_name = str(resource["agent"])
-    if resource.get("execution") == "acpx-agentfs":
+    if resource.get("execution") in ("acpx-agentfs", "acpx-vm"):
         result_path = Path(str(resource["worker_result"]))
         attempt_dir = Path(str(resource.get("attempt_dir", "")))
         deadline = time.monotonic() + ((int(WAIT_TIMEOUT_MS) if timeout_ms is None else timeout_ms) / 1000)
@@ -1503,6 +1530,8 @@ def wait_for_settled_agent(run_dir: Path, resource: dict[str, Any], timeout_ms: 
 
 
 def run_acpx_again(resource: dict[str, Any], prompt: str | None, mode: str, suffix: str) -> dict[str, Any]:
+    if mode != 'close' or prompt is not None:
+        raise DelegateError('only structured close may reopen a worker launcher')
     config_path = Path(str(resource["worker_config"]))
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if prompt is not None:
@@ -1931,6 +1960,71 @@ def retain_startup_failure_evidence(resource: dict[str, Any], attempt_dir: Path)
     return destination
 
 
+def retain_cache_rejection(resource: dict[str, Any], snapshot: Path, rejection: dict[str, Any]) -> Path:
+    """Publish diagnostic evidence, not replay authority. Never replace a prior attempt's record."""
+    key = resource["acpx_attempt_key"]
+    if rejection.get("attemptKey") != key or not isinstance(rejection.get("audit"), dict):
+        raise ValueError("invalid rejected audit identity")
+    parent = graph_db_path().parent / "evidence" / evidence_name_component(resource["run_id"])
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = parent / ("cache-" + hashlib.sha256(key.encode()).hexdigest())
+    attempt = Path(resource["attempt_dir"])
+    sources = [snapshot, attempt / "worker-result.json", attempt / "runtime-output" / "public-answer.txt"]
+    record = {
+        **rejection, "schemaVersion": 1, "runId": resource["run_id"], "operationId": resource["operation_id"],
+        "baseRevision": resource.get("base_revision"), "ownedPaths": resource["owned_paths"],
+        "policyDigest": resource.get("policy_digest"), "model": resource.get("model"),
+        "workerExit": resource.get("worker_exit"), "reason": resource["first_failure_reason"],
+    }
+    scratch = Path(tempfile.mkdtemp(dir=parent, prefix=".cache-rejection-"))
+    try:
+        digests = {}
+        remaining = 64 * 1024 * 1024
+        for source in sources:
+            if not source.resolve().is_relative_to(attempt.resolve()) or not stat.S_ISREG(source.lstat().st_mode):
+                raise ValueError("unsafe cache evidence source")
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+                data = stream.read(remaining + 1)
+            if len(data) > remaining:
+                record["payloadError"] = "cache evidence exceeds 64 MiB"
+                for name in digests:
+                    (scratch / name).unlink()
+                digests.clear()
+                break
+            remaining -= len(data)
+            digests[source.name] = hashlib.sha256(data).hexdigest()
+            if source == snapshot and digests[source.name] != rejection.get("snapshotDigest"):
+                raise ValueError("snapshot changed after audit")
+            write_cache_file(scratch / source.name, data)
+        record["digests"] = digests
+        encoded = json.dumps(record, sort_keys=True).encode()
+        write_cache_file(scratch / "audit.json", encoded)
+        write_cache_file(scratch / "audit.sha256", hashlib.sha256(encoded).hexdigest().encode())
+        sync_evidence_directory(scratch)
+        scratch.rename(target)
+        sync_evidence_directory(parent)
+        return target / "audit.json"
+    finally:
+        if scratch.exists():
+            shutil.rmtree(scratch)
+
+
+def write_cache_file(path: Path, data: bytes) -> None:
+    with path.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o400)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def sync_evidence_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | None:
     """Retain a bounded private diagnostic bundle before the attempt directory is removed."""
     attempt_dir = Path(str(resource.get("attempt_dir", "")))
@@ -1989,6 +2083,8 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
         "terminalKind": terminal.get("kind") if isinstance(terminal, dict) else None,
         "workerResult": result,
         "agentFsSnapshot": resource.get("agentfs_snapshot"),
+        "cacheEvidence": resource.get("cache_evidence"),
+        "cacheEvidenceError": resource.get("cache_evidence_error"),
         "workerExit": resource.get("worker_exit"),
         "changedConfiguration": changed_configuration,
         # A prompt or a failed ensure writes its stderr beside its result; a close run writes worker-close.stderr.txt.
@@ -2016,7 +2112,9 @@ def owned_cleanup_directories(run_dir: Path, resource: dict[str, Any]) -> tuple[
     run directory by real path and is not itself a symbolic link; anything else is refused and reported,
     never removed. Settled and aborted cleanup both remove through here and nowhere else.
     """
-    root = Path(os.path.realpath(run_dir))
+    if run_dir.is_symlink():
+        return [], ["refusing to remove directories beneath a linked run directory"]
+    root = run_dir
     targets: list[Path] = []
     refusals: list[str] = []
     for field in ("attempt_dir", "acpx_home"):
@@ -2024,27 +2122,34 @@ def owned_cleanup_directories(run_dir: Path, resource: dict[str, Any]) -> tuple[
         if raw is None or raw == "":
             continue
         candidate = Path(str(raw))
-        if not isinstance(raw, str) or "\0" in raw or not candidate.is_absolute() or candidate.name in ("", ".", ".."):
+        if not isinstance(raw, str) or "\0" in raw or not candidate.is_absolute() or ".." in candidate.parts or not candidate.name:
             refusals.append(f"refusing to remove {field}: {raw!r} is not an attempt directory path")
             continue
         if os.path.islink(candidate):
             refusals.append(f"refusing to remove {field}: {candidate} is a symbolic link")
             continue
-        real = Path(os.path.realpath(candidate.parent)) / candidate.name
-        if root not in real.parents:
+        # Only normalize platform aliases above the supervisor-validated run. Keep
+        # the remaining components literal for the descriptor-relative walk.
+        anchor = next((p for p in candidate.parents if p.name == root.name and p.parent.resolve() == root.parent), None)
+        if anchor is None:
             refusals.append(f"refusing to remove {field}: {candidate} is not inside the run directory {root}")
             continue
-        if real not in targets:
-            targets.append(real)
+        target = root / candidate.relative_to(anchor)
+        if Path(os.path.realpath(target.parent)) != target.parent:
+            refusals.append(f"refusing to remove {field}: linked parent inside {root}")
+            continue
+        if target not in targets:
+            targets.append(target)
     return targets, refusals
 
 
 def remove_owned_directories(run_dir: Path, resource: dict[str, Any], remove_tree: Any = None) -> tuple[list[Path], list[str]]:
     """Removes the attempt's directories inside `run_dir`; returns what it targeted and what it refused."""
+    root = run_dir
     targets, refusals = owned_cleanup_directories(run_dir, resource)
     for target in targets:
         if remove_tree is None:
-            shutil.rmtree(target, ignore_errors=True)
+            refusals.extend(remove_run_tree(root, target))
         else:
             remove_tree(target)
     return targets, refusals
@@ -2112,6 +2217,8 @@ def release_agentfs_session(resource: dict[str, Any]) -> list[str]:
     reports ``Server connections interrupted``. ``agentfs prune mounts`` refuses to run off Linux, so
     the mount is located from ``mount`` output and released with the host's own force unmount.
     """
+    if resource.get('execution') == 'acpx-vm':
+        return []
     failures: list[str] = []
     for point in agentfs_mount_points(resource):
         result = run(["umount", "-f", point], check=False)
@@ -2171,7 +2278,8 @@ def cleanup_absence_inventory(resource: dict[str, Any], tabs_output: str, pane_e
     }
 
 
-def verify_cleanup_absence(run_dir: Path, resource: dict[str, Any], evidence_writer: Any = write_private) -> Path:
+def verify_cleanup_absence(run_dir: Path, resource: dict[str, Any], evidence_writer: Any = write_private,
+                           *, settlement_digest: str | None = None) -> Path:
     if using_herdr():
         # An absence audit that cannot enumerate the workspace must say so: reading the variable directly
         # raised KeyError, and falling back to the resource's own tab would report a tab present.
@@ -2207,6 +2315,8 @@ def verify_cleanup_absence(run_dir: Path, resource: dict[str, Any], evidence_wri
     failures = [key for key in required if evidence.get(key) is not True]
     if failures:
         raise DelegateError("cleanup absence audit failed: " + "; ".join(failures))
+    if settlement_digest is not None:
+        evidence.update(attemptKey=resource["acpx_attempt_key"], settlementSha256=settlement_digest)
     evidence_path = run_dir / f"cleanup-{slugify(str(resource['agent']))}.json"
     evidence_writer(evidence_path, json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     return evidence_path
@@ -2283,10 +2393,14 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
         "ownedPaths": resource.get("owned_paths", []),
         "readOnly": resource.get("read_only") is True,
         "snapshotPath": str(snapshot) if snapshot else None,
-        "agentFsExecutable": shutil.which("agentfs") or "agentfs",
         "evidencePath": str(evidence_path),
     }
-    if kind == "coding" and resource.get("workspace_mode") == "home":
+    if not resource.get('vm_request'):
+        config['agentFsExecutable'] = shutil.which('agentfs') or 'agentfs'
+    if 'vm_exclusions' in resource:
+        config['vmProof'] = json.dumps({'backend': 'diskless-linux', 'revision': resource['base_revision'],
+                                        'checks': resource['vm_checks'], 'excluded': resource['vm_exclusions']}, sort_keys=True)
+    if kind == "coding" and resource.get("workspace_mode") == "home" and not resource.get('vm_request'):
         config["ownWholeBase"] = True
     return config
 
@@ -2298,6 +2412,8 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
     after it leaves the settlement record and its content in place and is reported as a
     post-settlement failure instead of discarding the attempt.
     """
+    if resource.get('execution') == 'acpx-vm' and not resource.get('vm_request'):
+        raise DelegateError('missing VM request; refusing legacy settlement')
     evidence_path = run_dir / f"runtime-settlement-{slugify(str(resource['agent']))}.json"
     node_name = str(resource.get("node"))
     kind = "coding" if node_name == "implement" else "operational" if node_name == "source_search" else "research"
@@ -2305,17 +2421,36 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
     try:
         wait_for_settled_agent(run_dir, resource, wait_timeout_ms)
         snapshot: Path | None = None
+        vm_delta = None
+        if resource.get('vm_request') and not evidence_path.exists():
+            from vm_dispatch import collect
+            try:
+                resource['vm_exclusions'], vm_delta = collect(resource)
+            except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                raise DelegateError(f'VM settlement refused: {type(error).__name__}') from error
         if kind in ("coding", "operational"):
             if resource.get("read_only") is True:
                 raise DelegateError(f"{kind} settlement requires an owned-write attempt")
             require_settlement_base(resource, kind)
-            snapshot = snapshot_agentfs_db(resource)
+            if not resource.get('vm_request'):
+                snapshot = snapshot_agentfs_db(resource)
         settle_config = Path(str(resource["attempt_dir"])) / "runtime-settle.json"
-        write_private(settle_config, json.dumps(runtime_settle_config(resource, kind, snapshot, evidence_path), indent=2, sort_keys=True) + "\n")
         if not evidence_path.exists():
+            config = runtime_settle_config(resource, kind, snapshot, evidence_path)
+            if vm_delta is not None:
+                config['vmDelta'] = vm_delta
+            write_private(settle_config, json.dumps(config, indent=2, sort_keys=True) + "\n")
             settled = run([NODE, "--experimental-strip-types", str(RUNTIME_SETTLE)], env={**os.environ, "PI_RUNTIME_SETTLE_CONFIG": str(settle_config)}, check=False)
             if settled.returncode != 0 or parse_json_action(settled.stdout, "runtime_settled") is None:
-                raise DelegateError(f"runtime settlement failed: {redact_failure_text(settled.stderr[-FAILURE_DIAGNOSTIC_STDERR_BYTES:]) or settled.returncode}")
+                reason = f"runtime settlement failed: {redact_failure_text(settled.stderr[-FAILURE_DIAGNOSTIC_STDERR_BYTES:]) or settled.returncode}"
+                resource.setdefault("first_failure_reason", redact_failure_text(reason)[:2000])
+                rejection = parse_json_action(settled.stdout, "cache_rejected")
+                if rejection and snapshot and kind == "coding":
+                    try:
+                        resource["cache_evidence"] = str(retain_cache_rejection(resource, snapshot, rejection))
+                    except (OSError, ValueError, KeyError) as error:
+                        resource["cache_evidence_error"] = type(error).__name__
+                raise DelegateError(reason)
     except DelegateError as error:
         resource.setdefault("first_failure_reason", redact_failure_text(str(error))[:2000])
         cleanup_failures = abort_acpx_attempt(run_dir, resource)
@@ -2359,7 +2494,13 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
     cleanup_evidence: Path | None = None
     try:
         post_settlement_failures.extend(release_agentfs_session(resource))
-        cleanup_evidence = verify_cleanup_absence(run_dir, resource)
+        digest = None
+        if session_closed and provider_links_verified and not post_settlement_failures and not cleanup_failures:
+            try:
+                digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            except OSError as error:
+                post_settlement_failures.append(f"cannot bind cleanup to settlement: {error.strerror}")
+        cleanup_evidence = verify_cleanup_absence(run_dir, resource, settlement_digest=digest)
     except DelegateError as error:
         post_settlement_failures.append(str(error))
     post_settlement_failures.extend(cleanup_failures)
@@ -2391,7 +2532,7 @@ def command_cleanup(args: argparse.Namespace) -> None:
     failures: list[str] = []
     cleanup_evidence: list[str] = []
     for resource in read_state(run_dir)["resources"]:
-        if resource.get("execution") != "acpx-agentfs":
+        if resource.get("execution") not in ("acpx-agentfs", "acpx-vm"):
             continue
         # Teardown work is attempted only while an owned resource is still registered, so a repeat
         # cleanup of a torn-down attempt does not re-report absent resources as failures. The absence
@@ -2407,7 +2548,8 @@ def command_cleanup(args: argparse.Namespace) -> None:
             close_created_tab(run_dir, tab_id)
         except DelegateError as error:
             failures.append(str(error))
-    shutil.rmtree(run_dir / "acpx", ignore_errors=True)
+    if not failures:
+        failures.extend(remove_run_tree(run_dir, run_dir / "acpx"))
     if failures:
         raise DelegateError("\n".join(failures))
     print(json.dumps({"cleaned": str(run_dir), "cleanupEvidence": cleanup_evidence}, sort_keys=True))
@@ -2435,6 +2577,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--thinking")
     start_parser.add_argument("--session", help="true or false")
     start_parser.add_argument("--node", help="exact Delegate Graph node")
+    start_parser.add_argument('--vm-operations', action='store_true')
     start_parser.add_argument("--command-json", help="structured operational command with executable, args, and cwd")
     start_parser.add_argument("--host-services-json", help="JSON array of host services resolved for this platform by op=dispatch")
     start_parser.add_argument("--run-id", help="Delegate Graph run ID")
@@ -2446,6 +2589,10 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--model-attempt", type=int, default=0)
     start_parser.add_argument("--transient-attempt", type=int, default=0)
     start_parser.add_argument("--fallback-reason")
+    start_parser.add_argument('--vm-nat', action='store_true')
+    start_parser.add_argument('--vm-dns')
+    start_parser.add_argument("--vm-images", help="require diskless VM execution with pinned images from this directory")
+    start_parser.add_argument("--vm-review-revision", help="frozen evidence-only review digest")
     start_parser.add_argument("--no-terminal", action="store_true", help="disable ACP terminal capability for evidence-only review")
     start_parser.add_argument("--task-file", dest="task_file_option")
     start_parser.set_defaults(handler=command_start)

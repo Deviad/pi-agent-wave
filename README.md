@@ -2,17 +2,17 @@
 
 ### Review a specific change
 
-Ask the supervisor for an **independent review** and name the repository files, requirements and test inputs. Wave freezes those files and sends one read-only reviewer a disposable copy. This answers a scoped question; it does not approve a build. Use research for open questions. Check `/graph status` with the run ID before relying on a finding. If the files change, authorize a replacement linked to the previous run.
+Ask the supervisor for an **independent review** with `evidenceOnly: true` and name the repository files and requirements. VM dispatch supports static inspection of frozen UTF-8 before/after text only, without test inputs or terminal access. The task including evidence and any previous report must fit in 48,000 bytes. This answers a scoped question; it does not approve a build. Use research for open questions. Check `/graph status` with the run ID before relying on a finding. If the files change, authorize a replacement linked to the previous run.
 
 The supervisor can request compact dispatch actions and explicitly authorize read-only successors with a decision. Evidence still returns for human or supervisor judgment. See the [tool options](extensions/pi-agent-wave/README.md#independent-review-and-dispatch).
 
-pi-agent-wave turns Pi into a supervisor for ordered, evidence-gated multi-agent work. It runs Pi, Codex, and Claude workers through ACPX, gives each attempt its own AgentFS copy-on-write sandbox, and records every run in a durable graph that JetBrains Air or a terminal can drive and inspect. Herdr is an optional presentation layer, never a requirement.
+pi-agent-wave turns Pi into a supervisor for ordered, evidence-gated multi-agent work. New dispatch is VM-only and currently limited to headless dispatch on Apple silicon. This is a breaking change. Earlier adapter, AgentFS and Herdr examples below describe the previous release, not supported launch alternatives.
 
 ## Why use it?
 
 - **Control Pi from Air.** Air owns the `pi-acp` session. pi-agent-wave reports structured progress, status, questions, cancellation, and results back through Pi's tool channel, so an ACP client can run a whole delegation without a terminal.
 - **Keep complex work ordered.** A graph fixes the sequence of planning, implementation, review, testing, and audit. Nothing starts before its dependencies settle, and fan-outs join before the next node begins.
-- **Isolate every attempt.** One ACPX session and one AgentFS sandbox per attempt. Writable roles stage only audited owned paths, placed into your workspace through a journal you can roll back; read-only roles stage nothing.
+- **Isolate every attempt.** One ACPX session and disposable Linux execution per attempt. Writable roles stage only audited owned paths, placed into your workspace through a journal you can roll back; read-only roles stage nothing.
 - **Require proof.** A run retains the worker's answer and audited changes as immutable facts before anything is closed or cleaned up, and advances only on an explicit, reasoned decision.
 - **Keep presentation optional.** Headless mode needs no Herdr process or workspace. Inside a Herdr workspace the same runs gain visible worker tabs, a rendered view of each worker's stream, and a numbered agent list that opens by itself when a worker starts and shows each worker's details inside the terminal.
 
@@ -22,7 +22,7 @@ The package provides `/delegate`, `/graph`, `/failover`, the `delegate_graph` an
 
 A **supervisor** (Pi running the `delegate_graph` tool) coordinates a run without doing the work itself. It reads the next pending operation from a shared **GraphStore**, dispatches one **worker** for it, and advances the graph only when that worker's evidence satisfies the operation's gate. Workers never talk to each other; every hand-off flows through the supervisor and the GraphStore event ledger. The supervisor does not poll for a worker: its extension collects the attempt by itself the moment the worker finishes and wakes it with a message carrying the recorded outcome and the `op=decide` template, so a supervisor that has moved on to other work, or is idle in another window, still advances the run.
 
-Each worker is one ACPX agent, chosen by the run's frozen model policy for its role: `openai-codex/*` models run on Codex, `claude-code/*` models run on Claude, and every other model runs on Pi. The worker executes inside an AgentFS sandbox with a materialized, provider-scoped credential and a private configuration snapshot.
+Each worker is one ACPX agent, chosen by the run's frozen model policy for its role: `openai-codex/*` models run on Codex, `claude-code/*` models run on Claude, and every other model runs on Pi. Claude and Codex routes use tool-free provider streams rather than coding CLIs; live compatibility is unverified. Home and operations workers use empty workspaces with explicit inputs and owned outputs. Registered services can supply fixed snapshots or answer bounded interactive broker requests. Supply pure Python wheels as inputs for offline installation. Read-only build successors can inspect the run’s accepted integration outputs before commit if the checkout still matches. For repositories up to 16 MiB serialized (owned non-executable binary files are editable), larger snapshots use bounded reads from the frozen source, which can add provider turns. The host broker handles inference; worker code runs in a VM without host mounts.
 
 ```mermaid
 flowchart TB
@@ -37,23 +37,24 @@ flowchart TB
 
     ledger[("GraphStore<br/>runs · operations · attempts · event ledger")]
 
-    subgraph WORK["Workers: one ACPX agent per attempt (Pi · Codex · Claude)"]
+    subgraph WORK["Host: one tool-free Pi inference via ACPX broker per attempt"]
         thinker["thinker<br/>plan · split · synthesize"]
         impl["implementer<br/>write code"]
         rev["reviewer<br/>PASS / FAIL"]
         test["tester<br/>GREEN / NOT_OK"]
         aud["auditor<br/>evidence PASS"]
-        search["searcher<br/>research · source search"]
+        search["searcher<br/>repository research"]
     end
 
-    fs["AgentFS sandbox<br/>copy-on-write, one per attempt"]
+    fs["Diskless Linux VM<br/>no host mounts; offline by default"]
     evidence["private evidence<br/>retained answer + audited changes"]
 
     user --> SUP
     SUP <--> ledger
     dispatch -->|"task + frozen route"| WORK
-    WORK -.->|"runs inside"| fs
-    WORK -->|"produces"| evidence
+    WORK -->|"snapshot + proposal"| fs
+    fs -->|"authenticated stopped inventory"| evidence
+    WORK -->|"answer"| evidence
     evidence --> collect
     collect --> decide
     decide --> ledger
@@ -181,33 +182,40 @@ Retention comes first, so nothing after it can cost the work: the answer and the
 
 Every run uses one result contract, frozen at creation.
 
-- **`runtime-v1`** is the only result contract. The supervisor retains the worker's public answer and, for implementation and operational sources, its audited AgentFS changes as immutable content before anything is closed or cleaned up. An `exited` attempt with a candidate must then be accepted or rejected with a reason through `op=decide`; a `failed`, `interrupted` or candidate-less attempt is replaced through `op=retry` under a three-attempt same-model budget and the frozen model chain. Its status and remaining work are recorded in [`specification.md`](specification.md). The earlier report contract, `legacy-v1`, was removed on 2026-09-12.
+- **`runtime-v1`** is the only result contract. The supervisor retains the worker's public answer and, for implementation, its audited VM changes as immutable content before anything is closed or cleaned up. An `exited` attempt with a candidate must then be accepted or rejected with a reason through `op=decide`; a `failed`, `interrupted` or candidate-less attempt is replaced through `op=retry` under a three-attempt same-model budget and the frozen model chain. Its status and remaining work are recorded in [`specification.md`](specification.md). The earlier report contract, `legacy-v1`, was removed on 2026-09-12.
 
-Writable workers disable Ruff caching and provide private paths for mypy, import-linter wrappers and coverage data. On the initial worker PATH, `lint-imports` disables implicit caching and `coverage xml` defaults to private scratch even with flags. Coverage versions supporting `COVERAGE_FORCE_CONFIG` also redirect XML for `python -m coverage` and virtual environments. Explicit `-o` outputs take precedence. Outside the initial PATH, use `lint-imports --no-cache`. [Python tool settings](extensions/pi-agent-wave/README.md#environment-and-storage) stay local to each attempt. Unowned writes still block settlement.
+Writable workers suppress Python bytecode and redirect it to private scratch when a subprocess drops suppression but honors `PYTHONPYCACHEPREFIX`. They disable Ruff caching and provide private paths for mypy, import-linter wrappers and coverage data. On the initial worker PATH, `lint-imports` disables implicit caching and `coverage xml` defaults to private scratch even with flags. Coverage versions supporting `COVERAGE_FORCE_CONFIG` also redirect XML for `python -m coverage` and virtual environments. Explicit `-o` outputs take precedence. Outside the initial PATH, use `lint-imports --no-cache`. [Python tool settings](extensions/pi-agent-wave/README.md#environment-and-storage) stay local to each attempt. Unowned writes still block settlement.
+
+**Host safety:** the [restricted VM backend](extensions/pi-agent-wave/README.md#restricted-vm-dispatch) runs model-authored Python inside diskless Linux. `PI_WAVE_VM_IMAGES` is mandatory for dispatch. There is no host fallback. Ownership checks govern what enters a candidate, not what an arbitrary process can do to host paths. Do not rely on them to make destructive commands safe. The VM rehearsal and its current limits are documented in [the recovery handoff](tasks/handoff-automatic-cache-recovery.md).
+
+For new headless repository runs, the owning session can retry a candidate-less timeout, explicit provider transport failure or empty answer after verified cleanup. It respects the existing backoff and model budget, including across restart. Check graph status before intervening: uncertainty about a previous launch blocks another automatic launch.
+
+If the supervisor restarts after the automatic capture budget expires, it checks for a completed settlement and matching cleanup proof before reporting failure. Recovery uses the existing result without launching another worker. Normal decision and integration gates still apply.
 
 ## Requirements
 
 - Pi `0.84.1` or `0.84.2`.
 - ACPX `0.13.2`.
-- Turso AgentFS `0.6.4`.
+- Apple silicon and the pinned VM images described in [Restricted VM dispatch](extensions/pi-agent-wave/README.md#restricted-vm-dispatch).
 - For JetBrains Air: `pi-acp` `0.0.31` and an absolute Node/npx path.
 - Optional: Herdr for visible worker tabs and focus.
 
-ACPX, AgentFS, `pi-acp`, and Herdr are external runtimes. pi-agent-wave bundles none of them.
+ACPX, `pi-acp`, and Herdr are external runtimes. pi-agent-wave bundles none of them.
 
-## 1. Install ACPX and AgentFS
+## 1. Install ACPX and configure VM images
 
 ```bash
 npm install -g acpx@0.13.2
 acpx --version
 
-agentfs --version
-# expected: agentfs v0.6.4
+# Set PI_WAVE_VM_IMAGES to the absolute directory holding both pinned files.
 ```
 
-AgentFS release downloads and checksums: https://github.com/tursodatabase/agentfs/releases/tag/v0.6.4
+Ordinary repository workers can run up to three interactive checks in fresh VMs using Python, BusyBox and an optional pinned Linux ARM64 `node` binary. Named inputs up to 256 KiB combined are copied into Linux read-only. Check output can disclose their contents to the selected provider. Independent evidence-only reviews cannot use checks or inputs. For trusted workloads only, `PI_WAVE_VM_NETWORK=nat` enables outbound network access including reachable host and LAN services. Guest code can disclose the whole snapshot and inputs. See `extensions/pi-agent-wave/README.md` for DNS, optional pip/npm image files and interactive services.
 
-Claude workers need a token created by `claude setup-token`, exposed only through a mode-600 file whose path is in `PI_CLAUDE_OAUTH_TOKEN_FILE`. The doctor reports a missing or insecure file without printing token values.
+AgentFS is not required for new runs. See the [VM configuration and disclosure limits](extensions/pi-agent-wave/README.md#restricted-vm-dispatch) before dispatch.
+
+Claude VM workers use Pi’s `claude-code` OAuth subscription. If needed, sign in with `/login claude-code` in Pi. Dispatch renews expired credentials through Pi on the host. No separate setup file or API-key fallback is used.
 
 ## 2. Install pi-agent-wave
 
@@ -310,7 +318,7 @@ Each worker owns one tab named after the story and role. The tab shows the worke
 
 Worker execution is **ACPX-only** through one transport-neutral lifecycle:
 
-- Every attempt gets a unique ACPX session and AgentFS overlay, keyed by run, operation, model attempt, and transient attempt. A retry or fallback mints a new identity; it never reuses a closed session.
+- Every new attempt gets a unique ACPX session and VM journal, keyed by run, operation, model attempt, and transient attempt. A retry or fallback mints a new identity; it never reuses a closed session.
 - The credential store of the agent that will actually execute the model is preflighted, then materialized as a mode-600 file holding only the selected provider. The live Pi `auth.json` is never linked into an attempt.
 - Writable roles stage only audited graph-owned paths as content; `integrate` places them through a journal with preimages and rollback. Read-only roles discard the whole overlay. A worker that uses an absolute host path bypasses the overlay on this host; workers are told to stay in their working directory, and this is a known open limitation.
 - Headless and Herdr adapters share planning, launch, audit, cancellation, settlement, and cleanup. Cleanup is audited resource by resource, and any remaining resource is a failure.

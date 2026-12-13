@@ -23,6 +23,7 @@ const DEAD_ROUTE = "nosuchproviderxyz/dead-route";
 const ROLES = ["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"];
 
 async function toolIn(dir: string, invocations: { command: string; args: string[] }[]): Promise<Record<string, any>> {
+	process.env.PI_WAVE_VM_IMAGES = dir;
 	process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
 	process.env.DELEGATE_GRAPH_DB = join(dir, "graph.db");
 	delete process.env.HERDR_ENV;

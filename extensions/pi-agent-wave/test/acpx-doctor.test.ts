@@ -8,20 +8,57 @@ import { spawnSync } from "node:child_process";
 import { agentForModel, inspectRouteCredential, runDoctor } from "../scripts/doctor.mjs";
 import { isolatedRouting } from "./support/isolated-routing.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
+import { requireRuntime } from "../require-runtime.ts";
 
 const ROUTE_MODELS = ["openai-codex/gpt-6-astra", "claude-code/claude-opus-5", "alibaba/qwen3.8-flash", "z.ai-sub/glm-5.2", "lmstudio/qwen3.6-27b-mlx"];
 
-describe("doctor ACPX and AgentFS readiness", () => {
+describe("doctor ACPX and VM readiness", () => {
+	test("Claude requires Pi OAuth, not an API key, and reports pending refresh offline", () => {
+		const root = mkdtempSync(join(tmpdir(), "claude-doctor-"));
+		try {
+			const inspect = () => inspectRouteCredential("claude", ROUTE_MODELS[1], root);
+			const store = (entry: object) => writeFileSync(join(root, "auth.json"), JSON.stringify({ "claude-code": entry }), { mode: 0o600 });
+			store({ type: "api_key", key: "synthetic" });
+			assert.equal(inspect().usable, false);
+			const oauth = { type: "oauth", access: "sk-ant-oat" + "x".repeat(50), expires: 1 };
+			store(oauth);
+			assert.equal(inspect().usable, false);
+			store({ ...oauth, refresh: "private" });
+			assert.deepEqual(inspect(), { usable: true, kind: "oauth-refresh-required" });
+			store({ ...oauth, expires: Date.now() + 60000 });
+			assert.deepEqual(inspect(), { usable: true, kind: "oauth" });
+		} finally { rmSync(root, { recursive: true, force: true }); }
+	});
+	test("VM preflight does not execute AgentFS, even if image configuration is invalid", () => {
+		const root = mkdtempSync(join(tmpdir(), "vm-preflight-"));
+		const saved = { ...process.env };
+		try {
+			writeFileSync(join(root, "agentfs"), "#!/bin/sh\nexit 88\n", { mode: 0o700 });
+			process.env.PATH = `${root}:${saved.PATH}`;
+			process.env.PI_WAVE_VM_IMAGES = root;
+			assert.doesNotThrow(() => requireRuntime());
+			const result = runDoctor(["--agent-dir", root]);
+			assert.equal(result.checks.some(entry => entry.check.startsWith("agentfs-")), false);
+			assert.equal(result.checks.find(entry => entry.check === "vm-images")?.status, "fail");
+		} finally {
+			delete process.env.PI_WAVE_VM_IMAGES;
+			Object.assign(process.env, saved);
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	test("reports exact mandatory runtimes and all three ACP adapters without credentials", () => {
 		const result = runDoctor(["--agent-dir", join(process.env.HOME ?? "", ".pi", "agent")]);
 		const checks = new Map(result.checks.map((entry) => [entry.check, entry]));
-		for (const name of ["acpx-executable", "acpx-version", "acpx-pi-adapter", "acpx-codex-adapter", "acpx-claude-adapter", "agentfs-executable", "agentfs-version", "agentfs-platform-sandbox"]) {
+		for (const name of ["acpx-executable", "acpx-version", "acpx-pi-adapter", "acpx-codex-adapter", "acpx-claude-adapter"]) {
 			assert.equal(checks.get(name)?.status, "ok", `${name}: ${checks.get(name)?.detail}`);
 		}
 		assert.equal(checks.get("acpx-version")?.detail, "0.13.2");
-		assert.equal(checks.get("agentfs-version")?.detail, "0.6.4");
-		assert.equal(checks.get("claude-setup-token")?.status, "warn");
-		assert.match(checks.get("claude-setup-token")?.detail ?? "", /not configured/);
+		assert.equal(checks.has("agentfs-version"), false);
+		assert.ok(checks.has("vm-images"));
+		assert.ok(checks.has("vm-platform"));
+		assert.equal(checks.get("claude-pi-oauth")?.status, "warn");
+		assert.match(checks.get("claude-pi-oauth")?.detail ?? "", /Pi claude-code OAuth/);
 		assert.doesNotMatch(JSON.stringify(result.checks), /sk-|Bearer |accessToken|refreshToken/);
 	});
 

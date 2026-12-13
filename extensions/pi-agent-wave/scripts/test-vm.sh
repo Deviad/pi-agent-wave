@@ -1,0 +1,21 @@
+#!/bin/sh
+# Offline release checks for the supported VM path. No real provider credentials.
+set -eu
+cd "$(dirname "$0")/.."
+: "${WAVE_TEST_IMAGE_DIR:?Set an absolute path to the pinned kernel and root archive}"
+: "${WAVE_TEST_RUNTIME_DIR:?Set an absolute path to the pinned Linux ARM64 node directory}"
+for dir in "$WAVE_TEST_IMAGE_DIR" "$WAVE_TEST_RUNTIME_DIR"; do
+    case "$dir" in /*) ;; *) echo 'VM test directories must be absolute' >&2; exit 2 ;; esac
+done
+for file in "$WAVE_TEST_IMAGE_DIR/Image" "$WAVE_TEST_IMAGE_DIR/noble-server-cloudimg-arm64-root.tar.xz" "$WAVE_TEST_RUNTIME_DIR/node"; do
+    test -f "$file" || { echo "Missing VM test artifact: $file" >&2; exit 2; }
+done
+unset RUN_REAL_ACPX_MATRIX PI_CLAUDE_OAUTH_TOKEN_FILE PI_WAVE_VM_IMAGES PI_WAVE_VM_NETWORK PI_WAVE_VM_DNS WAVE_TEST_ONLINE_IMAGES
+npm run typecheck
+scripts/test-isolated.sh test/acpx-doctor.test.ts test/claude-vm-oauth.test.mjs test/vm-providers.test.ts test/vm-snapshot.test.ts test/vm-staging.test.ts \
+    test/dispatch-workspace-preparation.test.ts test/runtime-settle.test.ts \
+    test/runtime-integration.test.ts test/auto-collect.test.ts
+python3 -I -B -m unittest discover -s test/support/vm -p test_service.py -v
+for suite in test_replay test_transfer test_dispatch; do
+    python3 -I -B "test/support/vm/$suite.py" -v
+done

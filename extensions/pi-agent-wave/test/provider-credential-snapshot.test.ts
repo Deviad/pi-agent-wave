@@ -64,12 +64,10 @@ describe("agent-aware credential preflight", () => {
 		}
 	});
 
-	test("accepts either Claude credential and rejects neither-present", () => {
-		assert.equal(driver("credential", "claude-token-file").authType, "token-file");
-		assert.equal(driver("credential", "claude-credentials-file").authType, "credentials-file");
-		const error = String(driver("credential", "claude-missing").error);
-		assert.match(error, /worker preflight/);
-		assert.match(error, /PI_CLAUDE_OAUTH_TOKEN_FILE/);
+	test("Claude rejects external setup tokens and CLI credentials without Pi OAuth", () => {
+		for (const source of ["claude-token-file", "claude-credentials-file", "claude-missing"]) {
+			assert.match(String(driver("credential", source).error), /worker preflight: valid Pi claude-code OAuth required/);
+		}
 	});
 
 	test("dispatch blocks before building any provider view when the Codex agent has no credential", () => {

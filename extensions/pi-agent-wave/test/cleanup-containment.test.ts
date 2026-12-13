@@ -39,7 +39,7 @@ describe("launcher cleanup containment", () => {
 	});
 
 	test("the run directory itself, a traversal out of it, and a relative or empty-named path are refused", () => {
-		for (const attempt_dir of ["$RUN", "$RUN/acpx/../..", "$RUN/acpx/dg-worker/../../../../home", "acpx/dg-worker", "/"]) {
+		for (const attempt_dir of ["$RUN", "$RUN/acpx/../..", "$RUN/acpx/../acpx/dg-worker", "$RUN/acpx/dg-worker/../../../../home", "acpx/dg-worker", "/"]) {
 			const report = drive("remove", JSON.stringify({ attempt_dir, acpx_home: "" }));
 			assert.equal(report.homeIntact, true, attempt_dir);
 			assert.equal(report.runRemains, true, attempt_dir);
@@ -48,13 +48,19 @@ describe("launcher cleanup containment", () => {
 		}
 	});
 
-	test("a symbolic link out of the run directory is never followed", () => {
-		for (const kind of ["leaf", "parent"]) {
+	test("a symbolic link inside the run directory is never followed", () => {
+		for (const kind of ["leaf", "parent", "internal"]) {
 			const report = drive("symlink", kind);
 			assert.equal(report.homeIntact, true, kind);
 			assert.deepEqual(report.removed, [], kind);
 			assert.equal(refusals(report).length, 2, kind);
 		}
+	});
+
+	test("a parent replaced after validation cannot redirect cleanup into a disposable home", () => {
+		const report = drive("swap");
+		assert.equal(report.homeIntact, true);
+		assert.match(refusals(report).join("\n"), /refusing to remove/);
 	});
 
 	test("abort cleanup uses the same check and reports the refusal as a failure", () => {

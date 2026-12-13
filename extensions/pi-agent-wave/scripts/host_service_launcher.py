@@ -109,7 +109,7 @@ def stop_all(state_root: Path, running: list[dict[str, Any]]) -> None:
         (state_root / RUNNING_FILE).unlink(missing_ok=True)
 
 
-def start_service(service: dict[str, Any], state_root: Path) -> dict[str, Any]:
+def start_service(service: dict[str, Any], state_root: Path, *, environment: dict[str, str] | None = None) -> dict[str, Any]:
     name = str(service["name"])
     port = free_port()
     state_dir = state_root / name
@@ -117,7 +117,7 @@ def start_service(service: dict[str, Any], state_root: Path) -> dict[str, Any]:
     log_path = state_root / f"{name}.log"
     argv = [str(service["executable"]), *(expand(str(arg), port, state_dir) for arg in service["args"])]
     with open(log_path, "ab") as log:
-        process = subprocess.Popen(argv, cwd=state_dir, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen(argv, cwd=state_dir, env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     env = {str(key): expand(str(value), port, state_dir) for key, value in dict(service.get("env", {})).items()}
     return {"name": name, "pid": process.pid, "started": start_time(process.pid), "executable": argv[0], "process": process, "port": port, "env": env, "log": log_path, "timeout": int(service["readyTimeoutSeconds"])}
 

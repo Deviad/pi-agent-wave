@@ -75,18 +75,24 @@ async function startDeadAttempt(dir: string, options: { cancelExit: number; stat
 
 describe("provider preflight at dispatch", () => {
 	for (const graph of ["build", "operations"] as const) {
-	test(`forwards ${graph} access mode and records an unauthenticated route block`, async () => {
+	test(`${graph} dispatch respects VM eligibility before provider preflight`, async () => {
 		const dir = mkdtempSync(join(tmpdir(), "preflight-block-"));
 		dirs.push(dir);
-		const saved = { agentDir: process.env.PI_CODING_AGENT_DIR, db: process.env.DELEGATE_GRAPH_DB, herdrEnv: process.env.HERDR_ENV, workspace: process.env.HERDR_WORKSPACE_ID, tab: process.env.HERDR_TAB_ID };
+		const saved = { ...process.env };
 		try {
 			const invocations: { command: string; args: string[] }[] = [];
+			process.env.PI_WAVE_VM_IMAGES = dir;
 			const { tool } = await toolIn(dir, ["nosuchproviderxyz/dead-route", "alibaba/live-route"], invocations);
 			const commands = graph === "operations" ? [{ id: "access", name: "access", command: { executable: process.execPath, args: ["-e", "process.exit(0)"], cwd: dir }, ownedPaths: [join(dir, "result.txt")] }] : undefined;
 			const init = parsed(await tool.execute("init", { op: "init", story: "preflight-block", graph, task: "Plan the wave", commands }, undefined, () => {}, { cwd: dir } as ExtensionContext));
 			assert.equal(init.error, undefined, `init must succeed, got ${JSON.stringify(init)}`);
 			const operation = init.next.operations[0];
 			const blocked = parsed(await tool.execute("dispatch", { op: "dispatch", runId: init.state.runId, operationId: operation.id, transport: "headless" }, undefined, () => {}, { cwd: dir } as ExtensionContext));
+			if (graph === "operations") {
+				assert.match(String(blocked.error), /VM mode requires/);
+				assert.equal(invocations.some(call => call.args.includes("start")), false);
+				return;
+			}
 			assert.equal(blocked.error, undefined, `dispatch must converge on a named block, got ${JSON.stringify(blocked)}`);
 			assert.equal(blocked.dispatched, false);
 			assert.equal(blocked.blocked, "preflight");
@@ -96,21 +102,21 @@ describe("provider preflight at dispatch", () => {
 			const start = invocations.find((call) => call.args.includes("--owned-paths-json"));
 			assert.ok(start, "the actual private launcher invocation must be observed");
 			const modeIndex = start.args.indexOf("--access-mode");
-			assert.deepEqual(start.args.slice(modeIndex, modeIndex + 2), ["--access-mode", graph === "build" ? "read-only" : "owned-write"]);
+			assert.deepEqual(start.args.slice(modeIndex, modeIndex + 2), ["--access-mode", "read-only"]);
 			// `init` creates the run directory before the launch, and no collect will ever run for a blocked
 			// dispatch, so the block must remove the directory it created rather than leave it to accumulate.
 			const runDir = start.args[start.args.indexOf("start") + 1];
 			assert.ok(String(runDir).includes("delegate-graph-herdr-"), `expected a run directory, got ${runDir}`);
 			assert.equal(existsSync(String(runDir)), false, "a blocked dispatch must leave no run directory behind");
 		} finally {
-			Object.assign(process.env, saved);
+			process.env = saved;
 		}
 	});
 	}
 });
 
 describe("terminated attempt convergence", () => {
-	for (const mode of ["unowned", "cold", "warm", "deliberate", "import-write"]) test(`writable worker settlement survives a fresh reader: ${mode}`, async () => {
+	for (const mode of ["unowned", "cold", "warm", "deliberate", "import-write", "mixed"]) test(`writable worker settlement survives a fresh reader: ${mode}`, async () => {
 		const dir = mkdtempSync(join(tmpdir(), "collect-rejected-")); dirs.push(dir);
 		const saved = { ...process.env };
 		try {
@@ -119,7 +125,7 @@ describe("terminated attempt convergence", () => {
 			try {
 				const plan = store.runtimeAttemptByOperation(planId)!;
 				store.settleRuntimeAttempt({ attemptKey: plan.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer: store.retainRuntimeContent(Buffer.from("Plan")), sources: [] } });
-				store.decideRuntimeCandidate({ attemptKey: plan.attemptKey, decision: "accepted", reason: "fixture plan", verdict: "PASS", payload: { slices: [{ id: "tests", name: "tests", task: "Test answer", ownedPaths: ["test_answer.py"] }] } });
+				store.decideRuntimeCandidate({ attemptKey: plan.attemptKey, decision: "accepted", reason: "fixture plan", verdict: "PASS", payload: { slices: [{ id: "tests", name: "tests", task: "Test answer", ownedPaths: [mode === "mixed" ? "screen.py" : "test_answer.py"] }] } });
 				const op = store.next(runId).operations[0];
 				const selectedModel = op.route!.chain[0];
 				const attempt = (transientAttempt: number) => createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: "implementer", modelAttempt: 0, transientAttempt, selectedModel, agent: "codex" });
@@ -130,7 +136,7 @@ describe("terminated attempt convergence", () => {
 					store.settleRuntimeAttempt({ attemptKey: prior.attemptKey, outcome: { kind: "failed", exitCode: 1, error: "ACPX worker failed" } });
 					assert.equal(store.retryRuntimeAttempt({ runId, operationId: op.id }).state.status, "active");
 				}
-				const worker = spawnSync("python3", ["-B", join(import.meta.dirname, "support", "pytest-worker.py"), dir, mode, runId, op.id], { encoding: "utf8", timeout: 60000 });
+				const worker = spawnSync("python3", ["-B", join(import.meta.dirname, "support", "pytest-worker.py"), dir, mode, runId, op.id, store.policy(runId).digest], { encoding: "utf8", timeout: 60000 });
 				assert.equal(worker.status, 0, worker.stderr);
 				const r = JSON.parse(worker.stdout);
 				const identity = attempt(mode === "warm" ? 1 : 0);
@@ -152,11 +158,21 @@ describe("terminated attempt convergence", () => {
 				}
 				assert.equal(first.operation?.status, "failed", first.error);
 				assert.equal(first.candidate, null);
-				const offending = mode === "unowned" ? "module.py" : mode === "deliberate" ? ".ruff_cache/probe" : ".import_linter_cache/";
+				const offending = mode === "unowned" || mode === "mixed" ? "module.py" : mode === "deliberate" ? ".ruff_cache/probe" : ".import_linter_cache/";
 				assert.ok(first.attempt.outcome.error.includes(offending), first.attempt.outcome.error);
 				const diagnostic = JSON.parse(readFileSync(first.diagnosticsPath, "utf8"));
 				assert.ok(diagnostic.reason.includes(offending), diagnostic.reason);
-				if (mode === "deliberate") assert.match(first.attempt.outcome.error, /ACPX cancel\/close error/);
+				if (mode === "deliberate" || mode === "mixed") assert.match(first.attempt.outcome.error, /ACPX cancel\/close error/);
+				if (mode === "mixed") {
+					assert.ok(diagnostic.cacheEvidence, diagnostic.cacheEvidenceError);
+					const rejection = JSON.parse(readFileSync(diagnostic.cacheEvidence, "utf8"));
+					assert.equal(rejection.policyDigest, store.policy(runId).digest);
+					assert.equal(rejection.attemptKey, identity.attemptKey);
+					const violations = rejection.audit.violations.map((item: { path: string }) => item.path);
+					assert.ok(violations.includes("module.py"));
+					assert.match(violations.join("\n"), /__pycache__\/module\..*\.pyc/);
+					assert.doesNotMatch(rejection.reason, /ACPX cancel\/close error/);
+				}
 				const reader = (await toolIn(dir)).tool;
 				const status = (await reader.execute("status", { op: "status", runId }, undefined, () => {}, {} as ExtensionContext)).details;
 				assert.ok(status.includes(offending)); assert.match(status, /next=op=cancel/); assert.doesNotMatch(status, /process=running|next=op=retry/);

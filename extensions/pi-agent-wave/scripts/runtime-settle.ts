@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DEFAULT_DB_PATH } from "../store.ts";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
-import { stageRuntimeAgentFs } from "../lib/runtime-staging.ts";
+import { type RuntimeStagingInput, stageRuntimeAgentFs, stageVmDelta } from "../lib/runtime-staging.ts";
 import { parseRuntimeCandidate, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeCandidate, type RuntimeCheckpoint, type RuntimeContent, type RuntimeObservation, type RuntimeOutcome } from "../lib/runtime-results.ts";
 import { isAbsolute, relative } from "node:path";
 
@@ -29,6 +29,8 @@ export interface RuntimeSettleConfig {
 	readonly agentFsExecutable: string;
 	readonly evidencePath: string;
 	readonly dbPath?: string;
+	readonly vmDelta?: unknown;
+	readonly vmProof?: string;
 	/** A home run (workspace mode `home`) owns its whole working directory; see runtime-staging.ts. */
 	readonly ownWholeBase?: boolean;
 }
@@ -42,6 +44,7 @@ export interface RuntimeSettlementEvidence {
 	readonly observation: RuntimeObservation;
 	readonly answer: RuntimeContent | null;
 	readonly stagedFiles: number;
+	readonly vmProof?: string;
 	readonly diagnostics: readonly string[];
 }
 
@@ -56,7 +59,10 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 	if (typeof value.readOnly !== "boolean") throw new Error("runtime settle config requires readOnly");
 	if (!Array.isArray(value.ownedPaths) || !value.ownedPaths.every((path) => typeof path === "string" && path.trim())) throw new Error("runtime settle config requires ownedPaths");
 	if (value.snapshotPath !== null && typeof value.snapshotPath !== "string") throw new Error("runtime settle config snapshotPath must be a path or null");
-	if ((value.kind === "coding" || value.kind === "operational") && (value.readOnly || value.snapshotPath === null)) throw new Error(`${value.kind} settlement requires an owned-write AgentFS snapshot`);
+	if (value.vmProof !== undefined || value.vmDelta !== undefined) {
+		if (typeof value.vmProof !== "string" || value.snapshotPath !== null || value.ownWholeBase ||
+			(value.kind !== "research" ? value.readOnly || !isRecord(value.vmDelta) : !value.readOnly || value.vmDelta !== undefined)) throw new Error("invalid VM settlement configuration");
+	} else if ((value.kind === "coding" || value.kind === "operational") && (value.readOnly || value.snapshotPath === null)) throw new Error(`${value.kind} settlement requires an owned-write AgentFS snapshot`);
 	if (value.dbPath !== undefined && typeof value.dbPath !== "string") throw new Error("runtime settle config dbPath must be a string");
 	if (value.ownWholeBase !== undefined && typeof value.ownWholeBase !== "boolean") throw new Error("runtime settle config ownWholeBase must be a boolean");
 	if (value.ownWholeBase === true && value.kind !== "coding") throw new Error("whole-base ownership is only for coding settlement in a home run");
@@ -64,9 +70,11 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 		schemaVersion: 1, attemptKey: text(value.attemptKey, "attemptKey"), workerResultPath: resolve(text(value.workerResultPath, "workerResultPath")), kind: value.kind,
 		baseDir: resolve(text(value.baseDir, "baseDir")), baseRevision: text(value.baseRevision, "baseRevision"), ownedPaths: value.ownedPaths.map(String), readOnly: value.readOnly,
 		checkpointPath: typeof value.checkpointPath === "string" && value.checkpointPath.trim() ? value.checkpointPath : null,
-		snapshotPath: value.snapshotPath === null ? null : resolve(value.snapshotPath), agentFsExecutable: text(value.agentFsExecutable, "agentFsExecutable"),
+		snapshotPath: value.snapshotPath === null ? null : resolve(value.snapshotPath), agentFsExecutable: value.vmProof === undefined ? text(value.agentFsExecutable, "agentFsExecutable") : "",
+		vmDelta: value.vmDelta,
 		evidencePath: resolve(text(value.evidencePath, "evidencePath")), dbPath: value.dbPath === undefined ? undefined : resolve(value.dbPath),
 		ownWholeBase: value.ownWholeBase === true,
+		vmProof: value.vmProof === undefined ? undefined : text(value.vmProof, "vmProof"),
 	};
 }
 
@@ -89,7 +97,7 @@ function observeCheckpoint(content: RuntimeContentStore, changes: readonly { rea
 	return { path: target, content: change.after, jobsSaved, status };
 }
 
-export function settleRuntimeWorker(config: RuntimeSettleConfig): RuntimeSettlementEvidence {
+export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit?: RuntimeStagingInput["onRejectedAudit"]): RuntimeSettlementEvidence {
 	// Storage is a precondition, checked before the worker result is touched: a store that cannot be reached must fail
 	// here, by name, rather than after parsing an answer that a retry will then have to re-settle.
 	const dbPath = config.dbPath ?? process.env.DELEGATE_GRAPH_DB ?? DEFAULT_DB_PATH;
@@ -108,9 +116,16 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig): RuntimeSettlem
 	let files: readonly RuntimeContent[] = [];
 	let changes: readonly { readonly path: string }[] = [];
 	let checkpoint: RuntimeCheckpoint | null = null;
-	if (config.kind === "coding" || config.kind === "operational") {
+	if (config.vmProof && config.kind !== "research") {
+		const staged = stageVmDelta(config, config.vmDelta, content);
+		if (config.kind === "operational" && config.checkpointPath) {
+			checkpoint = observeCheckpoint(content, staged.changes, config.baseDir, config.checkpointPath);
+			if (!checkpoint) throw new Error("declared checkpoint missing from VM output");
+		}
+		manifest = staged.manifest; files = staged.files; changes = staged.changes;
+	} else if (config.kind === "coding" || config.kind === "operational") {
 		if (config.snapshotPath === null) throw new Error(`${config.kind} settlement requires an AgentFS snapshot`);
-		const staged = stageRuntimeAgentFs({ agentFsExecutable: config.agentFsExecutable, snapshotPath: config.snapshotPath, baseDir: config.baseDir, baseRevision: config.baseRevision, attemptKey: config.attemptKey, ownedPaths: config.ownedPaths, readOnly: false, ownWholeBase: config.ownWholeBase, excludedRoots: config.ownWholeBase ? [dirname(dbPath)] : [] }, content);
+		const staged = stageRuntimeAgentFs({ onRejectedAudit, agentFsExecutable: config.agentFsExecutable, snapshotPath: config.snapshotPath, baseDir: config.baseDir, baseRevision: config.baseRevision, attemptKey: config.attemptKey, ownedPaths: config.ownedPaths, readOnly: false, ownWholeBase: config.ownWholeBase, excludedRoots: config.ownWholeBase ? [dirname(dbPath)] : [] }, content);
 		manifest = staged.manifest; files = staged.files; changes = staged.changes;
 		if (config.kind === "operational" && config.checkpointPath) checkpoint = observeCheckpoint(content, staged.changes, config.baseDir, config.checkpointPath);
 	}
@@ -131,7 +146,7 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig): RuntimeSettlem
 		// bytes stay in the content store either way, and an empty attempt is diagnosed from its retained capture stream.
 		manifest: candidate ? manifest : null,
 	});
-	const evidence: RuntimeSettlementEvidence = { schemaVersion: 1, resultContract: "runtime-v1", attemptKey: config.attemptKey, outcome, candidate, observation, answer, stagedFiles: files.length, diagnostics };
+	const evidence: RuntimeSettlementEvidence = { schemaVersion: 1, resultContract: "runtime-v1", attemptKey: config.attemptKey, outcome, candidate, observation, answer, stagedFiles: files.length, diagnostics, ...(config.vmProof ? { vmProof: config.vmProof } : {}) };
 	publishEvidence(config.evidencePath, evidence);
 	return evidence;
 }
@@ -167,7 +182,13 @@ function publishEvidence(evidencePath: string, evidence: RuntimeSettlementEviden
 function main(): void {
 	const configPath = process.env.PI_RUNTIME_SETTLE_CONFIG;
 	if (!configPath) throw new Error("PI_RUNTIME_SETTLE_CONFIG is required");
-	const evidence = settleRuntimeWorker(parseRuntimeSettleConfig(JSON.parse(readFileSync(resolve(configPath), "utf8"))));
+	const config = parseRuntimeSettleConfig(JSON.parse(readFileSync(resolve(configPath), "utf8")));
+	const evidence = settleRuntimeWorker(config, (audit, snapshotDigest) => {
+		// The launcher consumes this private channel, never the truncated stderr rendering.
+		if (config.kind === "coding" && !config.ownWholeBase && [...audit.violations, ...audit.errors].some(item => item.path.split("/").includes("__pycache__"))) {
+			process.stdout.write(JSON.stringify({ action: "cache_rejected", attemptKey: config.attemptKey, snapshotDigest, audit }) + "\n");
+		}
+	});
 	process.stdout.write(JSON.stringify({ action: "runtime_settled", attemptKey: evidence.attemptKey, outcome: evidence.outcome.kind, candidate: evidence.candidate?.kind ?? null, captureStatus: evidence.observation.captureStatus }) + "\n");
 }
 

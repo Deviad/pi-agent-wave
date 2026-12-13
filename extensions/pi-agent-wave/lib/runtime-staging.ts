@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, copyFileSync, existsSync, lstatSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { makeScratchDir } from "./agent-paths.mjs";
-import { DEFAULT_IGNORED_PATHS, auditAgentFsChanges, agentFsAuditErrorMessage } from "./agentfs-sandbox.ts";
+import { type AgentFsAudit, DEFAULT_IGNORED_PATHS, auditAgentFsChanges, agentFsAuditErrorMessage, ownedRelativePaths } from "./agentfs-sandbox.ts";
 import { RuntimeContentStore } from "./runtime-content.ts";
 import { canonical, parseRuntimeContent, type RuntimeContent } from "./runtime-results.ts";
 
@@ -32,7 +32,46 @@ export function parseRuntimeStagingManifest(value: unknown): RuntimeStagingManif
 	return { version: 1, attemptKey: text(value.attemptKey), workspace: text(value.workspace), baseRevision: text(value.baseRevision), snapshotDigest: value.snapshotDigest, ownedPaths: value.ownedPaths.map(text), changes, readOnly: value.readOnly };
 }
 
+type VmBase = Pick<RuntimeStagingInput, "baseDir" | "baseRevision" | "attemptKey" | "ownedPaths">;
+
+/** Retain the verified stopped delta without reading any guest-named file from the checkout. */
+export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeContentStore) {
+	const workspace = realpathSync(input.baseDir);
+	const roots = ownedRelativePaths(workspace, input.ownedPaths.map(path => resolve(workspace, path)), "VM ownership", false);
+	if (roots.errors.length || !object(delta) || delta.attemptKey !== input.attemptKey || delta.baseRevision !== input.baseRevision ||
+		JSON.stringify(delta.ownedPaths) !== JSON.stringify(roots.relative) || !object(delta.edits)) throw new Error("VM snapshot binding mismatch");
+	const entries = Object.entries(delta.edits).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+	if (!entries.length || entries.length > 128) throw new Error("invalid VM edit count");
+	const names = new Map<string, string>();
+	const filesSeen = new Set(entries.map(([path]) => path.toLowerCase()));
+	const validated = entries.map(([path, value]) => {
+		if (path.length > 256 || !roots.relative.some(root => path === root || path.startsWith(`${root}/`)) ||
+			/\.py[co]$/i.test(path) || typeof value !== "string") throw new Error("invalid or unowned VM edit");
+		const binary = value.startsWith("\0");
+		const bytes = binary ? Buffer.from(value.slice(1), "base64") : Buffer.from(value);
+		if (bytes.length > 4 * 1024 * 1024 || (binary ? bytes.toString("base64") !== value.slice(1) : value.includes("\0") || bytes.toString() !== value)) {
+			throw new Error("invalid VM edit encoding or size");
+		}
+		let prefix = "";
+		for (const part of path.split("/")) {
+			if (!/^[a-zA-Z0-9_.-]+$/.test(part) || [".", "..", ".git", "__pycache__"].includes(part.toLowerCase())) throw new Error("invalid VM path");
+			prefix = prefix ? `${prefix}/${part}` : part;
+			const key = prefix.toLowerCase();
+			if ((names.has(key) && names.get(key) !== prefix) || (prefix !== path && filesSeen.has(key))) throw new Error("ambiguous VM path");
+			names.set(key, prefix);
+		}
+		if (input.baseRevision === "vm-create-only" && existsSync(join(workspace, path))) throw new Error("VM destination exists");
+		return { path, bytes };
+	});
+	const changes = validated.map(({ path, bytes }) => ({ path, after: content.retain(bytes), mode: 0o644 }));
+	const snapshotDigest = createHash("sha256").update(canonical(delta)).digest("hex");
+	const manifest = content.retain(Buffer.from(canonical({ version: 1, workspace, attemptKey: input.attemptKey,
+		baseRevision: input.baseRevision, ownedPaths: roots.relative, snapshotDigest, changes, readOnly: false })));
+	return { manifest, files: changes.map(change => change.after), changes };
+}
+
 export interface RuntimeStagingInput {
+	readonly onRejectedAudit?: (audit: AgentFsAudit, snapshotDigest: string) => void;
 	readonly agentFsExecutable: string;
 	readonly snapshotPath: string;
 	readonly baseDir: string;
@@ -78,6 +117,7 @@ export function stageRuntimeAgentFs(input: RuntimeStagingInput, content: Runtime
 			.filter((path) => path && !path.startsWith("..") && !isAbsolute(path));
 		const staged = (path: string): boolean => !ownWholeBase || !(path.split("/").includes(".git") || excluded.some((root) => path === root || path.startsWith(`${root}/`)));
 		const errors = input.readOnly ? audit.errors.filter((error) => error.kind !== "audit_error") : audit.errors;
+		if (!input.readOnly && (errors.length || audit.violations.length)) input.onRejectedAudit?.(audit, before);
 		if (errors.length) throw new Error(agentFsAuditErrorMessage(errors));
 		if (!input.readOnly && audit.violations.length) throw new Error(`AgentFS contains unowned changes: ${audit.violations.map((item) => item.path).join(", ")}`);
 		const files: RuntimeContent[] = [];

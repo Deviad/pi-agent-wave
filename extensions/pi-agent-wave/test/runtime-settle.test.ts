@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RuntimeIntegration } from "../lib/runtime-integration.ts";
 import { GraphStore } from "../store.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { parseRuntimeSettleConfig, settleRuntimeWorker } from "../scripts/runtime-settle.ts";
@@ -127,8 +128,26 @@ test("coding settlement stages audited AgentFS changes and acceptance requires t
 		assert.equal(applied.state, "applied");
 		assert.equal(readFileSync(join(base, "note.txt"), "utf8"), "after");
 		assert.deepEqual(store.applyRuntimeIntegration(identity.attemptKey, evidence.observation.manifest!), applied);
+		const projected = (id: string) => {
+			const journal = new RuntimeIntegration(store.dbPath);
+			try { return journal.acceptedVmFiles(id, base); } finally { journal.close(); }
+		};
+		assert.deepEqual(projected(run.runId), []);
 		const decided = store.decideRuntimeCandidate({ attemptKey: identity.attemptKey, decision: "accepted", reason: "checks passed and review approved", payload: { slices: [{ id: "s1", name: "s1", task: "Implement", ownedPaths: ["note.txt"] }] } });
 		assert.equal(decided.attempt.decision?.integrationId, applied.id);
+		assert.deepEqual(projected("another-run"), []);
+		const files = projected(run.runId);
+		assert.deepEqual(files, [{ revision: baseRevision, path: "note.txt", text: "after" }]);
+		const read = () => execFileSync("python3", ["-I", "-B", "-c", `import sys,json,pathlib
+sys.path.insert(0,sys.argv[1])
+from vm_snapshot import snapshot
+print(json.dumps(snapshot(pathlib.Path.cwd(),sys.argv[2],clean=True,applied=json.load(sys.stdin))))`, join(import.meta.dirname, "../scripts"), baseRevision], { cwd: base, input: JSON.stringify(files), encoding: "utf8", stdio: "pipe" });
+		assert.deepEqual(JSON.parse(read()), { "note.txt": "after" });
+		writeFileSync(join(base, "extra"), "not accepted");
+		assert.throws(read, /clean repository/);
+		rmSync(join(base, "extra"));
+		writeFileSync(join(base, "note.txt"), "other");
+		assert.throws(read, /clean repository/);
 		assert.equal(store.getOperation(operation.id).status, "completed");
 	} finally { for (const store of stores) store.close(); rmSync(root, { recursive: true, force: true }); }
 });

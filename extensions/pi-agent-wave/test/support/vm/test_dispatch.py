@@ -1,0 +1,441 @@
+"""Run with WAVE_TEST_IMAGE_DIR. Real ACPX, VM, collector; no live provider."""
+from contextlib import nullcontext
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[3] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import delegate_core as core
+
+
+class MandatoryVM(unittest.TestCase):
+    def test_vm_credentials_match_stream_requirements(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            (root / '.codex').mkdir()
+            (root / '.codex/auth.json').write_text('{"OPENAI_API_KEY":"synthetic"}')
+            (root / '.claude').mkdir()
+            (root / '.claude/.credentials.json').write_text('{}')
+            for agent in ('codex', 'claude'):
+                with self.assertRaises(core.DelegateError):
+                    core.preflight_agent_credentials(agent, '', 'fixture', root)
+
+    def test_pi_claude_subscription(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            agent = root / 'custom'
+            agent.mkdir()
+            os.environ['PI_CODING_AGENT_DIR'] = str(agent)
+            os.environ['ANTHROPIC_API_KEY'] = 'not-a-subscription'
+            store = agent / 'auth.json'
+            token = 'sk-ant-oat01-' + 'x' * 50
+            entry = dict(type='oauth', access=token, refresh='private-refresh', expires=1)
+            def save():
+                store.write_text(json.dumps({'claude-code': entry}))
+                store.chmod(0o600)
+            save()
+            model = 'claude-code/fixture'
+            self.assertEqual(core.preflight_agent_credentials('claude', 'claude-code', model, root), 'oauth')
+            calls = []
+            def refresh(argv, **kwargs):
+                calls.append(argv)
+                self.assertEqual(kwargs['env']['PI_CODING_AGENT_DIR'], str(agent.resolve()))
+                self.assertEqual(kwargs['env']['HOME'], '/dev/null')
+                self.assertEqual(kwargs['env']['PATH'], '/dev/null')
+                self.assertNotIn('ANTHROPIC_API_KEY', kwargs['env'])
+                entry.update(access=token + 'new', expires=9000000000000)
+                save()
+                return subprocess.CompletedProcess(argv, 0, '', '')
+            for name in ('expired', 'current'):
+                env, links = core.provider_runtime_environment(root / name, root, root, model, refresh)
+                snapshot = Path(links[0]['link'])
+                self.assertEqual(snapshot.read_text().strip(), token + 'new')
+                self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('private-refresh', str((env, links)))
+                self.assertNotIn(token, str((env, links)))
+            self.assertEqual(calls, [[core.NODE, '--experimental-strip-types', str(core.SCRIPT_DIR / 'claude-vm-oauth.mjs')]])
+            entry.update(expires=1)
+            save()
+            def failed(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 1, token, 'private-refresh')
+            with self.assertRaises(core.DelegateError) as caught:
+                core.provider_runtime_environment(root / 'failed', root, root, model, failed)
+            self.assertNotIn('private-refresh', str(caught.exception))
+            self.assertNotIn(token, str(caught.exception))
+            entry.update(type='api_key', key='not-a-subscription')
+            save()
+            os.environ['PI_CLAUDE_OAUTH_TOKEN_FILE'] = str(store)
+            with self.assertRaises(core.DelegateError):
+                core.preflight_agent_credentials('claude', 'claude-code', model, root)
+
+    def test_codex_minimal_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            (root / '.codex').mkdir()
+            source = root / '.codex/auth.json'
+            source.write_text(json.dumps({'tokens': {'access_token': 'synthetic', 'refresh_token': 'private'}}))
+            env, links = core.provider_runtime_environment(root / 'attempt', root / 'home', root, 'openai-codex/gpt-5.4')
+            copy = Path(env['CODEX_HOME']) / 'auth.json'
+            self.assertEqual(json.loads(copy.read_bytes()), {'tokens': {'access_token': 'synthetic'}})
+            self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn('INITIAL_AGENT_MODE', env)
+            self.assertEqual(len(links), 1)
+
+    def test_vm_never_inspects_host_mounts_or_downgrades_settlement(self):
+        resource = {'execution': 'acpx-vm', 'agentfs_home': 'unused'}
+        with patch.object(core, 'run', side_effect=AssertionError('unexpected host operation')):
+            self.assertEqual(core.release_agentfs_session(resource), [])
+            with self.assertRaisesRegex(core.DelegateError, 'missing VM request'):
+                core.settle_runtime_attempt(Path('.'), resource)
+
+    def test_refuse_before_runtime_or_credential_access(self):
+        from argparse import Namespace
+        with patch.dict(os.environ, {}, clear=True), patch.object(core, 'require_worker_runtime', side_effect=AssertionError('runtime reached')):
+            for value in (None, '', 'relative'):
+                args = Namespace(vm_images=value)
+                with self.assertRaisesRegex(core.DelegateError, 'PI_WAVE_VM_IMAGES'):
+                    core.command_start(args)
+                with self.assertRaisesRegex(core.DelegateError, 'PI_WAVE_VM_IMAGES'):
+                    core.prepare_acpx_attempt(Path('.'), args, {}, 'fixture', 'test', Path('task'), 'implement')
+
+
+class StoppedCollection(unittest.TestCase):
+    def test_snapshot_reads_are_bounded_and_never_resolve_host_paths(self):
+        import vm_broker as broker
+        spec = {'source': {'large': 'x' * 60000 + 'needle'}, 'owned': ['large'], 'readOnly': False}
+        final = {'answer': 'ok', 'program': 'pass'}
+        read = {'read': 'large', 'offset': 60000}
+        with patch.object(broker, 'ask', side_effect=[read, final]) as ask:
+            self.assertEqual(broker.proposal(spec, 'task'), final)
+            self.assertNotIn('needle', ask.call_args_list[0].args[1])
+            self.assertIn('needle', ask.call_args_list[1].args[1])
+        for replies in [[read, read], [{'read': __file__, 'offset': 0}], [{'read': 'large', 'offset': -1}],
+                        [{'read': 'large', 'offset': i} for i in range(9)]]:
+            with patch.object(broker, 'ask', side_effect=replies), self.assertRaises(ValueError):
+                broker.proposal(spec, 'task')
+
+    def test_probe_limits_and_evidence_boundary(self):
+        import vm_broker as broker
+        spec = {'source': {'screen.py': 'old'}, 'owned': [], 'readOnly': True}
+        probe = {'check': 'print(1)'}
+        answer = {'answer': 'checked', 'program': ''}
+        with patch.object(broker, 'ask', side_effect=[probe, answer]) as ask:
+            self.assertEqual(broker.proposal(spec, 'task', lambda _: {'status': 1, 'output': 'failed check'}), answer)
+            self.assertIn('failed check', ask.call_args_list[1].args[1])
+        with patch.object(broker, 'ask', return_value=probe), self.assertRaises(ValueError):
+            broker.proposal(spec, 'task', lambda _: {})
+        with patch.object(broker, 'ask', return_value=probe), self.assertRaises(ValueError):
+            broker.proposal(spec, 'task')
+        with self.assertRaises(ValueError):
+            broker.audit_check(spec, {'tree': {'screen.py': 'bmV3'}, 'status': 0, 'output': ''})
+
+    def test_executable_text_is_inert_and_not_deliverable(self):
+        import vm_broker as broker
+        import vm_dispatch as vm
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / 'tool'
+            tool.write_text('echo hello')
+            tool.chmod(0o755)
+            for args in [['init', '-q'], ['add', 'tool'], ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base']]:
+                subprocess.run(['git', *args], cwd=root, check=True)
+            revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+            protected = []
+            source = vm.snapshot(root, revision, clean=True, protected=protected)
+            self.assertEqual(protected, ['tool'])
+            tool.chmod(0o644)
+            with self.assertRaises(ValueError):
+                vm.snapshot(root, revision, clean=True, protected=[])
+            spec = {'attempt': 'one', 'revision': revision, 'policy': vm.POLICY, 'images': 'unused', 'source': source,
+                    'owned': ['tool'], 'readOnly': False, 'protected': protected}
+            tree = {'tool': 'bmV3'}
+            with self.assertRaisesRegex(ValueError, 'protected'):
+                broker.audit_check(spec, {'tree': tree, 'status': 0, 'output': ''})
+            path = root / 'vm.json'
+            request = dict(spec, kind='execute', command='fixture')
+            path.write_text(json.dumps(spec))
+            path.with_suffix('.execution').write_text(json.dumps(request))
+            vm.recover(path.with_suffix('.db'), request, lambda: tree, None)
+            with self.assertRaisesRegex(ValueError, 'protected'):
+                vm.collect({'vm_request': str(path), 'acpx_attempt_key': 'one', 'base_revision': revision, 'read_only': False})
+
+    def test_frozen_inputs(self):
+        from vm_dispatch import validate_inputs
+        self.assertEqual(validate_inputs({'sample': 'YWJj'}, False), {'sample': 'YWJj'})
+        for inputs in [{'../path': ''}, {'name': 'not base64'}, {'name': 'AAAA' * 90000}, []]:
+            with self.assertRaises(ValueError):
+                validate_inputs(inputs, False)
+        with self.assertRaises(ValueError):
+            validate_inputs({'sample': 'YWJj'}, True)
+
+    def test_clean_edit_needs_no_verifier_or_model(self):
+        import vm_dispatch as vm
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            spec = {'attempt': 'one', 'policy': vm.POLICY, 'revision': 'base', 'source': {'screen.py': 'old'},
+                    'owned': ['screen.py'], 'readOnly': False, 'images': 'not-needed'}
+            resource = {'vm_request': str(path), 'acpx_attempt_key': 'one', 'base_revision': 'base', 'read_only': False}
+            request = dict(spec, kind='execute', command='fixture', checks=[{'program': 'print(42)', 'status': 0, 'output': '42'}])
+            path.write_text(json.dumps(spec))
+            path.with_suffix('.execution').write_text(json.dumps(request))
+            vm.recover(path.with_suffix('.db'), request, lambda: {'screen.py': 'bmV3'}, None)
+            with patch.object(vm, 'prepare', side_effect=AssertionError('unexpected boot')):
+                excluded, delta = vm.collect(resource)
+                self.assertEqual(excluded, [])
+                import hashlib
+                self.assertEqual(resource['vm_checks'], [{'status': 0, 'programSha256': hashlib.sha256(b'print(42)').hexdigest(),
+                                                           'outputSha256': hashlib.sha256(b'42').hexdigest()}])
+                self.assertEqual(delta['edits'], {'screen.py': 'new'})
+                self.assertEqual(vm.collect(resource), (excluded, delta))
+                resource['base_revision'] = 'another'
+                with self.assertRaisesRegex(ValueError, 'binding'):
+                    vm.collect(resource)
+
+
+@unittest.skipUnless(os.environ.get('WAVE_TEST_IMAGE_DIR'), 'requires verified images')
+class Dispatch(unittest.TestCase):
+    def test_collection(self):
+        self.run_attempt(False)
+
+    def test_review(self):
+        self.run_attempt(True)
+
+    @unittest.skipUnless(os.environ.get('WAVE_TEST_RUNTIME_DIR'), 'requires pinned Linux Node')
+    def test_interactive_node(self):
+        import vm_broker as broker
+        from vm.transfer import NODE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('Image', 'noble-server-cloudimg-arm64-root.tar.xz'):
+                (root / name).symlink_to(Path(os.environ['WAVE_TEST_IMAGE_DIR']) / name)
+            (root / 'node').symlink_to(Path(os.environ['WAVE_TEST_RUNTIME_DIR']) / 'node')
+            spec = {'source': {'script.js': 'console.log("node-check")'}, 'owned': [], 'readOnly': True,
+                    'images': str(root), 'node': NODE, 'inputs': {'sample': 'YWJj'}, 'attempt': 'trial'}
+            import base64, zipfile
+            wheel = root / 'sample-1-py3-none-any.whl'
+            with zipfile.ZipFile(wheel, 'w', zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('sample/__init__.py', 'value = 42')
+                archive.writestr('sample-1.dist-info/WHEEL', 'Root-Is-Purelib: true\nTag: py3-none-any\n')
+            spec['inputs'][wheel.name] = base64.b64encode(wheel.read_bytes()).decode()
+            spec['source']['asset'] = '\0' + base64.b64encode(b'\xff\0' * 150000).decode()
+            program = '''import subprocess, os, sample
+assert sample.value == 42 and not os.access(sample.__file__, os.W_OK)
+assert open('asset','rb').read() == bytes([255,0]) * 150000
+assert not os.access('/inputs/sample', os.W_OK)
+assert open('/inputs/sample').read() == 'abc'
+subprocess.run(['/busybox', 'echo', 'shell-check'], check=True)
+subprocess.run(['/usr/bin/node', 'script.js'], check=True)
+print('WAVE_ERROR:' + 'x' * 100000)
+raise SystemExit(7)'''
+            with patch.object(broker, 'ask', side_effect=[{'check': program}, {'answer': 'checked', 'program': ''}]) as ask:
+                self.assertEqual(broker.execute(root / 'vm.json', spec, 'test'), 'checked')
+            payload = json.loads(ask.call_args_list[1].args[1])
+            self.assertEqual(payload['binaryAssets'], ['asset'])
+            self.assertNotIn('asset', payload['source'])
+            check = payload['checks'][0]
+            self.assertEqual(check['status'], 7)
+            self.assertEqual(len(check['output']), 4096)
+            self.assertIn('node-check', check['output'])
+            self.assertIn('shell-check', check['output'])
+            self.assertIn('checks', json.loads((root / 'vm.execution').read_bytes()))
+
+    def test_applied_review(self):
+        self.run_attempt(True, applied=True)
+
+    def test_home_create(self):
+        self.run_attempt(False, mode='home')
+
+    def test_operations_checkpoint(self):
+        self.run_attempt(False, mode='operations')
+
+    def test_claude_session(self):
+        self.run_attempt(True, model='claude-code/claude-sonnet-4-6')
+
+    def test_codex_session(self):
+        self.run_attempt(True, model='openai-codex/gpt-5.4')
+
+    @unittest.skipUnless(os.environ.get('WAVE_TEST_ONLINE_IMAGES'), 'requires explicit network opt-in')
+    def test_online_service_and_binary(self):
+        self.run_attempt(False, online=True)
+
+    def run_attempt(self, review, applied=False, mode='repository', model='offline/fixture', online=False):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            root = Path(tmp).resolve()
+            self.addCleanup(os.chdir, Path.cwd())
+            repo, private = root / 'repo', root / 'private'
+            repo.mkdir()
+            private.mkdir(mode=0o700)
+            os.chdir(repo)
+            (repo / 'screen.py').write_text('before')
+            (repo / 'module.py').write_text('x=1\n')
+            if not review:
+                for i in range(150):
+                    (repo / f'data{i}').write_text('x' * 1024)
+                (repo / 'large').write_text('y' * 262144)
+            for args in [['init', '-q'], ['add', '.'], ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base']]:
+                subprocess.run(['git', *args], check=True)
+            os.environ.update(HOME=str(root), DELEGATE_GRAPH_DB=str(root / 'graph.db'),
+                              PI_WAVE_VM_IMAGES=os.environ['WAVE_TEST_IMAGE_DIR'])
+            task = private / 'task'
+            task.write_text('edit fixture')
+            provider_id, model_id = model.split('/', 1)
+            args = core.build_parser().parse_args(['start', str(private), 'implementer', '--node', 'implement', '--model', model,
+                                                   '--access-mode', 'owned-write', '--owned-paths-json', '["screen.py"]'])
+            command = 'import sys; sys.dont_write_bytecode=False; import module, os; assert os.getuid()==65534 and len(open("large").read())==262144; open("screen.py","w").write("after")'
+            if not review:
+                (private / 'vm-inputs.json').write_text(json.dumps({'sample': 'YWJj'}))
+                command = "assert open('/inputs/sample').read() == 'abc'; " + command
+            node, role = 'implement', 'implementer'
+            answer = 'edited'
+            if applied:
+                node, role = 'review', 'reviewer'
+                revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+                files = [{'revision': revision, 'path': 'screen.py', 'text': 'after'},
+                         {'revision': revision, 'path': 'new.py', 'text': 'added'}]
+                for item in files:
+                    (repo / item['path']).write_text(item['text'])
+                (private / 'vm-applied.json').write_text(json.dumps(files))
+                args = core.build_parser().parse_args(['start', str(private), role, '--node', node, '--model', model,
+                    '--access-mode', 'read-only', '--owned-paths-json', '[]'])
+                command = ''
+                answer = 'Static inspection only\nVERDICT: PASS'
+            elif review:
+                node, role = 'review', 'reviewer'
+                revision = 'a' * 64
+                task.write_text(f'screen.py frozen evidence\nREVISION: {revision}\n')
+                args = core.build_parser().parse_args(['start', str(private), role, '--node', node, '--model', model,
+                    '--access-mode', 'read-only', '--owned-paths-json', '[]', '--no-terminal', '--vm-review-revision', revision])
+                command = ''
+                answer = f'Static inspection only\nREVISION: {revision}\nVERDICT: PASS'
+                os.chdir(private)
+            if mode != 'repository':
+                task.write_text('create report without reading screen.py')
+                command = "import os; assert not os.listdir('.'); open('report','w').write('{\"jobsSaved\":3}')"
+                options = ['--workspace-mode', 'home']
+                if mode == 'operations':
+                    node, role = 'source_search', 'searcher'
+                    producer = "import http.server, pathlib, sys; pathlib.Path('snapshot').write_bytes(b'data'); http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()"
+                    service = dict(name='feed', description='Synthetic snapshot', executable=sys.executable,
+                                   args=['-I', '-c', producer, '{port}'], readyTimeoutSeconds=5,
+                                   env={'WAVE_SNAPSHOT_URL': 'http://127.0.0.1:{port}/snapshot'})
+                    command = "assert open('/inputs/service-feed').read() == 'data'; " + command
+                    options = ['--vm-operations', '--host-services-json', json.dumps([service]), '--command-json',
+                               json.dumps(dict(executable='python3', args=['-c', command], cwd=str(repo), checkpoint='report'))]
+                    command = ''
+                    answer = 'Observed report.\nVERDICT: DONE'
+                args = core.build_parser().parse_args(['start', str(private), role, '--node', node, '--model', model,
+                    '--access-mode', 'owned-write', '--owned-paths-json', '["report"]', *options])
+            if online:
+                server = '''import http.server,sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        assert self.path == '/exchange'
+        assert self.rfile.read(int(self.headers['Content-Length'])) == b'question'
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'fixture-response')
+http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()'''
+                service = dict(name='talk', description='Synthetic interactive service', executable=sys.executable,
+                               args=['-I', '-c', server, '{port}'], readyTimeoutSeconds=5,
+                               env={'WAVE_RPC_URL': 'http://127.0.0.1:{port}/exchange'})
+                args.host_services_json = json.dumps([service])
+                args.vm_nat = True
+                args.vm_dns = '1.1.1.1'
+                command = 'import socket; assert socket.getaddrinfo("pypi.org",443); open("screen.py","wb").write(bytes([255,0]))'
+            text = json.dumps({'answer': answer, 'program': command})
+            event = {'type': 'message_end', 'message': {'role': 'assistant', 'provider': provider_id, 'model': model_id,
+                     'stopReason': 'stop', 'content': [{'type': 'text', 'text': text}]}}
+            trap = root / 'agentfs'
+            trap.write_text('#!/bin/sh\ntouch "$HOME/agentfs-invoked"\nexit 88\n')
+            trap.chmod(0o700)
+            fake = root / 'pi'
+            provider = '#!/bin/sh\nset -eu\ncase " $* " in *" --no-tools "*) :;; *) exit 1;; esac\n'
+            if online:
+                query = json.loads(json.dumps(event))
+                query['message']['content'][0]['text'] = json.dumps({'service': 'talk', 'message': 'question'})
+                provider += ('if ! grep -q fixture-response; then\ncat <<\'EOF\'\n' + json.dumps(query) + '\nEOF\nexit 0\nfi\n')
+            elif applied:
+                program = "assert open('screen.py').read() == 'after'; print('observed-working-copy')"
+                probe = json.loads(json.dumps(event))
+                probe['message']['content'][0]['text'] = json.dumps({'check': program})
+                provider += ('if ! grep -q \'"output": "observed-working-copy\'; then\ncat <<\'EOF\'\n'
+                             + json.dumps(probe) + '\nEOF\nexit 0\nfi\n')
+            else:
+                provider += 'grep -q screen.py\n'
+            fake.write_text(provider + 'cat <<\'EOF\'\n' + json.dumps(event) + '\nEOF\n')
+            fake.chmod(0o700)
+            os.environ['PATH'] = str(root) + os.pathsep + os.environ['PATH']
+            credentials = {}
+            if provider_id != 'offline':
+                credentials = {'CODEX_HOME': str(root)}
+                required = 'CLAUDE_CODE_OAUTH_TOKEN' if provider_id == 'claude-code' else 'CODEX_HOME'
+                fake.write_text('#!/bin/sh\nset -eu\ntest -n "$' + required + '"\ntest "$3" = "' + model + '"\ncat <<\'EOF\'\n' + json.dumps(event) + '\nEOF\n')
+            if provider_id == 'claude-code':
+                os.environ['PI_CODING_AGENT_DIR'] = str(root)
+                store = root / 'auth.json'
+                store.write_text(json.dumps({'claude-code': dict(type='oauth', access='sk-ant-oat' + 'x' * 40, expires=9000000000000)}))
+                store.chmod(0o600)
+            provider_env = nullcontext() if provider_id == 'claude-code' else patch.object(core, 'provider_runtime_environment', return_value=(credentials, []))
+            with patch.object(core, 'ACTIVE_TRANSPORT', 'headless'), provider_env:
+                resource, environment = core.prepare_acpx_attempt(private, args, {'run_label': uuid.uuid4().hex}, 'fixture', model, task, node)
+            if provider_id != 'offline':
+                request = Path(resource['vm_request'])
+                request.write_text(json.dumps(dict(json.loads(request.read_bytes()), providerNode=str(fake))))
+            if applied:
+                self.assertEqual(json.loads(Path(resource['vm_request']).read_bytes())['source'],
+                                 {'screen.py': 'after', 'new.py': 'added', 'module.py': 'x=1\n'})
+            elif review:
+                self.assertEqual(json.loads(Path(resource['vm_request']).read_bytes())['source'], {})
+                self.assertTrue(json.loads(Path(resource['worker_config']).read_bytes())['noTerminal'])
+            core.ACTIVE_TRANSPORT = 'headless'
+            resource.update(model=model, run_dir=str(private), agent='fixture', role=role, node=node, tab=None, pane=None, worker_pid=None)
+            self.assertEqual(resource['execution'], 'acpx-vm')
+            self.assertEqual(Path(resource['agentfs_db_path']), Path(resource['vm_request']).with_suffix('.db'))
+            self.assertNotIn('agentfs run', Path(core.first_launcher(resource)).read_text())
+            result = subprocess.run([core.first_launcher(resource)], env=environment, timeout=160, check=False)
+            self.assertEqual(result.returncode, 0, Path(resource['worker_config']).read_text())
+            # Start collection in a fresh interpreter, without the proposal provider.
+            fake.write_text('#!/bin/sh\nexit 99\n')
+            output = private / 'collected.json'
+            subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--collect', str(output)],
+                           input=json.dumps(resource).encode(), timeout=180, check=True)
+            evidence = json.loads(output.read_bytes())
+            record = json.loads(Path(evidence['settlementEvidencePath']).read_bytes())
+            self.assertEqual(evidence['postSettlementFailures'], [])
+            if mode != 'repository':
+                self.assertEqual(record['stagedFiles'], 1)
+                self.assertEqual(record['candidate']['kind'], 'coding' if mode == 'home' else 'operational')
+                if mode == 'operations':
+                    self.assertEqual(record['candidate']['checkpoint']['jobsSaved'], 3)
+                self.assertFalse((repo / 'report').exists())
+            elif review:
+                self.assertEqual(record['candidate']['kind'], 'research')
+                self.assertEqual(record['stagedFiles'], 0)
+                self.assertEqual([c['status'] for c in json.loads(record['vmProof'])['checks']], [0] if applied else [])
+            else:
+                if online:
+                    self.assertFalse((Path(resource['host_services_root']) / 'running.json').exists())
+                    self.assertEqual(json.loads(record['vmProof'])['excluded'], [])
+                else:
+                    self.assertEqual(json.loads(record['vmProof'])['excluded'][0]['source'], 'module.py')
+                self.assertEqual(record['stagedFiles'], 1)
+                self.assertEqual(record['candidate']['kind'], 'coding')
+            self.assertEqual((repo / 'screen.py').read_text(), 'after' if applied else 'before')
+            self.assertFalse((repo / '__pycache__').exists())
+            self.assertFalse((root / 'agentfs-invoked').exists())
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--collect']:
+        core.ACTIVE_TRANSPORT = 'headless'
+        destination = Path(sys.argv[2])
+        destination.write_text(json.dumps(core.settle_runtime_attempt(destination.parent, json.load(sys.stdin))))
+    else:
+        unittest.main()

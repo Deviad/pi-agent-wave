@@ -1,6 +1,7 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -42,7 +43,7 @@ interface Harness {
  * The extension with a session identity of its own. `session` omitted is a supervisor that never
  * registered an identity, which is how the same run behaves with automatic collection absent.
  */
-async function harness(dir: string, session: string | null): Promise<Harness> {
+async function harness(dir: string, session: string | null, offline = false): Promise<Harness> {
 	process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
 	process.env.DELEGATE_GRAPH_DB = join(dir, "graph.db");
 	delete process.env.HERDR_ENV;
@@ -73,6 +74,7 @@ async function harness(dir: string, session: string | null): Promise<Harness> {
 			if (event === "before_agent_start") turnStarts.push(handler as (event: { type: string; prompt: string }) => void);
 		},
 		exec: async (command: string, args: string[]) => {
+			if (offline) throw new Error("offline: no external launches");
 			const result = spawnSync(command, args, { encoding: "utf8" });
 			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 		},
@@ -99,12 +101,11 @@ async function harness(dir: string, session: string | null): Promise<Harness> {
  * The planning operation as a registered attempt whose launcher is already gone and whose diagnostics were
  * retained: the shape a supervisor sees when a worker died without producing a candidate.
  */
-async function deadAttempt(dir: string, session: string | null): Promise<{ harness: Harness; runId: string; operationId: string; attemptKey: string }> {
+async function deadAttempt(dir: string, session: string | null, privateRunDir = join(dir, "run-private")): Promise<{ harness: Harness; runId: string; operationId: string; attemptKey: string }> {
 	const loaded = await harness(dir, session);
 	const init = parsed(await loaded.tool.execute("init", { op: "init", story: "auto-collect-e2e", graph: "build", task: "Plan the wave" }, undefined, () => {}, loaded.context));
 	if (init.error) throw new Error(`init failed: ${init.error}`);
 	const operation = init.next.operations[0];
-	const privateRunDir = join(dir, "run-private");
 	const attemptDir = join(privateRunDir, "acpx", "dg-dead-thinker");
 	mkdirSync(attemptDir, { recursive: true });
 	writeFileSync(join(privateRunDir, `failure-${operation.id}.json`), `${JSON.stringify({ schemaVersion: 1, terminalKind: "failed", processExitCode: 1 })}\n`, { mode: 0o600 });
@@ -115,6 +116,7 @@ async function deadAttempt(dir: string, session: string | null): Promise<{ harne
 	const identity = createHeadlessAcpxAttemptIdentity({ runId: init.state.runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel, agent: selectAcpAgent(selectedModel) });
 	const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 	try {
+		if (session === "auto-replace") store.claimDispatch(init.state.runId, operation.id, 0, 0, [], true);
 		const agentId = store.registerAgent({ runId: init.state.runId, name: "dg-dead-thinker", node: "thinker_plan", role: "thinker", transport: "headless", policyDigest: init.next.policy.digest, selectedModel, modelAttempt: 0, currentTask: operation.task, acpAgent: identity.agent, acpxRecordId: "dg-dead-session", acpxSessionId: "dg-dead-session", acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: "dg-dead-session", agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript });
 		store.beginRuntimeAttempt({ identity, sessionId: "dg-dead-session", requestId: null, policyDigest: init.next.policy.digest, agentId });
 		// The worker died a while ago: the launch grace is real time, and a test may not spend a minute on it.
@@ -135,6 +137,119 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<bo
 }
 
 describe("automatic collection, end to end", () => {
+	test("automatic replacement is owner-bound, delayed, restart-safe and claimed once", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "wave-replace-")); dirs.push(dir);
+		const saved = { ...process.env };
+		try {
+			const run = await deadAttempt(dir, "auto-replace");
+			run.harness.shutdown();
+			const dbPath = join(dir, "graph.db");
+			const { runId, operationId, attemptKey } = run;
+			let now = Date.now();
+			const options = { dbPath, now: () => new Date(now), random: () => 0.5 };
+			const first = new GraphStore(options);
+			try {
+				first.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", error: "worker timeout", exitCode: null } });
+				assert.throws(() => first.retryRuntimeAttempt({ runId, operationId }, { session: "wrong", attemptKey }));
+				const result = first.retryRuntimeAttempt({ runId, operationId }, { session: "auto-replace", attemptKey });
+				assert.ok(result.retry);
+				assert.deepEqual(first.authorizedReplacements(runId, "auto-replace"), []);
+				now = Date.parse(result.retry.notBefore);
+			} finally { first.close(); }
+			const resumed = new GraphStore(options);
+			try {
+				assert.deepEqual(resumed.authorizedReplacements(runId, "other"), []);
+				assert.deepEqual(resumed.authorizedReplacements(runId, "auto-replace"), [operationId]);
+				assert.deepEqual(resumed.pendingCollectionNotifications([runId]), []);
+				resumed.claimDispatch(runId, operationId, 0, 1, [], true);
+				assert.deepEqual(resumed.authorizedReplacements(runId, "auto-replace"), []);
+				assert.throws(() => resumed.claimDispatch(runId, operationId, 0, 1, [], true), /already claimed/);
+			} finally { resumed.close(); }
+		} finally { process.env = saved; }
+	});
+	for (const [clean, error, expected, link] of [
+		[true, "HTTP 429", true], [false, "HTTP 429", false],
+		[true, "worker timeout", false, "attempt"], [true, "HTTP 503", false, "evidence"],
+		[true, "ACPX session ensure failed after 2 attempt(s): HTTP 429", false],
+		[true, "invalid config at line 500", false],
+	] as const) test(`collector replacement after bound cleanup: ${clean}, ${error}`, async () => {
+		const dir = mkdtempSync(join(tmpdir(), "wave-retry-")); dirs.push(dir);
+		const saved = { ...process.env };
+		try {
+			const run = await deadAttempt(dir, "auto-replace");
+			run.harness.shutdown();
+			const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+			try {
+				const { runId, attemptKey } = run;
+				const outcome = { kind: "failed" as const, exitCode: 1, error };
+				store.settleRuntimeAttempt({ attemptKey, outcome });
+				const bytes = JSON.stringify({ resultContract: "runtime-v1", attemptKey, outcome });
+				store.retainRunEvidence(runId, "runtime-settlement-dg-dead-thinker.json", bytes);
+				store.retainRunEvidence(runId, "cleanup-dg-dead-thinker.json", JSON.stringify({ schemaVersion: 1, agent: "dg-dead-thinker", sessionClosureEvidence: "close-proved",
+					attemptKey, settlementSha256: createHash("sha256").update(bytes).digest("hex"),
+					tabAbsent: true, paneAbsent: true, agentAbsent: true, queueOwnerAbsent: true, acpxSessionFilesAbsent: true, agentFsMountAbsent: true,
+					agentFsServerAbsent: true, agentFsDatabaseAbsent: true, agentFsHomeAbsent: true, providerLinksAbsent: true, reportRepairChildAbsent: true,
+					attemptDirectoryAbsent: true, ownedProcessesAbsent: clean, sessionClosed: true }));
+				rmSync(join(dir, "run-private"), { recursive: true });
+				if (link === "attempt") {
+					const parent = join(dir, "run-private", "acpx");
+					mkdirSync(parent, { recursive: true });
+					symlinkSync("missing", join(parent, "dg-dead-thinker"));
+				}
+				if (link === "evidence") {
+					const { renameSync } = await import("node:fs");
+					renameSync(join(dir, "evidence", runId), join(dir, "moved"));
+					symlinkSync(join(dir, "moved"), join(dir, "evidence", runId));
+				}
+				const resumed = await harness(dir, "auto-replace", true);
+				resumed.startSession("auto-replace");
+				assert.ok(await waitFor(() => !!store.runtimeAttempt(attemptKey).supersededAt || resumed.messages.length > 0));
+				assert.equal(!!store.runtimeAttempt(attemptKey).supersededAt, expected);
+				assert.equal(resumed.messages.length, expected ? 0 : 1);
+				resumed.shutdown();
+			} finally { store.close(); }
+		} finally { process.env = saved; }
+	});
+	for (const scenario of ["complete", "wrong-attempt", "incomplete-cleanup", "duplicate", "stale-cleanup", "altered-record"]) test(`expired collection on restart: ${scenario}`, async () => {
+		const dir = mkdtempSync(join(tmpdir(), "wave-restart-")); dirs.push(dir);
+		const saved = { ...process.env };
+		try {
+			const privateDir = join(dir, "runs", "delegate-graph-herdr-restart");
+			const run = await deadAttempt(dir, "restart", privateDir);
+			run.harness.shutdown();
+			const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+			try {
+				store.observeCollectionCandidate(run.attemptKey);
+				for (let i = 0; i < 5; i++) store.countCollectionAttempt(run.attemptKey);
+				const evidence = JSON.stringify({ resultContract: "runtime-v1", attemptKey: scenario === "wrong-attempt" ? "other" : run.attemptKey,
+					outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer: store.retainRuntimeContent(Buffer.from("recovered plan")), sources: [] } });
+				writeFileSync(join(privateDir, "runtime-settlement-dg-dead-thinker.json"), evidence, { mode: 0o600 });
+				if (scenario === "duplicate") writeFileSync(join(privateDir, "runtime-settlement-other.json"), evidence);
+				rmSync(join(privateDir, "acpx"), { recursive: true });
+				const capture = "runtime-capture-dg-dead-thinker.ndjson";
+				writeFileSync(join(privateDir, capture), "{}\n", { mode: 0o600 });
+				writeFileSync(join(privateDir, "cleanup-dg-dead-thinker.json"), JSON.stringify({ schemaVersion: 1, agent: "dg-dead-thinker", sessionClosureEvidence: "close-proved",
+					attemptKey: scenario === "stale-cleanup" ? "previous" : run.attemptKey,
+					settlementSha256: createHash("sha256").update(scenario === "altered-record" ? evidence + "\n" : evidence).digest("hex"),
+					tabAbsent: true, paneAbsent: true, agentAbsent: true, queueOwnerAbsent: true, acpxSessionFilesAbsent: true, agentFsMountAbsent: true,
+					agentFsServerAbsent: true, agentFsDatabaseAbsent: true, agentFsHomeAbsent: true, providerLinksAbsent: true, reportRepairChildAbsent: true,
+					attemptDirectoryAbsent: true, ownedProcessesAbsent: scenario !== "incomplete-cleanup", sessionClosed: true }), { mode: 0o600 });
+				const resumed = await harness(dir, "restart");
+				resumed.startSession("restart");
+				assert.ok(await waitFor(() => resumed.messages.length > 0));
+				assert.equal(store.collectionState(run.attemptKey).attempts, 5);
+				if (scenario === "complete") {
+					assert.match(resumed.messages[0], /recovered plan/);
+					assert.equal(readFileSync(join(dir, "evidence", run.runId, capture), "utf8"), "{}\n");
+					assert.equal(store.collectionState(run.attemptKey).failedAt, null);
+					assert.equal(store.runtimeAttempt(run.attemptKey).decision, null);
+				} else {
+					assert.ok(store.collectionState(run.attemptKey).failedAt);
+					assert.equal(store.runtimeAttempt(run.attemptKey).outcome, null);
+				}
+			} finally { store.close(); }
+		} finally { process.env = saved; }
+	});
 	test("an idle supervisor is woken with no collect call, no status call and no view", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "auto-collect-e2e-")); dirs.push(dir);
 		const saved = { ...process.env };

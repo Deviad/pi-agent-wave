@@ -1,0 +1,83 @@
+"""Derive a delta only from a complete, authenticated, stopped guest inventory.
+
+The caller authenticates the inventory, enforces metadata and size limits and
+supplies the frozen baseline. Never open a path from the tree on this host.
+"""
+import base64
+import re
+from collections.abc import Callable, Mapping, Sequence
+from hashlib import sha256
+from pathlib import PurePosixPath
+
+POLICY = 'stopped-tree-v1'
+Verifier = Callable[[str, str, str, str], object]
+
+
+def valid(name: str) -> bool:
+    return (isinstance(name, str) and len(name) <= 256 and all(
+        re.fullmatch(r'[A-Za-z0-9_.-]+', part) and part.lower() not in ('.', '..', '.git')
+        for part in name.split('/')))
+
+
+def parents(names: set[str]) -> set[str]:
+    return {str(p) for name in names for p in PurePosixPath(name).parents if p != PurePosixPath('.')}
+
+
+def encode_file(data: bytes) -> str:
+    try:
+        text = data.decode()
+        if '\0' not in text:
+            return text
+    except UnicodeDecodeError:
+        pass
+    return '\0' + base64.b64encode(data).decode('ascii')
+
+
+def source_bytes(value: str) -> bytes:
+    return base64.b64decode(value[1:], validate=True) if value.startswith('\0') else value.encode()
+
+
+def check_paths(names: set[str]) -> None:
+    if not all(valid(name) for name in names) or len({name.lower() for name in names}) != len(names):
+        raise ValueError('unsafe or ambiguous path')
+
+
+def derive_delta(source: Mapping[str, str], owned: Sequence[str], tree: dict[str, str | None],
+                 verify: Verifier, *, protected: Sequence[str] = ()) -> dict[str, object]:
+    if not isinstance(tree, dict) or not owned or isinstance(owned, str):
+        raise ValueError('missing inventory or ownership')
+    roots = set(owned)
+    check_paths(set(source) | set(tree) | roots)
+    check_paths(parents(roots) | roots | set(tree))
+    files = {path: base64.b64decode(value, validate=True) for path, value in tree.items() if value is not None}
+    if not source.keys() <= files.keys() or parents(set(files)) != tree.keys() - files.keys():
+        raise ValueError('missing baseline entry or unexpected directories')
+    changed = {path for path, content in files.items() if path not in source or content != source_bytes(source[path])}
+    if changed.intersection(protected):
+        raise ValueError('protected asset changed')
+    caches = {str(PurePosixPath(name).parent / '__pycache__' / (PurePosixPath(name).stem + '.cpython-312.pyc')): name
+              for name in source if not source[name].startswith('\0') and name.endswith('.py') and name not in changed and '__pycache__' not in name.lower().split('/')}
+    edits: dict[str, str] = {}
+    pending: dict[str, str] = {}
+    for path in sorted(changed):
+        if '__pycache__' in path.lower().split('/') or path.lower().endswith(('.pyc', '.pyo')):
+            if path in source or path not in caches:
+                raise ValueError('unsupported cache change')
+            pending[path] = caches[path]
+        elif any(path == root or path.startswith(root + '/') for root in roots):
+            if len(files[path]) > 4 * 1024 * 1024:
+                raise ValueError('unsupported candidate bytes')
+            edits[path] = encode_file(files[path])
+        else:
+            raise ValueError('unowned change')
+    if not edits:
+        raise ValueError('missing owned edit')
+    excluded = []
+    for path, name in pending.items():
+        expected = {'path': path, 'sha256': sha256(files[path]).hexdigest(), 'source': name,
+                    'sourceSha256': sha256(source[name].encode()).hexdigest(), 'reason': 'exact-cpython-timestamp'}
+        payload = base64.b64encode(files[path]).decode('ascii')
+        if verify(name, source[name], path, payload) != expected:
+            raise ValueError('unverified cache')
+        excluded.append(expected)
+    return {'owned': edits, 'excluded': excluded}

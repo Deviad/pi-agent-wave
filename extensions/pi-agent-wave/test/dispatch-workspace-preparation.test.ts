@@ -15,10 +15,11 @@ const MODEL = "nosuchproviderxyz/preparation-fixture";
 function record(value: unknown): Record<string, unknown> { assert.ok(value && typeof value === "object" && !Array.isArray(value)); return value as Record<string, unknown>; }
 function parsed(value: unknown): Record<string, unknown> { const result = record(value); const content = result.content as { text: string }[]; return record(JSON.parse(content[0].text)); }
 
-async function fixture(parent?: string, expectPreparation = true, interruptedStart = false, session?: string) {
+async function fixture(parent?: string, requireApprovedRecipe = false, interruptedStart = false, session?: string) {
 	const fx = preparationFixture(parent);
 	const saved = { ...process.env };
 	process.env.PI_CODING_AGENT_DIR = fx.agentDir;
+	process.env.PI_WAVE_VM_IMAGES = fx.root;
 	process.env.DELEGATE_GRAPH_DB = join(fx.root, "graph.db");
 	writeFileSync(join(fx.agentDir, "model-routing.jsonc"), JSON.stringify({ default_tier: "tools", tiers: { tools: { models: [MODEL], thinking: "off", session: true } }, roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])) }));
 	writeFileSync(join(fx.agentDir, "models.json"), JSON.stringify({ providers: {} }));
@@ -28,17 +29,30 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 	const invocations: string[] = [];
 	let launchCount = 0;
 	let lastTask = "";
+	let vmInputs: unknown;
 	extension({
 		registerCommand() {}, registerTool(definition) { tool = definition; }, on() {}, sendUserMessage() {},
 		exec: async (executable: string, args: string[], options?: { cwd?: string }) => {
 			invocations.push(args.includes("start") ? "start" : args.includes("init") ? "init" : executable);
-			if (args.includes("init") && expectPreparation) assert.deepEqual(fx.events(), ["install", "baseline"], "actual install/loading/baseline precede launcher creation");
+			if (args.includes("init")) {
+				if (requireApprovedRecipe) assert.ok(existsSync(join(fx.agentDir, "workspace-preparation.jsonc")));
+				assert.deepEqual(fx.events(), [], "host recipes must not execute even when approved");
+			}
 			if (args.includes("start")) {
 				launchCount++;
+				if (args.includes("--vm-operations")) invocations.push("vm-operations");
+				if (args[args.indexOf("--workspace-mode") + 1] === "home") invocations.push("vm-home");
 				if (interruptedStart) return { code: -1, stdout: "", stderr: "launcher interrupted", killed: true };
 				const get = (name: string) => { const i = args.indexOf(name); assert.ok(i >= 0); return args[i + 1]; };
+				if (process.env.PI_WAVE_VM_IMAGES) assert.equal(get("--vm-images"), fx.root);
 				lastTask = readFileSync(get("--task-file"), "utf8");
-				if (lastTask.includes("REVISION:")) assert.equal(readFileSync(join(options!.cwd!, "example"), "utf8"), "A");
+				const manifest = join(args[args.indexOf("start") + 1], "vm-inputs.json");
+				if (existsSync(manifest)) vmInputs = JSON.parse(readFileSync(manifest, "utf8"));
+				if (lastTask.includes("REVISION:")) {
+					assert.equal(readFileSync(join(options!.cwd!, "example"), "utf8"), "A");
+					assert.ok(args.includes("--no-terminal"));
+					assert.ok(lastTask.includes(`REVISION: ${get("--vm-review-revision")}`));
+				}
 				const transport = get("--transport") === "herdr" ? "herdr" : "headless";
 				const agent = `fixture-${launchCount}`, tab = `fixture-tab-${launchCount}`, pane = `fixture-pane-${launchCount}`;
 				const identity = resolveAcpxPlan({ runId: get("--run-id"), operationId: get("--operation-id"), role: args[args.indexOf("start") + 2], selectedModel: get("--model"), modelAttempt: Number(get("--model-attempt")), transientAttempt: Number(get("--transient-attempt")), transport, herdrAgent: agent, herdrTabId: tab, herdrPaneId: pane });
@@ -76,7 +90,7 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 			return { runId: run.runId, operations: store.next(run.runId).operations.map((operation) => operation.id) };
 		} finally { store.close(); }
 	};
-	return { ...fx, execute, init, implementations, invocations, get launches() { return launchCount; }, get task() { return lastTask; }, cleanup() {
+	return { ...fx, execute, init, implementations, invocations, get launches() { return launchCount; }, get task() { return lastTask; }, get inputs() { return vmInputs; }, cleanup() {
 		// The collector's timer outlives the test otherwise and sweeps a fixture that no longer exists.
 		loaded.stopAutoCollector();
 		fx.cleanup();
@@ -84,6 +98,50 @@ async function fixture(parent?: string, expectPreparation = true, interruptedSta
 		Object.assign(process.env, saved);
 	} };
 }
+
+test("an elapsed owner grant starts exactly one VM replacement without host preparation", async () => {
+	const fx = await fixture(undefined, false, false, "owner");
+	try {
+		process.env.PI_AUTO_COLLECT_INTERVAL_MS = "250";
+		fx.approve();
+		const run = await fx.init("research");
+		const first = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
+		assert.equal(first.error, undefined, JSON.stringify(first));
+		const attemptKey = String(record(first.attempt).attemptKey);
+		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB, now: () => new Date(Date.now() - 60_000) });
+		try {
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", error: "worker timeout", exitCode: null } });
+			assert.ok(store.retryRuntimeAttempt(run, { session: "owner", attemptKey }).retry);
+			const deadline = Date.now() + 10_000;
+			while (!store.runtimeAttemptByOperation(run.operationId) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+			const replacement = store.runtimeAttemptByOperation(run.operationId);
+			assert.ok(replacement, JSON.stringify(fx.invocations));
+			assert.notEqual(replacement.attemptKey, attemptKey);
+			assert.deepEqual(fx.events(), []);
+			assert.equal(fx.launches, 2);
+			assert.deepEqual(store.authorizedReplacements(run.runId, "owner"), []);
+		} finally { store.close(); }
+	} finally { fx.cleanup(); }
+});
+
+test("VM receives only frozen input bytes, refusing oversized data before start", async () => {
+	const fx = await fixture();
+	try {
+		const path = join(fx.root, "original.bin");
+		writeFileSync(path, Buffer.from([0, 255]));
+		const inputs = [{ name: "sample", path }];
+		const first = await fx.init("build", { inputs });
+		writeFileSync(path, Buffer.alloc(256 * 1024 + 1));
+		const launch = await fx.execute({ op: "dispatch", ...first, transport: "headless" });
+		assert.equal(launch.error, undefined, JSON.stringify(launch));
+		assert.deepEqual(fx.inputs, { sample: "AP8=" });
+		assert.ok(!fx.task.includes(path));
+		const oversized = await fx.init("build", { inputs });
+		const refused = await fx.execute({ op: "dispatch", ...oversized, transport: "headless" });
+		assert.match(String(refused.error), /VM inputs exceed/);
+		assert.equal(fx.launches, 1);
+	} finally { fx.cleanup(); }
+});
 
 for (const autoDispatch of [true, false]) test(`research split launches each search once (autoDispatch=${autoDispatch})`, async () => {
 	const fx = await fixture(undefined, false, false, "owner");
@@ -114,11 +172,22 @@ for (const autoDispatch of [true, false]) test(`research split launches each sea
 	} finally { fx.cleanup(); }
 });
 
+test("VM refuses independent review that requires execution", async () => {
+	const fx = await fixture(undefined, false);
+	try {
+		writeFileSync(join(fx.workspace, "example"), "A");
+		const run = await fx.init("build", { reviewPaths: ["example"] });
+		const beforeDispatch = [...fx.invocations];
+		assert.match(String((await fx.execute({ op: "dispatch", ...run })).error), /evidenceOnly/);
+		assert.deepEqual(fx.invocations, beforeDispatch);
+	} finally { fx.cleanup(); }
+});
+
 test("compact review action rejects tampering and dispatches once against frozen material", async () => {
 	const fx = await fixture(undefined, false);
 	try {
 		writeFileSync(join(fx.workspace, "example"), "A");
-		const { runId } = await fx.init("build", { reviewPaths: ["example"] });
+		const { runId } = await fx.init("build", { reviewPaths: ["example"], evidenceOnly: true });
 		writeFileSync(join(fx.workspace, "example"), "B");
 		const next = await fx.execute({ op: "next", runId, compact: true });
 		assert.ok(Array.isArray(next.actions)); assert.equal(next.actions.length, 1);
@@ -128,41 +197,35 @@ test("compact review action rejects tampering and dispatches once against frozen
 		assert.equal(fx.launches, 0);
 		const result = await fx.execute(call); assert.equal(result.error, undefined, JSON.stringify(result));
 		assert.ok(fx.task.includes(`REVISION: ${action.revision}`));
+		assert.ok(fx.task.includes('"text":"A"'));
+		assert.ok(!fx.task.includes(fx.root));
 		assert.ok((await fx.execute(call)).error); assert.equal(fx.launches, 1);
 	} finally { fx.cleanup(); }
 });
 
 for (const transport of ["headless", "herdr"] as const) {
-	test(`dispatch prepares real npm workspace before ${transport} launch and reuses it for sibling workers`, async () => {
+	test(`${transport} sibling dispatch never installs dependencies on the host`, async () => {
 		const fx = await fixture();
 		try {
 			fx.approve(); const run = await fx.implementations();
 			for (const operationId of run.operations) {
 				const result = await fx.execute({ op: "dispatch", runId: run.runId, operationId, transport });
-				assert.equal(result.error, undefined, JSON.stringify(result));
-				assert.equal(record(result.preparation).status, "ready");
+				if (transport === "herdr") assert.match(String(result.error), /VM mode requires/);
+				else {
+					assert.equal(result.error, undefined, JSON.stringify(result));
+					assert.equal(result.preparation, null);
+				}
 			}
-			assert.deepEqual(fx.events(), ["install", "baseline"]);
-			assert.equal(fx.launches, 2);
-			const alternateDb = join(fx.root, "another-graph.db");
-			new GraphStore({ dbPath: alternateDb }).close();
-			await assert.rejects(fx.prepare({ dbPath: alternateDb, runId: "another-database-run" }), /active-workers/);
-			assert.match(fx.task, /Dependencies are host-prepared.*Report missing dependencies/s);
-			assert.equal(fx.invocations.indexOf("init") < fx.invocations.indexOf("start"), true);
-			const other = await fx.init();
-			const blocked = await fx.execute({ op: "dispatch", ...other, transport });
-			assert.equal(blocked.blocked, "preparation");
-			assert.equal(blocked.phase, "active-workers");
-			assert.equal(fx.launches, 2);
-			rmSync(join(fx.workspace, "node_modules"), { recursive: true });
-			const refresh = await fx.execute({ op: "dispatch", ...other, transport });
-			assert.equal(refresh.phase, "active-workers");
-			assert.deepEqual(fx.events(), ["install", "baseline"]);
+			assert.deepEqual(fx.events(), []);
+			assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
+			assert.equal(fx.launches, transport === "herdr" ? 0 : 2);
+			assert.doesNotMatch(fx.task, /Dependencies are host-prepared/);
+			if (transport === "headless") assert.ok(fx.invocations.indexOf("init") < fx.invocations.indexOf("start"));
 		} finally { fx.cleanup(); }
 	});
 }
 
-test("read-only dispatch and its approved retry reuse ready dependencies", async () => {
+test("read-only dispatch and its approved retry both bypass host dependencies", async () => {
 	const fx = await fixture();
 	try {
 		fx.approve(); const run = await fx.init();
@@ -178,32 +241,63 @@ test("read-only dispatch and its approved retry reuse ready dependencies", async
 		} finally { store.close(); }
 		const retried = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(retried.error, undefined, JSON.stringify(retried));
-		assert.equal(record(retried.preparation).reused, true);
+		assert.equal(retried.preparation, null);
 		assert.equal(fx.launches, 2);
-		assert.deepEqual(fx.events(), ["install", "baseline"]);
+		assert.deepEqual(fx.events(), []);
 	} finally { fx.cleanup(); }
 });
 
-test("unconfigured workspace preserves dispatch behaviour", async () => {
+test("VM mode skips host recipes and supplies no host evidence paths", async () => {
 	const fx = await fixture(undefined, false);
 	try {
-		rmSync(join(fx.agentDir, "workspace-preparation.jsonc"));
+		process.env.PI_WAVE_VM_IMAGES = fx.root;
 		const run = await fx.init();
 		const result = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(result.error, undefined, JSON.stringify(result));
-		assert.equal(record(result.preparation).status, "unconfigured");
+		assert.equal(fx.launches, 1);
+		assert.deepEqual(fx.events(), []);
+		assert.ok(!fx.task.includes(fx.root));
+	} finally { fx.cleanup(); }
+});
+
+test("VM mode refuses Herdr before host preparation or launcher creation", async () => {
+	const fx = await fixture(undefined, false);
+	try {
+		process.env.PI_WAVE_VM_IMAGES = fx.root;
+		const run = await fx.init();
+		const result = await fx.execute({ op: "dispatch", ...run, transport: "herdr" });
+		assert.match(String(result.error), /VM mode requires/);
+		delete process.env.PI_WAVE_VM_IMAGES;
+		const downgrade = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
+		assert.match(String(downgrade.error), /PI_WAVE_VM_IMAGES.*host execution is disabled/);
+		assert.equal(fx.launches, 0);
+		assert.deepEqual(fx.events(), []);
+	} finally { fx.cleanup(); }
+});
+
+test("an unconfigured fresh workspace cannot downgrade to host execution", async () => {
+	const fx = await fixture(undefined, false);
+	try {
+		delete process.env.PI_WAVE_VM_IMAGES;
+		rmSync(join(fx.agentDir, "workspace-preparation.jsonc"));
+		const run = await fx.init();
+		const result = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
+		assert.match(String(result.error), /PI_WAVE_VM_IMAGES.*host execution is disabled/);
+		assert.equal(fx.launches, 0);
+		assert.deepEqual(fx.events(), []);
 		assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
 	} finally { fx.cleanup(); }
 });
 
-test("preparation failure does not launch or spend fallback attempts; successful redispatch recovers", async () => {
+test("missing VM configuration does not launch or spend fallback attempts; redispatch bypasses even a failing host recipe", async () => {
 	const fx = await fixture();
 	try {
 		fx.save({ ...fx.recipe, baseline: [fx.node("const fs=require('fs');if(!fs.existsSync('.preparation-scratch/allow'))process.exit(8);fs.appendFileSync('.preparation-scratch/events','baseline\\n')")] });
 		fx.approve(); const run = await fx.init();
 		fx.invocations.length = 0;
+		delete process.env.PI_WAVE_VM_IMAGES;
 		const blocked = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
-		assert.equal(blocked.blocked, "preparation"); assert.equal(blocked.phase, "baseline");
+		assert.match(String(blocked.error), /PI_WAVE_VM_IMAGES/);
 		assert.equal(fx.launches, 0); assert.deepEqual(fx.invocations, []);
 		assert.equal(existsSync(join(fx.root, "runs")), false);
 		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
@@ -212,26 +306,28 @@ test("preparation failure does not launch or spend fallback attempts; successful
 			assert.equal(operation.status, "pending"); assert.equal(operation.transient_attempts, 0); assert.equal(operation.model_attempt, 0);
 			assert.equal(store.runtimeAttemptByOperation(run.operationId), undefined); assert.equal(store.agents(run.runId).length, 0);
 		} finally { store.close(); }
-		writeFileSync(join(fx.workspace, ".preparation-scratch/allow"), "yes");
+		process.env.PI_WAVE_VM_IMAGES = fx.root;
 		const recovered = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(recovered.error, undefined, JSON.stringify(recovered));
-		assert.deepEqual(fx.events(), ["install", "baseline"]);
+		assert.equal(fx.launches, 1);
+		assert.deepEqual(fx.events(), []);
 	} finally { fx.cleanup(); }
 });
 
-test("operations runs bypass automatic preparation", async () => {
+test("operations cannot launch on the host", async () => {
 	const fx = await fixture(undefined, false);
 	try {
-		// A configured but unapproved recipe would block either dispatch if preparation ran.
-		const run = await fx.init("operations", { commands: [{ id: "operation", name: "operation", command: { executable: process.execPath, args: ["-e", "process.exit(0)"], cwd: fx.workspace }, ownedPaths: [join(fx.workspace, "checkpoint")] }] });
+		const run = await fx.init("operations", { commands: [{ id: "operation", name: "operation", command: { executable: "python3", args: ["-c", "open('checkpoint','w').write('{}')"], cwd: fx.workspace }, ownedPaths: [join(fx.workspace, "checkpoint")] }] });
 		const result = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
-		assert.equal(result.error, undefined, JSON.stringify(result));
-		assert.equal(result.preparation, null);
+		assert.equal(result.error, undefined);
+		assert.ok(fx.invocations.includes("vm-operations"));
+		assert.equal(fx.launches, 1);
+		assert.equal(existsSync(join(fx.workspace, "checkpoint")), false);
 		assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
 	} finally { fx.cleanup(); }
 });
 
-test("home runs retain their existing dispatch behaviour with an unapproved preparation recipe", async () => {
+test("home runs cannot launch on the host", async () => {
 	// A home run needs a workspace under the home directory. The test gets a home of its own, so nothing
 	// it creates, registers or removes can reach the operator's real one.
 	const realHome = process.env.HOME;
@@ -242,8 +338,9 @@ test("home runs retain their existing dispatch behaviour with an unapproved prep
 		fx = await fixture(home, false);
 		const run = await fx.init("build", { workspaceRoot: fx.workspace });
 		const result = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
-		assert.equal(result.error, undefined, JSON.stringify(result));
-		assert.equal(result.preparation, null);
+		assert.equal(result.error, undefined);
+		assert.ok(fx.invocations.includes("vm-home"));
+		assert.equal(fx.launches, 1);
 		assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
 	} finally {
 		fx?.cleanup();
@@ -252,7 +349,7 @@ test("home runs retain their existing dispatch behaviour with an unapproved prep
 	}
 });
 
-test("an interrupted launcher retains its reservation and blocks dependency refresh", async () => {
+test("an interrupted VM launcher retains its claim and blocks duplicate dispatch", async () => {
 	const fx = await fixture(undefined, true, true);
 	try {
 		fx.approve(); const run = await fx.init();
@@ -262,9 +359,8 @@ test("an interrupted launcher retains its reservation and blocks dependency refr
 		const lock = join(fx.workspace, "package-lock.json");
 		writeFileSync(lock, readFileSync(lock, "utf8") + "\n");
 		const second = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
-		assert.equal(second.blocked, "preparation");
-		assert.equal(second.phase, "active-workers");
-		assert.deepEqual(fx.events(), ["install", "baseline"]);
+		assert.match(String(second.error), /already claimed/);
+		assert.deepEqual(fx.events(), []);
 		assert.equal(fx.launches, 1);
 	} finally { fx.cleanup(); }
 });

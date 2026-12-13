@@ -30,7 +30,7 @@ describe("package documentation", () => {
 	});
 	test("root README explains the product and user journey in plain sections", () => {
 		const readme = rootReadme();
-		for (const heading of ["# pi-agent-wave", "## Why use it?", "## Requirements", "## 1. Install ACPX and AgentFS", "## 2. Install pi-agent-wave", "## 3. Add Pi to JetBrains Air", "## 4. Run from Air", "## Optional: Herdr presentation", "## Uninstall"]) {
+		for (const heading of ["# pi-agent-wave", "## Why use it?", "## Requirements", "## 1. Install ACPX and configure VM images", "## 2. Install pi-agent-wave", "## 3. Add Pi to JetBrains Air", "## 4. Run from Air", "## Optional: Herdr presentation", "## Uninstall"]) {
 			expect(readme).toContain(heading);
 		}
 		for (const text of ["Control Pi from Air", "Keep complex work ordered", "Require proof", "Keep presentation optional"]) {
@@ -56,10 +56,10 @@ describe("package documentation", () => {
 		for (const text of ["Add ACP Agent", "acp.json", "command -v npx", "Air launches and owns the Pi ACP process"]) expect(rootReadme()).toContain(text);
 	});
 
-	test("documents mandatory ACPX-only execution and AgentFS sandboxing", () => {
+	test("documents mandatory ACPX and VM execution without a legacy install step", () => {
 		for (const readme of [rootReadme(), packageReadme()]) {
-			for (const text of ["ACPX `0.13.2`", "AgentFS `0.6.4`", "npm install -g acpx@0.13.2", "acpx --version", "agentfs --version", "https://github.com/tursodatabase/agentfs/releases/tag/v0.6.4"]) expect(readme).toContain(text);
-			expect(readme).toContain("copy-on-write");
+			for (const text of ["ACPX `0.13.2`", "VM-only", "npm install -g acpx@0.13.2", "acpx --version", "PI_WAVE_VM_IMAGES", "AgentFS is not required for new runs"]) expect(readme).toContain(text);
+			expect(readme).not.toContain("agentfs --version");
 			expect(readme).toContain("external");
 			expect(readme).toContain("claude setup-token");
 			expect(readme).toContain("PI_CLAUDE_OAUTH_TOKEN_FILE");

@@ -10,6 +10,11 @@ export interface ModelFallbackDecision extends FailureClassification {
 	fallbackReason: string | null;
 }
 
+/** Unattended launches need a complete transport signal, not a match inside diagnostic prose. */
+export function automaticTransportFailure(message: string): boolean {
+	return /^(?:HTTP (?:429|500|502|503|504)|worker timeout|ETIMEDOUT|ECONNRESET|connection (?:reset|closed)|rate limit(?:ed)?|quota exceeded|overloaded)$/i.test(message);
+}
+
 const TRANSIENT_PATTERNS: Array<[RegExp, string]> = [
 	[/\b429\b/i, "http-429"],
 	[/\b500\b/i, "http-500"],
@@ -19,7 +24,7 @@ const TRANSIENT_PATTERNS: Array<[RegExp, string]> = [
 	[/rate[ -]?limit/i, "rate-limit"],
 	[/\bquota\b/i, "quota"],
 	[/overload(?:ed)?/i, "overloaded"],
-	[/ETIMEDOUT|timed? out/i, "timeout"],
+	[/^worker timeout$|ETIMEDOUT|timed? out/i, "timeout"],
 	[/ECONNRESET|connection reset/i, "connection-reset"],
 	[/connection[- ]closed/i, "connection-closed"],
 	[/\bACPX worker failed\b|terminal[= ]failed|QUEUE_RUNTIME_PROMPT_FAILED/i, "worker-runtime-failure"],

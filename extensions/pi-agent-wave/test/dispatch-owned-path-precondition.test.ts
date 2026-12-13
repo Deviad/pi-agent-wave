@@ -24,6 +24,7 @@ const DEAD_ROUTE = "nosuchproviderxyz/dead-route";
 const ROLES = ["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"];
 
 async function toolIn(dir: string, invocations: { command: string; args: string[] }[]): Promise<Record<string, any>> {
+	process.env.PI_WAVE_VM_IMAGES = dir;
 	process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
 	process.env.DELEGATE_GRAPH_DB = join(dir, "graph.db");
 	delete process.env.HERDR_ENV;
@@ -121,7 +122,7 @@ describe("dispatch requires owned paths inside the working directory", () => {
 			// AC3: everything the next agent needs to proceed is in the reason itself.
 			const reason = String(result.reason);
 			assert.match(reason, /^\[dispatch_precondition\] /);
-			assert.match(reason, /AgentFS copy-on-write overlay/);
+			assert.match(reason, /disposable VM workspace/);
 			assert.ok(reason.includes(base), "the refusal names the resolved base directory");
 			assert.ok(reason.includes(resolve(base, outside)), `the refusal names the offending owned path, got ${reason}`);
 			assert.match(reason, /declare owned paths under /);
@@ -185,7 +186,7 @@ describe("dispatch requires owned paths inside the working directory", () => {
 		}
 	});
 
-	test("a graph home deep enough to overflow pi's session directory name parks the operation with a named precondition", async () => {
+	test("a deep graph home reaches credential preflight without a legacy mount-length refusal", async () => {
 		const workspace = gitWorkspace("owned-deep-home-");
 		const saved = { agentDir: process.env.PI_CODING_AGENT_DIR, db: process.env.DELEGATE_GRAPH_DB };
 		const dir = join(realpathSync(mkdtempSync(join(tmpdir(), "owned-deep-home-"))), "a".repeat(90), "b".repeat(90));
@@ -194,12 +195,8 @@ describe("dispatch requires owned paths inside the working directory", () => {
 		try {
 			const invocations: { command: string; args: string[] }[] = [];
 			const { result, runId, operationId } = await dispatchWith(["src/a.ts"], workspace, invocations, dir);
-			assert.equal(result.blocked, "precondition", JSON.stringify(result));
-			const reason = String(result.reason);
-			assert.match(reason, /^\[dispatch_precondition\] .*working directory would be \d+ characters; pi can open at most 252/);
-			assert.deepEqual(classifyFailure(reason), { kind: "permanent", reason: "dispatch-precondition" });
-			assert.equal(result.operation.classifier_reason, "dispatch-precondition");
-			assert.equal(result.state.status, "awaiting_user");
+			assert.equal(result.blocked, "preflight", JSON.stringify(result));
+			assert.doesNotMatch(JSON.stringify(result), /AgentFS working directory/);
 			assert.ok(invocations.some((call) => call.args.includes("start")), "the refusal comes from the launcher");
 			assert.deepEqual(privateRunDirsFor(runId), [], "the run directory init created is discarded");
 			const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });

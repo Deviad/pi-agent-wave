@@ -108,9 +108,9 @@ export function buildPromptArgv(config: AcpxWorkerConfig): string[] {
 export function workerEnvironment(config: Pick<AcpxWorkerConfig, "agent" | "acpxHome" | "claudeTokenFile">): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env, HOME: config.acpxHome, GIT_OPTIONAL_LOCKS: "0" };
 	if (config.agent === "claude") {
-		if (!config.claudeTokenFile) throw new Error("PI_CLAUDE_OAUTH_TOKEN_FILE is required for Claude");
+		if (!config.claudeTokenFile) throw new Error("Missing private Pi claude-code OAuth snapshot");
 		const token = readFileSync(config.claudeTokenFile, "utf8").trim();
-		if (!token.startsWith("sk-ant-oat") || token.length < 40) throw new Error("Claude setup token is invalid");
+		if (!token.startsWith("sk-ant-oat") || token.length < 40) throw new Error("Claude OAuth access token is invalid");
 		env.CLAUDE_CODE_OAUTH_TOKEN = token;
 	}
 	return env;

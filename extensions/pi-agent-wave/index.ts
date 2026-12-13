@@ -5,17 +5,17 @@ import { Type } from "typebox";
 import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
 import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeAttempt, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
 import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { RuntimeIntegration } from "./lib/runtime-integration.ts";
-import { projectReview } from "./lib/review-revision.ts";
-import { prepareWorkspace, WorkspacePreparationError, type PreparationGuard } from "./lib/workspace-preparation.ts";
+import { projectReview, vmReviewEvidence } from "./lib/review-revision.ts";
 import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
 import { resourcePreparationContract, supervisorContract } from "./contract.ts";
@@ -33,7 +33,6 @@ import { parseWorkerTransportKind } from "./lib/worker-transport.ts";
 import { DEFAULT_IGNORED_PATHS, ownedRelativePaths, realpathExistingPrefix } from "./lib/agentfs-sandbox.ts";
 import { ORPHAN_RECOVERY, runLiveness } from "./lib/liveness.ts";
 import { assertRunDirectory, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
-import { selectTransport } from "./scripts/delegate.ts";
 import { resolveAgentDir } from "./lib/agent-paths.mjs";
 import { attachHostServices, loadHostServices, resolveHostServicesPath, type AttachedHostService } from "./lib/host-services.mjs";
 import type { AgentRow, VisibleTransport } from "./store.ts";
@@ -271,7 +270,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function ownedPathPreconditionReason(baseDir: string, offending: readonly string[], pinned = false): string {
 	const wholeBase = offending.filter((path) => { try { return realpathExistingPrefix(path) === baseDir; } catch { return false; } });
 	const escaped = offending.filter((path) => !wholeBase.includes(path));
-	const parts = [`[dispatch_precondition] a worker writes only inside the AgentFS copy-on-write overlay rooted at its working directory; base_dir ${baseDir}.`];
+	const parts = [`[dispatch_precondition] a worker writes only inside the disposable VM workspace rooted at its working directory; base_dir ${baseDir}.`];
 	if (escaped.length) parts.push(`These owned paths resolve outside it and can never be written: ${escaped.join(", ")}. Remedy: declare owned paths under ${baseDir} (relative entries resolve against it), ${pinned ? "or initialize a replacement run in the directory that contains them" : "or dispatch this operation from the directory that contains them"}.`);
 	if (wholeBase.length) parts.push(`These owned paths cover the whole working directory, which ownership refuses: ${wholeBase.join(", ")}. Remedy: declare the specific files or subdirectories the slice writes.`);
 	parts.push(pinned ? "The recorded workspace cannot change by resuming elsewhere; abort and initialize a replacement run if its base is wrong." : "Then resolve this operation with retry, or abort the run.");
@@ -676,7 +675,11 @@ function runtimeSettlementFile(privateRunDir: string): string | undefined {
 }
 
 function settlementFromEvidence(attemptKey: string, evidencePath: string): RuntimeSettlementInput {
-	const evidence: unknown = JSON.parse(readFileSync(evidencePath, "utf8"));
+	return parseSettlementEvidence(attemptKey, readFileSync(evidencePath, "utf8"));
+}
+
+function parseSettlementEvidence(attemptKey: string, text: string): RuntimeSettlementInput {
+	const evidence: unknown = JSON.parse(text);
 	if (!isRecord(evidence) || evidence.resultContract !== "runtime-v1" || evidence.attemptKey !== attemptKey) throw new Error("runtime settlement evidence does not belong to this attempt");
 	return {
 		attemptKey,
@@ -878,7 +881,7 @@ export function stopAutoCollector(): void {
  * recorded for it; a supervisor without an identity owns the unrecorded runs this process created. Anything
  * else is never read, so two supervisors, or two sessions of one process, never collect one worker.
  */
-export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | undefined, store: () => GraphStore): WorkerCollector | null {
+export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | undefined, store: () => GraphStore, replaceFailed?: (runId: string) => Promise<void>): WorkerCollector | null {
 	const { sessionId, owner } = collectorOwnerOf(ctx);
 	if (autoCollector && autoCollectorOwner === owner) { autoCollector.start(); return autoCollector; }
 	stopAutoCollector();
@@ -898,7 +901,9 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 	const collector = new WorkerCollector({
 		store: store(),
 		runIds: owned,
+		replaceFailed,
 		collect: (candidate: CollectionCandidate, limits: CollectionLimits) => collectOwnedAttempt(store(), pi, candidate, limits),
+		recoverPublished: candidate => recoverPublishedSettlement(store(), candidate),
 		brief: (runId, operationId, attempt) => decisionBrief(store(), runId, operationId, attempt),
 		deliver: async (message: string) => {
 			// In-session only: the queued user message is the wake. `sendUserMessage` returns before the session
@@ -916,6 +921,68 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 	autoCollectorOwner = owner;
 	collector.start();
 	return collector;
+}
+
+function readPublishedRecord(path: string): Buffer {
+	if (!lstatSync(path).isFile()) throw new Error("expected regular settlement record");
+	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const info = fstatSync(fd);
+		if (!info.isFile() || info.nlink !== 1 || info.size > 16 * 1024 * 1024 || (info.mode & 0o077) !== 0) throw new Error("unsafe settlement record");
+		return readFileSync(fd);
+	} finally { closeSync(fd); }
+}
+
+/** A stopped launcher may have published both proofs before the supervisor restarted. Never run it again here. */
+function recoverPublishedSettlement(store: GraphStore, candidate: CollectionCandidate): boolean {
+	const { runId, attemptKey, agentId, attemptDirectory } = candidate;
+	const agent = store.agents(runId).find(row => row.id === agentId && row.acpx_attempt_key === attemptKey);
+	if (!agent || lstatSync(attemptDirectory, { throwIfNoEntry: false })) return false;
+	const dir = assertRunDirectory(store.dbPath, runDirectoryOfAgent(store.dbPath, agent));
+	if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return false;
+	const slug = agent.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "worker";
+	const settlement = `runtime-settlement-${slug}.json`;
+	const cleanup = `cleanup-${slug}.json`;
+	const names = readdirSync(dir);
+	if (!names.includes(settlement) || !names.includes(cleanup)) return false;
+	if (names.filter(name => /^runtime-settlement-.*\.json$/.test(name)).length !== 1) throw new Error("ambiguous settlement records");
+	const { bytes, input, cleanupBytes } = boundSettlement(dir, settlement, cleanup, agent.name, attemptKey);
+	const capture = `runtime-capture-${slug}.ndjson`;
+	if (names.includes(capture)) store.retainRunEvidence(runId, capture, readPublishedRecord(join(dir, capture)));
+	store.retainRunEvidence(runId, settlement, bytes);
+	store.retainRunEvidence(runId, cleanup, cleanupBytes);
+	store.settleRuntimeAttempt(input);
+	removeRunDirectory(store.dbPath, dir);
+	return true;
+}
+
+function boundSettlement(dir: string, settlement: string, cleanup: string, agentName: string, attemptKey: string) {
+	const cleanupBytes = readPublishedRecord(join(dir, cleanup));
+	const proof: unknown = JSON.parse(cleanupBytes.toString("utf8"));
+	const absent = ["tabAbsent", "paneAbsent", "agentAbsent", "queueOwnerAbsent", "acpxSessionFilesAbsent", "agentFsMountAbsent", "agentFsServerAbsent", "agentFsDatabaseAbsent", "agentFsHomeAbsent", "providerLinksAbsent", "reportRepairChildAbsent", "attemptDirectoryAbsent", "ownedProcessesAbsent", "sessionClosed"];
+	if (!isRecord(proof) || proof.schemaVersion !== 1 || proof.agent !== agentName || proof.sessionClosureEvidence !== "close-proved" || !absent.every(key => proof[key] === true)) throw new Error("incomplete cleanup proof");
+	const bytes = readPublishedRecord(join(dir, settlement));
+	if (proof.attemptKey !== attemptKey || proof.settlementSha256 !== createHash("sha256").update(bytes).digest("hex")) throw new Error("cleanup does not match settlement");
+	return { input: parseSettlementEvidence(attemptKey, bytes.toString("utf8")), bytes, cleanupBytes };
+}
+
+function scheduleReplacements(store: GraphStore, runId: string, session: string): void {
+	for (const target of store.pendingCollectionNotifications([runId])) {
+		const { operationId, attemptKey, agentName } = target;
+		const attempt = store.runtimeAttempt(attemptKey);
+		if (!agentName || !attempt.outcome || attempt.candidate || attempt.decision || attempt.supersededAt) continue;
+		const agent = store.agents(runId).find(row => row.id === attempt.agentId && row.acpx_attempt_key === attemptKey);
+		if (!agent?.acpx_cancel_script || agent.transport !== "headless") continue;
+		const slug = agentName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "worker";
+		const dir = join(dirname(store.dbPath), "evidence", runId);
+		try {
+			if (lstatSync(dirname(agent.acpx_cancel_script), { throwIfNoEntry: false })) continue;
+			if (!lstatSync(dirname(dir)).isDirectory() || !lstatSync(dir).isDirectory()) continue;
+			const { input } = boundSettlement(dir, `runtime-settlement-${slug}.json`, `cleanup-${slug}.json`, agentName, attemptKey);
+			if (input.candidate || !isDeepStrictEqual(input.outcome, attempt.outcome)) continue;
+			store.retryRuntimeAttempt({ runId, operationId }, { session, attemptKey });
+		} catch { /* Missing proof or budget leaves the original failure pending for delivery. */ }
+	}
 }
 
 /** The capture half of `op=collect`, shared with the sweep so both settle and retain identically. */
@@ -1125,6 +1192,26 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	async function replaceFailed(runId: string, ctx: ExtensionContext) {
+		const session = ctx.sessionManager?.getSessionId?.();
+		const graph = getStore();
+		if (!session || graph.getRun(runId).supervisor_session_id !== session || graph.getRun(runId).status !== "active") return;
+		scheduleReplacements(graph, runId, session);
+		for (const id of graph.authorizedReplacements(runId, session)) {
+			if (ctx.sessionManager?.getSessionId?.() !== session || !graph.authorizedReplacements(runId, session).includes(id)) return;
+			try {
+				const next = graph.next(runId);
+				const action = dispatchPage(graph, { ...next, operations: next.operations.filter(op => op.id === id) }).actions[0];
+				if (!action || action.dispatch.hostServices) throw new Error("replacement dispatch unavailable");
+				const result = await graphTool.execute("automatic-replacement", { ...action.dispatch, transport: "headless" }, undefined, undefined, ctx);
+				if (isRecord(result.details) && result.details.attempt) continue;
+			} catch { /* A refused launch is not a new authorization. */ }
+			if (graph.blockReplacement(runId, id, session) || !graph.runtimeAttemptByOperation(id)) {
+				ctx.ui?.notify?.(`${runId} ${id}: automatic replacement blocked; check graph status before retrying`, "warning");
+			}
+		}
+	}
+
 	const graphTool: ToolDefinition<typeof GraphParams> = {
 		name: "delegate_graph",
 		label: "Delegate Graph",
@@ -1149,7 +1236,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				const graphStore = getStore();
 				// Every graph call by a session with an identity re-arms its collector: a dispatch, a retry and a resume
 				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
-				ensureAutoCollector(pi, ctx, getStore);
+				ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 				const progress = (kind: string, details: Record<string, unknown>) => onUpdate?.(textResult({ kind, ...details }));
 				if (params.op === "init") {
 					// Direct/headless initialization is deterministic and never invokes the picker.
@@ -1215,10 +1302,28 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const hostServices: AttachedHostService[] = params.hostServices
 						? attachHostServices(loadHostServices(resolveHostServicesPath(resolveAgentDir())), params.hostServices)
 						: [];
-					const workerTransport = params.transport ? parseWorkerTransportKind(params.transport) : ctx.mode === "tui" ? selectTransport(process.env, "auto") : "headless";
+					const vmImages = process.env.PI_WAVE_VM_IMAGES;
+					if (!vmImages || !isAbsolute(vmImages)) throw new Error("[dispatch_precondition] PI_WAVE_VM_IMAGES must identify an absolute VM image directory; host execution is disabled");
+					const workerTransport = params.transport ? parseWorkerTransportKind(params.transport) : "headless";
 					// A home run works in its recorded root whatever directory the session was started in.
 					const run = graphStore.getRun(runId);
 					const homeRoot = run.workspace_root;
+					const review = graphStore.review(runId);
+					if (review && (!review.evidenceOnly || operation.node !== "review" || operation.read_only !== 1)) throw new Error("VM independent review requires evidenceOnly: true and read-only review");
+					const network = review ? "offline" : process.env.PI_WAVE_VM_NETWORK ?? "offline";
+					if (!["offline", "nat"].includes(network)) throw new Error("Invalid PI_WAVE_VM_NETWORK: expected offline or nat");
+					const resolver = network === "nat" ? process.env.PI_WAVE_VM_DNS : undefined;
+					const binding = JSON.stringify(network === "offline" ? vmImages : { vmImages, network, resolver });
+					const marker = join(dirname(graphStore.dbPath), "evidence", runId, "vm-images.json");
+					{
+						if (!existsSync(marker)) {
+							mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+							writeFileSync(marker, binding, { mode: 0o600, flag: "wx", flush: true });
+						}
+						if (readFileSync(marker, "utf8") !== binding || workerTransport !== "headless" || (review && (hostServices.length || graphStore.runInputs(runId).length))) {
+							throw new Error("VM mode requires the original PI_WAVE_VM_IMAGES directory, network settings and a headless run; evidence-only review cannot use services or external inputs");
+						}
+					}
 					let dispatchCwd = homeRoot ?? run.dispatch_workspace_root ?? ctx.cwd;
 					if (operation.command_json) {
 						const command: unknown = JSON.parse(operation.command_json);
@@ -1226,7 +1331,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					}
 					const execute = executor(pi, dispatchCwd);
 					const declaredOwnership: unknown = operation.owned_paths_json ? JSON.parse(operation.owned_paths_json) : [];
-					if (!homeRoot && Array.isArray(declaredOwnership) && declaredOwnership.length) {
+					if (Array.isArray(declaredOwnership) && declaredOwnership.length) {
 						// A worker writes only inside the copy-on-write overlay rooted at this directory, so a slice
 						// that owns anything outside it is unsatisfiable. Settlement would reject it as an
 						// `AgentFS audit error`, which retry.ts classifies transient: without this check one malformed
@@ -1262,24 +1367,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							return textResult({ runId, operationId, dispatched: false, blocked: "integration", reason, baseDir, paths });
 						}
 					}
-					let preparation: PreparationGuard | undefined;
-					const review = graphStore.review(runId);
-					if (review && hostServices.length) throw new Error("independent review does not grant host services");
-					if (!review && !homeRoot && run.graph_name !== "operations") {
-						try {
-							preparation = await prepareWorkspace({ workspace: dispatchCwd, agentDir: resolveAgentDir(), dbPath: graphStore.dbPath, runId, operationId, signal: _signal, progress: (phase, details) => progress("workspace_preparation", { phase, ...details }) });
-							progress("workspace_preparation_complete", { runId, operationId, ...preparation.result });
-						} catch (error) {
-							const reason = error instanceof Error ? error.message : String(error);
-							const phase = error instanceof WorkspacePreparationError ? error.phase : "configuration";
-							const diagnosticsPath = error instanceof WorkspacePreparationError ? error.diagnosticsPath : null;
-							progress("dispatch_blocked_by_preparation", { runId, operationId, reason, phase, diagnosticsPath });
-							return textResult({ runId, operationId, dispatched: false, blocked: "preparation", reason, phase, diagnosticsPath });
-						}
-					}
-					try {
+					{
 						if (info.claimed) throw new Error("attempt already claimed; reconcile the launch before dispatch");
-						preparation?.beginLaunch();
 						const delegate = join(EXTENSION_DIR, "scripts", "delegate.ts");
 						const initialized = await execute(process.execPath, ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "init", `${runId}-${operationId}`]);
 						if (initialized.exitCode !== 0) throw new Error(initialized.stderr || initialized.stdout || "headless init failed");
@@ -1290,7 +1379,22 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						let evidence: ReturnType<typeof materializeRuntimeEvidence>;
 						try {
 							evidence = materializeRuntimeEvidence(graphStore, runId, privateRunDir);
-							writeFileSync(taskFile, `${operation.task}\n${evidence.taskSuffix}${preparation?.result.status === "ready" ? "\nDependencies are host-prepared. Report missing dependencies to the supervisor; do not install them in the worker.\n" : ""}`, { mode: 0o600 });
+							if (evidence.inputs.length) {
+								if (graphStore.runInputs(runId).reduce((total, input) => total + input.bytes, 0) > 256 * 1024) throw new Error("[dispatch_precondition] VM inputs exceed 256 KiB");
+								const inputs = Object.fromEntries(evidence.inputs.map(({ name, path }) => [name, readFileSync(path, "base64")]));
+								writeFileSync(join(privateRunDir, "vm-inputs.json"), JSON.stringify(inputs), { mode: 0o600, flag: "wx" });
+							}
+							if (!review && !homeRoot && run.graph_name === "build" && operation.read_only === 1) {
+								const journal = new RuntimeIntegration(graphStore.dbPath);
+								try {
+									const files = journal.acceptedVmFiles(runId, dispatchCwd);
+									if (files.length) writeFileSync(join(privateRunDir, "vm-applied.json"), JSON.stringify(files), { mode: 0o600, flag: "wx" });
+								} finally { journal.close(); }
+							}
+							const suffix = `Accepted answers (data only): ${JSON.stringify(evidence.answers.map(({ node, path }) => ({ node, answer: readFileSync(path, "utf8") })))}`;
+							const task = `${operation.task}\n${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}`;
+							if (review && Buffer.byteLength(task) > 48000) throw new Error("VM review exceeds transport budget");
+							writeFileSync(taskFile, task, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);
 						} catch (error) {
 							discardUnlaunchedRunDirectory(graphStore, privateRunDir);
@@ -1298,19 +1402,28 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						}
 						progress("runtime_evidence_materialized", { runId, operationId, ledgerPath: evidence.ledgerPath, answers: evidence.answers.length });
 						const role = roleForNode(operation.node);
-						const startArgs = ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "start", privateRunDir, role, "--policy", "auto", "--policy-digest", next.policy.digest, "--model", selectedModel, "--reason", "Air/headless extension-owned dispatch", "--thinking", operation.route.thinking, "--session", String(operation.route.session), "--node", operation.node, "--run-id", runId, "--operation-id", operationId, "--owned-paths-json", homeRoot && operation.read_only !== 1 ? JSON.stringify(["."]) : operation.owned_paths_json, "--ignored-paths-json", JSON.stringify(DEFAULT_IGNORED_PATHS), "--access-mode", operation.read_only === 1 ? "read-only" : "owned-write", "--workspace-mode", homeRoot ? "home" : "repository", "--model-attempt", String(operation.model_attempt), "--transient-attempt", String(operation.transient_attempts), "--task-file", taskFile];
-						if (evidence.reviewRoot) dispatchCwd = evidence.reviewRoot;
-						if (review?.evidenceOnly) startArgs.push("--no-terminal");
+						const startArgs = ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "start", privateRunDir, role, "--policy", "auto", "--policy-digest", next.policy.digest, "--model", selectedModel, "--reason", "Air/headless extension-owned dispatch", "--thinking", operation.route.thinking, "--session", String(operation.route.session), "--node", operation.node, "--run-id", runId, "--operation-id", operationId, "--owned-paths-json", operation.owned_paths_json, "--ignored-paths-json", JSON.stringify(DEFAULT_IGNORED_PATHS), "--access-mode", operation.read_only === 1 ? "read-only" : "owned-write", "--workspace-mode", homeRoot ? "home" : "repository", "--model-attempt", String(operation.model_attempt), "--transient-attempt", String(operation.transient_attempts), "--task-file", taskFile];
+						if (review) {
+							dispatchCwd = required(evidence.reviewRoot, "review projection");
+							startArgs.push("--no-terminal", "--vm-review-revision", review.revision);
+						}
+						startArgs.push("--vm-images", vmImages);
+						if (network === "nat") startArgs.push("--vm-nat");
+						if (resolver) startArgs.push("--vm-dns", resolver);
+						if (run.graph_name === "operations") startArgs.push("--vm-operations");
 						if (operation.command_json) startArgs.push("--command-json", operation.command_json);
 						if (hostServices.length) startArgs.push("--host-services-json", JSON.stringify(hostServices));
-						try { graphStore.claimDispatch(runId, operationId, operation.model_attempt, operation.transient_attempts, hostServices.map(service => service.name)); }
+						try {
+							const session = ctx.sessionManager?.getSessionId?.();
+							const eligible = workerTransport === "headless" && !!session && session === run.supervisor_session_id;
+							graphStore.claimDispatch(runId, operationId, operation.model_attempt, operation.transient_attempts,
+								hostServices.map(service => service.name), eligible, _toolCallId === "automatic-replacement" ? session ?? "" : undefined);
+						}
 						catch (error) { discardUnlaunchedRunDirectory(graphStore, privateRunDir); throw error; }
-						preparation?.retainLaunch();
 						const startResult = await pi.exec(process.execPath, startArgs, { cwd: dispatchCwd });
-						if (preparation && startResult.killed) throw new Error(`launcher execution interrupted; worker status unconfirmed. Keep ${privateRunDir} and reconcile the worker before redispatch or dependency refresh`);
+						if (startResult.killed) throw new Error(`launcher execution interrupted; worker status unconfirmed. Keep ${privateRunDir} and reconcile the worker before redispatch or dependency refresh`);
 						const started = { exitCode: startResult.code, stdout: startResult.stdout, stderr: startResult.stderr };
 						if (started.exitCode !== 0) {
-							preparation?.failedLaunch();
 							const startOutput = `${started.stderr ?? ""}${started.stdout ?? ""}`;
 							// The launcher refuses an attempt whose worker pi could not start in (delegate_core.py:worker_cwd_precondition);
 							// like a credential preflight block, nothing was registered, so the refusal goes through the fenced path.
@@ -1352,10 +1465,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						};
 						const agentName = launchText("agent");
 						const sessionId = launchText("acpx-session");
-						const agentId = graphStore.registerAgent({ runId, name: agentName, node: operation.node, role, transport: workerTransport, herdrAgent: workerTransport === "herdr" ? launchText("agent") : undefined, tabId: workerTransport === "herdr" ? launchText("tab") : undefined, herdrPaneId: workerTransport === "herdr" ? launchText("pane") : undefined, policyDigest: next.policy.digest, selectedModel, modelAttempt: operation.model_attempt, acpAgent: parseAcpAgent(launchText("acp-agent")), acpxRecordId: sessionId, acpxSessionId: sessionId, acpxState: "alive", acpxAttemptKey: launchText("acpx-attempt-key"), agentFsSessionId: launchText("agentfs-session"), agentFsDbPath: launchText("agentfs-db"), acpxCancelScript: launchText("acpx-cancel-script"), runDirectory: privateRunDir, currentTask: operation.task });
+						const agentId = graphStore.registerAgent({ runId, name: agentName, node: operation.node, role, transport: workerTransport, policyDigest: next.policy.digest, selectedModel, modelAttempt: operation.model_attempt, acpAgent: parseAcpAgent(launchText("acp-agent")), acpxRecordId: sessionId, acpxSessionId: sessionId, acpxState: "alive", acpxAttemptKey: launchText("acpx-attempt-key"), agentFsSessionId: launchText("agentfs-session"), agentFsDbPath: launchText("agentfs-db"), acpxCancelScript: launchText("acpx-cancel-script"), runDirectory: privateRunDir, currentTask: operation.task });
 						{
 							// The launch identity is re-derived from frozen graph facts and must reproduce the worker's attempt key.
-							const identity = resolveAcpxPlan({ runId, operationId, role, modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel, transport: workerTransport, herdrAgent: workerTransport === "herdr" ? launchText("agent") : undefined, herdrTabId: workerTransport === "herdr" ? launchText("tab") : undefined, herdrPaneId: workerTransport === "herdr" ? launchText("pane") : undefined });
+							const identity = resolveAcpxPlan({ runId, operationId, role, modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel, transport: workerTransport });
 							if (identity.attemptKey !== launchText("acpx-attempt-key")) throw new Error("launched worker attempt key does not match the frozen operation identity");
 							const attempt = graphStore.beginRuntimeAttempt({ identity, sessionId, requestId: null, policyDigest: next.policy.digest, agentId });
 							progress("runtime_attempt_registered", { runId, operationId, agentName, transport: workerTransport, attemptKey: attempt.attemptKey });
@@ -1366,9 +1479,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							} catch (error) {
 								ctx.ui.notify(`agent list unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
 							}
-							return textResult({ state: graphStore.getState(runId), operation: graphStore.getOperation(operationId), attempt, agentId, agentName, transport: workerTransport, launch, hostServices: hostServices.map((service) => service.name), preparation: preparation?.result ?? null });
+							return textResult({ state: graphStore.getState(runId), operation: graphStore.getOperation(operationId), attempt, agentId, agentName, transport: workerTransport, launch, hostServices: hostServices.map((service) => service.name), preparation: null });
 						}
-					} finally { preparation?.release(); }
+					}
 				}
 				if (params.op === "collect") {
 					const operationId = required(params.operationId, "operationId");
@@ -1496,7 +1609,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 
 	// A resumed session parks nothing: arming here replays any delivery a shutdown interrupted, with no tool call.
 	pi.on("session_start", async (_event, ctx) => {
-		ensureAutoCollector(pi, ctx, getStore);
+		ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 		const session = ctx.sessionManager?.getSessionId?.();
 		if (session) for (const runId of getStore().runsForSupervisor(session)) await advance(runId, ctx);
 	});

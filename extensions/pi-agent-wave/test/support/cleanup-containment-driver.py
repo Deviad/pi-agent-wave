@@ -52,7 +52,11 @@ def remove_case(fields: dict[str, str]) -> dict[str, object]:
 
 def symlink_case(kind: str) -> dict[str, object]:
     _root, home, run_dir, attempt = layout()
-    if kind == "leaf":
+    if kind == "internal":
+        link = run_dir / "alias"
+        link.symlink_to(attempt.parent, target_is_directory=True)
+        claimed = link / attempt.name
+    elif kind == "leaf":
         link = run_dir / "acpx" / "escape"
         link.symlink_to(home, target_is_directory=True)
         claimed = link
@@ -63,6 +67,24 @@ def symlink_case(kind: str) -> dict[str, object]:
     resource = {**base(run_dir, attempt), "attempt_dir": str(claimed), "acpx_home": str(claimed)}
     removed, refusals = core.remove_owned_directories(run_dir, resource)
     return {"refusals": refusals, "removed": [str(path) for path in removed], "homeIntact": home_intact(home)}
+
+
+def swapped_parent_case() -> dict[str, object]:
+    root, home, run_dir, attempt = layout()
+    sentinel = home / attempt.name / "keep.txt"
+    sentinel.parent.mkdir()
+    sentinel.write_text("keep\n")
+    validate = core.owned_cleanup_directories
+
+    def swap_after_validation(directory, resource):
+        result = validate(directory, resource)
+        attempt.parent.rename(root / "detached")
+        attempt.parent.symlink_to(home, target_is_directory=True)
+        return result
+
+    core.owned_cleanup_directories = swap_after_validation
+    _, refusals = core.remove_owned_directories(run_dir, base(run_dir, attempt))
+    return {"refusals": refusals, "homeIntact": sentinel.is_file() and sentinel.read_text() == "keep\n"}
 
 
 def abort_case() -> dict[str, object]:
@@ -94,6 +116,8 @@ def main() -> None:
         print(json.dumps(remove_case(json.loads(sys.argv[2]))))
     elif case == "symlink":
         print(json.dumps(symlink_case(sys.argv[2])))
+    elif case == "swap":
+        print(json.dumps(swapped_parent_case()))
     elif case == "abort":
         print(json.dumps(abort_case()))
     elif case == "cli":

@@ -119,7 +119,7 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 		process.env.HERDR_TAB_ID = "tab:install";
 		const runtimeGateDir = join(home, "installed-runtime-gate");
 		await mkdir(runtimeGateDir, { recursive: true });
-		for (const name of ["require-runtime.ts", "require-acpx.ts", "require-agentfs.ts"]) await cp(join(packageRoot, name), join(runtimeGateDir, name));
+		for (const name of ["require-runtime.ts", "require-acpx.ts"]) await cp(join(packageRoot, name), join(runtimeGateDir, name));
 		const { requireRuntime } = await import(pathToFileURL(join(runtimeGateDir, "require-runtime.ts")).href);
 		const failure = (env: NodeJS.ProcessEnv): string => {
 			try { requireRuntime(env); return ""; }
@@ -130,9 +130,7 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 		await chmod(join(runtimeBin, "acpx"), 0o700);
 		expect(failure({ ...process.env, PATH: runtimeBin })).toContain("found 0.13.1");
 		await writeFile(join(runtimeBin, "acpx"), "#!/bin/sh\nprintf '0.13.2\\n'\n", { mode: 0o700 });
-		expect(failure({ ...process.env, PATH: runtimeBin })).toContain("requires AgentFS 0.6.4");
-		await writeFile(join(runtimeBin, "agentfs"), "#!/bin/sh\nprintf 'agentfs v0.6.4\\n'\n", { mode: 0o700 });
-		await chmod(join(runtimeBin, "agentfs"), 0o700);
+		expect(failure({ ...process.env, PATH: runtimeBin })).toBe("");
 		process.env.PATH = `${runtimeBin}:${previous.PATH ?? ""}`;
 		await loader.reload();
 		const loaded = loader.getExtensions();

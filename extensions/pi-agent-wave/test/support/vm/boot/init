@@ -1,0 +1,14 @@
+#!/busybox sh
+# Guest PID 1 only. Never invoke this fixture as a host shell script.
+[ "$$" = 1 ] && [ -x /busybox ] && [ ! -e /proc/sysrq-trigger ] || exit 1
+/busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/hvc0 >/dev/hvc0 2>&1
+set -eu
+[ ! -e /dev/vda ]
+[ ! -e /Users ]
+echo 'synthetic edit' >/tmp/screen
+/busybox cat /tmp/screen
+echo WAVE_OFFLINE_OK
+/busybox mount -t proc proc /proc
+echo o >/proc/sysrq-trigger
+while :; do /busybox sleep 1; done

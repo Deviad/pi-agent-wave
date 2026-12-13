@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { assertCurrentReview, freezeReview, type Review } from "./lib/review-revision.ts";
 import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
-import { classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
+import { automaticTransportFailure, classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
 import { parseAcpAgent, parseAcpxState, type AcpAgent, type AcpxState } from "./lib/acpx-types.ts";
 import { headlessPresentationIdentity, herdrPresentationIdentity, parseWorkerTransportKind, type WorkerPresentationIdentity, type WorkerTransportKind } from "./lib/worker-transport.ts";
 import { createAcpxAttemptIdentity } from "./lib/acpx-types.ts";
@@ -1455,15 +1455,39 @@ export class GraphStore {
 		return this.operations(runId, true).filter(op => op.status === "pending" && !op.model_attempt && !op.transient_attempts && !op.retry_not_before && this.launchEvent(op.id, "successor_authorized") && !this.launchEvent(op.id, "dispatch_claimed")).map(op => op.id);
 	}
 
+	/** A grant covers one exact retry identity, never an operator retry or a later launch failure. */
+	authorizedReplacements(runId: string, session: string): string[] {
+		const run = this.getRun(runId);
+		if (!session || run.supervisor_session_id !== session || run.status !== "active") return [];
+		return this.operations(runId, true).filter(op => {
+			if (op.status !== "pending" || !op.retry_not_before) return false;
+			const grant = this.launchEvent(op.id, "replacement_authorized");
+			const stop = this.launchEvent(op.id, "replacement_blocked");
+			if (!grant || (stop && stop.id > grant.id)) return false;
+			const info = this.dispatchInfo(op);
+			const bound = JSON.parse(grant.payload_json);
+			return !info.claimed && !info.waiting && !info.services.length && bound.session === session && bound.modelAttempt === op.model_attempt && bound.transientAttempt === op.transient_attempts;
+		}).map(op => op.id);
+	}
+
+	blockReplacement(runId: string, operationId: string, session: string): boolean {
+		return this.transaction(() => {
+			if (!this.authorizedReplacements(runId, session).includes(operationId)) return false;
+			this.event({ runId, operationId, type: "replacement_blocked", payload: { session } });
+			return true;
+		});
+	}
+
 	/** Claim immediately before process launch. An uncertain launch is never replayed on restart. */
-	claimDispatch(runId: string, operationId: string, modelAttempt: number, transientAttempt: number, services: string[]): void {
+	claimDispatch(runId: string, operationId: string, modelAttempt: number, transientAttempt: number, services: string[], allowReplacement = false, replacementSession?: string): void {
 		this.transaction(() => {
 			const op = this.operations(runId, true).find(o => o.id === operationId);
 			if (!op || this.getRun(runId).status !== "active" || op.status !== "pending" || op.model_attempt !== modelAttempt || op.transient_attempts !== transientAttempt) throw new Error("stale dispatch");
 			const info = this.dispatchInfo(op);
 			if (info.claimed || info.waiting) throw new Error("attempt already claimed or retry deadline not reached; reconcile before dispatch");
 			if (info.services.some(name => !services.includes(name))) throw new Error("retry missing required host services");
-			this.event({ runId, operationId, type: "dispatch_claimed", payload: { modelAttempt, transientAttempt, services } });
+			if (replacementSession !== undefined && (!allowReplacement || services.length || !this.authorizedReplacements(runId, replacementSession).includes(operationId))) throw new Error("stale replacement authorization");
+			this.event({ runId, operationId, type: "dispatch_claimed", payload: { modelAttempt, transientAttempt, services, allowReplacement } });
 		});
 	}
 
@@ -1966,7 +1990,7 @@ export class GraphStore {
 	 * budget of three, then the next frozen chain model, then awaiting_user. Approved mode is the operator's
 	 * retry from awaiting_user. Neither path decides a candidate or advances the graph.
 	 */
-	retryRuntimeAttempt(input: RuntimeRetryInput): RuntimeRetryResult {
+	retryRuntimeAttempt(input: RuntimeRetryInput, automatic?: { session: string; attemptKey: string }): RuntimeRetryResult {
 		return this.transaction(() => {
 			const run = this.getRun(input.runId);
 			const operation = this.getOperation(input.operationId);
@@ -1977,9 +2001,17 @@ export class GraphStore {
 			const previous = activeRow ? this.runtimeAttempt(activeRow.attempt_key) : null;
 			const now = this.iso();
 			const role = roleForNode(operation.node);
-			const result = (retry: RuntimeRetryResult["retry"], classification: string | null, exhausted: boolean): RuntimeRetryResult => ({
-				state: this.getState(run.id), operation: this.getOperation(operation.id), previousAttempt: previous ? this.runtimeAttempt(previous.attemptKey) : null, classification, retry, exhausted,
-			});
+			if (automatic) {
+				const claim = this.launchEvent(operation.id, "dispatch_claimed");
+				const info = this.dispatchInfo(operation);
+				if (!automatic.session || automatic.session !== run.supervisor_session_id || !run.dispatch_workspace_root || run.workspace_root || run.graph_name === "operations" || this.review(run.id) || operation.command_json ||
+					input.approved || !previous || previous.attemptKey !== automatic.attemptKey || previous.candidate || this.collectionState(previous.attemptKey).notifiedAt ||
+					!info.claimed || info.services.length || !claim || JSON.parse(claim.payload_json).allowReplacement !== true) throw new Error("automatic replacement not authorized");
+			}
+			const result = (retry: RuntimeRetryResult["retry"], classification: string | null, exhausted: boolean): RuntimeRetryResult => {
+				if (automatic && retry) this.event({ runId: run.id, operationId: operation.id, type: "replacement_authorized", payload: { ...automatic, modelAttempt: retry.modelAttempt, transientAttempt: retry.attempt } });
+				return { state: this.getState(run.id), operation: this.getOperation(operation.id), previousAttempt: previous ? this.runtimeAttempt(previous.attemptKey) : null, classification, retry, exhausted };
+			};
 			const supersede = () => {
 				if (!previous) return;
 				this.db.query("UPDATE runtime_attempts SET superseded_at=? WHERE attempt_key=? AND superseded_at IS NULL").run(now, previous.attemptKey);
@@ -2043,6 +2075,8 @@ export class GraphStore {
 			}
 
 			const classification = classifyFailure(error);
+			if (automatic && (!this.canRetryFailedAttempt(run.id, operation, error) ||
+				!(previous?.outcome?.kind === "exited" || (previous?.outcome?.kind === "failed" && automaticTransportFailure(error))))) throw new Error("failure not eligible for automatic replacement");
 			const policyFields = (modelAttempt: number, transientAttempt: number, retryReason: string, fallbackReason: string | null) =>
 				this.policyEventContext(run.id, operation.node, modelAttempt, transientAttempt, retryReason, fallbackReason);
 			// A failed `sessions ensure` happens before any model is called, so when it repeats identically neither the

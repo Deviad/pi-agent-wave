@@ -29,7 +29,7 @@ task = private / 'task.md'; task.write_text('Fixture task; no model is dispatche
 `;
 
 describe("runtime-v1 Python lifecycle", () => {
-	for (const mode of ["owned", "unowned"]) test(`pytest in a writable worker: ${mode} edit`, () => {
+	for (const mode of ["owned", "unowned", "ordinary", "redirect", "discard"]) test(`pytest in a writable worker: ${mode} edit`, () => {
 		const root = mkdtempSync(join(tmpdir(), "pytest-worker-"));
 		try {
 			const driver = fileURLToPath(new URL("./support/pytest-worker.py", import.meta.url));
@@ -86,7 +86,11 @@ def failing_close(r):
     raise core.DelegateError('runtime configuration snapshot changed: settings.json')
 core.close_acpx_attempt = failing_close
 core.abort_acpx_attempt = lambda *a, **k: (calls.append('abort') or [])
-core.verify_cleanup_absence = lambda run_dir, r, **k: (calls.append('cleanup') or (run_dir / 'cleanup-fixture-worker.json'))
+def cleanup_after_failure(run_dir, r, **kwargs):
+    assert kwargs['settlement_digest'] is None
+    calls.append('cleanup')
+    return run_dir / 'cleanup-fixture-worker.json'
+core.verify_cleanup_absence = cleanup_after_failure
 elsewhere = root / 'elsewhere'; elsewhere.mkdir(); os.chdir(elsewhere)
 audit = core.settle_runtime_attempt(private, resource)
 settle_config = json.loads((attempt / 'runtime-settle.json').read_text())
@@ -299,6 +303,11 @@ def case(name, close_fails):
     audit = core.settle_runtime_attempt(private, resource)
     herdr = json.loads(herdr_state.read_text())
     evidence = audit.get('cleanupEvidencePath')
+    if not close_fails:
+        import hashlib
+        proof = json.loads(Path(evidence).read_bytes())
+        assert proof['attemptKey'] == resource['acpx_attempt_key']
+        assert proof['settlementSha256'] == hashlib.sha256(Path(audit['settlementEvidencePath']).read_bytes()).hexdigest()
     return {'failures': audit['postSettlementFailures'], 'cleanupEvidence': evidence, 'cleanupEvidenceExists': bool(evidence) and Path(evidence).exists(),
             'herdrCalls': herdr['calls'], 'tabStillOpen': herdr['tab_open'], 'valid': audit['valid'],
             'closedTabs': core.read_state(private).get('closed_tabs'), 'attemptDirRemained': attempt.exists()}

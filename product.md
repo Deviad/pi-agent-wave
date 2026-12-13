@@ -10,9 +10,43 @@ Show dispatch-ready actions before diagnostics. Allow explicit authorization of 
 
 This document describes the product and every user-facing feature. Each claim is read from the current source and cites the file and symbol it came from; where the behavior is proven only by the shipped documentation or the retained evidence, the citation says so.
 
+## Extended VM workloads
+
+Allow owned binary edits. Keep offline execution the default. Explicitly enabled guests may use outbound networking, guest-local dependency installation and live, named service connections. Never mount host paths or run dependency scripts on the host. Online workloads can disclose everything supplied to the guest and are only suitable for trusted inputs.
+
+## VM workload expansion
+
+Support larger clean snapshots and owned binary edits. Keep executable files protected. Install explicitly supplied pure Python wheels privately on each boot without a network or host installer. Expand provider, service, operations and home workloads only through constrained interfaces, never through host command execution or a shared filesystem.
+
+## VM-only migration (supersedes AgentFS requirements below)
+
+Read-only build successors may inspect this run’s accepted uncommitted placements from retained evidence when the checkout matches. Writable attempts and independent reviews do not inherit that exception.
+
+For larger text repositories, Pi can inspect bounded slices of the frozen snapshot before proposing a program. No read request is resolved against the host. This adds provider turns only for larger snapshots, not additional execution attempts.
+
+New worker launches require disposable Linux execution. Missing VM configuration or unsupported workloads block dispatch, never fall back to host execution. Historical attempts remain readable. Full repository and interactive worker compatibility, guest dependency preparation, controlled provider and service access and restart-safe lifecycle proof are release gates, not permission to run a legacy worker in the meantime.
+
+Independent VM review is available for explicitly evidence-only, text-only frozen revisions without inputs. It receives the retained before/after bytes and prior report as data, never the current checkout. Execution-required independent review remains blocked.
+
+## Disposable workers and unattended recovery
+
+Claude VM workers use the existing Pi `claude-code` subscription via OAuth. Pi handles renewal on the host at dispatch. No separate setup token or API-key fallback.
+
+The mandatory headless Pi backend keeps inference on the host without tools. For ordinary repository work it supports interactive checks in disposable guests with Python, BusyBox and optional pinned Node, and bounded named inputs. The model can inspect failures and revise its proposal; only the final execution can produce a candidate. No agent credentials or host mounts enter Linux. The collector recovers the stopped inventory before staging; unsupported configurations must refuse rather than fall back to host execution. Tracked executable text can be inspected and passed to guest interpreters as data but cannot be edited or promoted. There is no host shell, network, arbitrary dependency installation or persistent terminal. Evidence-only review has no check capability.
+
+The target is a worker that can lose its entire filesystem without deleting host data. Launch only against disposable copies, never a writable host checkout, host home or control socket. Destructive supervisor cleanup must stay inside its authorized scope even when directory names change. Automatic technical recovery should be quiet, bounded and visible in status; ask the operator only for authorization, unsafe or unresolved conditions, exhausted recovery or product decisions. Integration and semantic review remain explicit.
+
+This is incremental. Existing AgentFS workers are **not** host-isolated. The cutover applies to new dispatch only; it cannot protect an old running worker or promise unattended recovery of ambiguous state.
+
+A restart after a worker has published its result and proved cleanup should not force the operator to recover it by hand just because the collection deadline elapsed offline. The supervisor may recover those completed records without a launch or a new decision.
+
+For eligible headless repository runs the supervisor can replace a failed provider attempt after confirmed cleanup without asking the operator to rerun the wave. The same policy, backoff and evidence gates apply. Uncertain launches, integrity failures and exhausted routes remain visible.
+
 ## Worker tool caches
 
-Writable workers suppress Ruff caches and give mypy and compatible import-linter wrappers private scratch. On the worker’s launch PATH, `lint-imports` defaults to no cache and `coverage xml` writes a temporary report unless given an explicit output. Supported coverage versions also redirect XML from module and virtual-environment invocations; use `-o` for intentional outputs. Import-linter outside the launch PATH needs an explicit cache option. Workers retain inherited pytest options while disabling its cache provider. Explicit output choices remain subject to ownership checks. A rejected overlay stays rejected. Operators see the original failure separately from any cleanup trouble, including after reopening the run.
+Writable workers suppress Ruff caches and give mypy and compatible import-linter wrappers private scratch. On the worker’s launch PATH, `lint-imports` defaults to no cache and `coverage xml` writes a temporary report unless given an explicit output. Supported coverage versions also redirect XML from module and virtual-environment invocations; use `-o` for intentional outputs. Import-linter outside the launch PATH needs an explicit cache option. Workers retain inherited pytest options while disabling its cache provider. Explicit output choices remain subject to ownership checks. A rejected overlay stays rejected. Writable workers disable bytecode writes and redirect cooperating Python subprocesses that re-enable them to disposable scratch.
+
+Recovery target (not yet shipped): after confirmed shutdown, recover the original owned edits without another model call only if every extra write is independently verified new Python bytecode or its exclusive new directory. Report exclusions and return the candidate to normal integration and review, never automatic approval. If a confirmed technical failure prevents replay, automatically retry only after safe cleanup within the existing budget. Otherwise show the primary reason and private evidence reference. Operators see the original failure separately from any cleanup trouble, including after reopening the run.
 
 ## Worker resources increment
 
@@ -293,8 +327,8 @@ The saved file is `$PI_CODING_AGENT_DIR/claude-code-headers.json` (schemaVersion
 
 Pi extensions run with the user's full system access (`extensions/pi-agent-wave/README.md` "Security"; root `README.md` "Security"). The package bundles no external runtimes, credentials, user settings, databases or generated evidence (`package.json:files`).
 
-- **Credential preflight** (`scripts/delegate_core.py:preflight_agent_credentials`) checks the store of the agent that will execute the model, never another agent's. The three copies of that mapping must agree: `scripts/delegate_core.py:agent_for_model`, `scripts/doctor.mjs:agentForModel` and `lib/acpx-select.ts:selectAcpAgent`. Pi providers are checked with `pi auth check --provider <p> --json --no-refresh`; Codex with `CODEX_HOME/auth.json` (`OPENAI_API_KEY` or `tokens.access_token`); Claude with a mode-600 `PI_CLAUDE_OAUTH_TOKEN_FILE` or `~/.claude/.credentials.json`.
-- **Materialization**: `scripts/delegate_core.py:materialize_pi_credentials` writes an attempt-private mode-600 `auth.json` holding only the selected provider's entry (`materialize_credential_file`, `write_private_bytes`). The live `~/.pi/agent/auth.json` is never linked into an attempt; Codex and Claude credentials are copied the same way (`copy_credential_file`). Only the executing agent's configuration is delivered, as mode-600 regular-file snapshots (`copy_runtime_file`); Pi's `models-store.json` is a mutable catalog copy, and nothing is delivered as a symlink.
+- **Credential preflight** (`scripts/delegate_core.py:preflight_agent_credentials`) checks the store of the agent that will execute the model, never another agent's. The three copies of that mapping must agree: `scripts/delegate_core.py:agent_for_model`, `scripts/doctor.mjs:agentForModel` and `lib/acpx-select.ts:selectAcpAgent`. Pi providers are checked with `pi auth check --provider <p> --json --no-refresh`; Codex with `CODEX_HOME/auth.json` (`tokens.access_token`); Claude with Pi’s private `claude-code` OAuth entry.
+- **Materialization**: `scripts/delegate_core.py:materialize_pi_credentials` writes an attempt-private mode-600 `auth.json` holding only the selected provider's entry (`materialize_credential_file`, `write_private_bytes`). The live `~/.pi/agent/auth.json` is never linked into an attempt; Codex and Claude receive only access tokens in private host files. Only the executing agent's configuration is delivered, as mode-600 regular-file snapshots (`copy_runtime_file`); Pi's `models-store.json` is a mutable catalog copy, and nothing is delivered as a symlink.
 - **Claude self-writes**: Claude's attempt copies of `settings.json` and `.claude.json` are tolerated self-writes; `scripts/delegate_core.py:verify_provider_links` requires them still to be a mode-600 JSON object and records every change as `configurationSelfWrites`, never a boundary failure. Codex's attempt copy of `config.toml` may gain `[projects."<dir>"]` trust entries for directories inside the attempt, which Codex writes for every new working directory (each attempt runs in a fresh AgentFS mount): compared as TOML against a pristine copy kept in the attempt directory, anything else changed, a changed or removed existing entry, an entry outside the attempt, or a file that no longer parses still fails, and each accepted entry is recorded in `configurationSelfWrites` (2026-10-04, `tasks/handoff-codex-trust-selfwrite.md`). Every other snapshot keeps exact bytes.
 - **Codex full access**: macOS refuses a sandbox inside the AgentFS sandbox, so Codex's own Seatbelt wrapper failed every command (`sandbox_apply: Operation not permitted`). `scripts/delegate_core.py:provider_runtime_environment` sets `INITIAL_AGENT_MODE=agent-full-access` for Codex workers only, the `codex-acp` mode without Codex's sandbox and with approval policy `never`; Codex commands are confined by AgentFS like Pi and Claude workers, network included (`tasks/handoff-codex-full-access.md`). The variable is internal to `codex-acp` 1.10.0.
 - **Host services**: a service in `host-services.jsonc` runs on the host, outside the sandbox and its audit, only when the supervisor attaches it at `op=dispatch` (`lib/host-services.mjs`, `scripts/host_service_launcher.py`). Its loopback port has no authentication. Only tools whose writes are disposable belong there (`tasks/handoff-host-services.md`).

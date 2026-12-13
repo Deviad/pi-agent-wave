@@ -81,6 +81,9 @@ export interface SweepDependencies {
 	readonly runIds: () => readonly string[];
 	/** The existing `op=collect` capture, including its retention and run-directory cleanup. */
 	readonly collect: (candidate: CollectionCandidate, limits: CollectionLimits) => Promise<Record<string, unknown>>;
+	/** Only consume already published records. No launcher, dispatch or worker calls. */
+	readonly recoverPublished?: (candidate: CollectionCandidate) => boolean;
+	readonly replaceFailed?: (runId: string) => Promise<void>;
 	/**
 	 * False once this owner has been replaced (the session switched or ended). Checked before every capture
 	 * starts and before every delivery, so a sweep already in flight hands nothing to the next session.
@@ -288,7 +291,7 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 			}
 			const candidate: CollectionCandidate = { runId, operationId: operation.id, attemptKey: attempt.attemptKey, agentId: agent.id, agentName: agent.name, attemptDirectory, liveness, hasResultFile };
 			if (state.attempts >= maxAttempts || elapsed(nowMs, state.firstSeenAt) >= deadlineMs) {
-				failCollection(deps, report, candidate, `collection deadline exceeded after ${state.attempts} attempts`, nowMs);
+				finishExpired(deps, report, candidate, `collection deadline exceeded after ${state.attempts} attempts`, nowMs);
 				continue;
 			}
 			// Started here and awaited together below: one attempt's capture never waits for a sibling's.
@@ -298,6 +301,10 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 	await Promise.all(captures);
 
 	if (active()) {
+		if (deps.replaceFailed) for (const runId of owned) {
+			if (!active()) break;
+			await deps.replaceFailed(runId);
+		}
 		const deliveries: Promise<boolean>[] = [];
 		for (const target of deps.store.pendingCollectionNotifications(owned)) {
 			if (!active()) break;
@@ -365,11 +372,33 @@ async function captureCandidate(deps: SweepDependencies, report: SweepReport, ca
 	}
 	const reason = timedOut ? `collection timed out after ${timeoutMs} ms: ${outcome.reason}` : outcome.reason;
 	if (timedOut || counted.attempts >= bounds.maxAttempts || elapsed(bounds.clock(), counted.firstSeenAt) >= bounds.deadlineMs) {
-		failCollection(deps, report, candidate, reason, bounds.clock());
+		finishExpired(deps, report, candidate, reason, bounds.clock());
 	} else {
 		// Inside the bound this is a transient or still-incomplete capture; the next sweep retries it.
 		report.skipped.push({ attemptKey, reason: `retry-scheduled: ${reason}` });
 	}
+}
+
+function finishExpired(deps: SweepDependencies, report: SweepReport, candidate: CollectionCandidate, reason: string, now: number): void {
+	const { attemptKey, runId, operationId } = candidate;
+	const unlock = tryCollectionLock(deps.store.dbPath, attemptKey);
+	if (!unlock) {
+		report.skipped.push({ attemptKey, reason: "collection-locked-by-another-process" });
+		return;
+	}
+	try {
+		if (deps.active?.() === false || !deps.runIds().includes(runId) || deps.store.getRun(runId).status !== "active") return;
+		const current = deps.store.runtimeAttemptByOperation(operationId);
+		if (!current || current.attemptKey !== attemptKey || current.outcome || current.supersededAt || deps.store.collectionState(attemptKey).failedAt) return;
+		try {
+			deps.recoverPublished?.(candidate);
+		} catch (error) {
+			reason += `; published settlement recovery refused: ${error instanceof Error ? error.message : String(error)}`;
+		}
+		// Disposal may throw after the durable settlement. Never issue a second, conflicting outcome.
+		if (deps.store.runtimeAttempt(attemptKey).outcome) report.collected.push(attemptKey);
+		else failCollection(deps, report, candidate, reason, now);
+	} finally { unlock(); }
 }
 
 /**

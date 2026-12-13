@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { parseRuntimeSettleConfig, settleRuntimeWorker } from "../scripts/runtime-settle.ts";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { RuntimeContentStore } from "../lib/runtime-content.ts";
+import { parseRuntimeStagingManifest, stageVmDelta } from "../lib/runtime-staging.ts";
+
+test("VM operations observe staged checkpoint, never an existing host destination", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-vm-op-"));
+	try {
+		const workerResultPath = join(root, "result");
+		writeFileSync(workerResultPath, JSON.stringify({ schemaVersion: 2, resultContract: "runtime-v1", attemptKey: "worker", outputDir: root, output: { outcome: { kind: "exited", exitCode: 0 }, capture: { sessionId: "session", captureStatus: "complete" } } }));
+		writeFileSync(join(root, "public-answer.txt"), "Saved.\nVERDICT: DONE");
+		const vmDelta = { attemptKey: "worker", baseRevision: "vm-create-only", ownedPaths: ["out"], edits: { out: JSON.stringify({ jobsSaved: 3, status: "ok" }) } };
+		const config = parseRuntimeSettleConfig({ schemaVersion: 1, ...vmDelta, workerResultPath, kind: "operational", baseDir: root, checkpointPath: "out", readOnly: false, snapshotPath: null, vmProof: "proof", vmDelta, evidencePath: join(root, "evidence"), dbPath: join(root, "graph.db") });
+		const { candidate } = settleRuntimeWorker(config);
+		assert.ok(candidate?.kind === "operational");
+		assert.equal(candidate.checkpoint?.jobsSaved, 3);
+		writeFileSync(join(root, "out"), "host");
+		assert.throws(() => settleRuntimeWorker(config), /destination exists/);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("native VM staging binds the stopped edit to ownership and preserves exact bytes", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-native-"));
+	try {
+		const store = new RuntimeContentStore(join(root, "graph.db"));
+		const input = { baseDir: root, baseRevision: "revision", attemptKey: "worker", ownedPaths: [join(root, "pkg")] };
+		const delta = { attemptKey: "worker", baseRevision: "revision", ownedPaths: ["pkg"], edits: { "pkg/file": "é\r\n" } };
+		const result = stageVmDelta(input, delta, store);
+		const manifest = parseRuntimeStagingManifest(JSON.parse(store.read(result.manifest, 4096).toString()));
+		assert.deepEqual(manifest.ownedPaths, ["pkg"]);
+		assert.deepEqual(manifest.changes, [{ path: "pkg/file", after: result.files[0], mode: 0o644 }]);
+		assert.deepEqual(store.read(result.files[0], 1024), Buffer.from("é\r\n"));
+		const binary = stageVmDelta(input, { ...delta, edits: { "pkg/image": "\0/wA=" } }, store);
+		assert.deepEqual(store.read(binary.files[0], 1024), Buffer.from([255, 0]));
+		assert.throws(() => stageVmDelta(input, { ...delta, edits: { "pkg/image": "\0!!" } }, store));
+		for (const override of [{ attemptKey: "other" }, { baseRevision: "other" }, { ownedPaths: ["other"] }, { edits: {} },
+			{ edits: { "pkg/file": "a", "pkg/FILE": "b" } }, { edits: { "pkg/a": "a", "pkg/a/b": "b" } }]) {
+			assert.throws(() => stageVmDelta(input, { ...delta, ...override }, store));
+		}
+		for (const path of ["pkg2/a", "pkg/../outside", "pkg/.git/config", "pkg/__pycache__/x", "pkg/a.pyc", "/pkg/file"]) {
+			assert.throws(() => stageVmDelta(input, { ...delta, edits: { [path]: "x" } }, store));
+		}
+		symlinkSync(tmpdir(), join(root, "pkg"));
+		assert.throws(() => stageVmDelta(input, delta, store));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});

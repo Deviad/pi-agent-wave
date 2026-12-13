@@ -78,10 +78,12 @@ describe("headless Pi ACP stdio lifecycle", () => {
 		assert.deepEqual(result.settings, { compaction: { enabled: true }, defaultModel: "claude-fable-5", defaultProvider: "anthropic", defaultThinkingLevel: "high", packages: [], retry: { enabled: true } });
 	});
 
-	test("production launcher retains the AgentFS to acpx-worker argv and bounded diagnostics", () => {
+	test("production launcher uses the VM broker and retains bounded diagnostics", () => {
 		const source = readFileSync(join(packageRoot, "scripts/delegate_core.py"), "utf8");
-		assert.ok(source.includes('shlex.quote(agentfs_executable), "run", "--session"'));
-		assert.ok(source.includes('shlex.quote(str(ACPX_WORKER))'));
+		const broker = readFileSync(join(packageRoot, "scripts/vm_dispatch.py"), "utf8");
+		assert.doesNotMatch(source, /shlex\.quote\(agentfs_executable\)/);
+		assert.match(broker, /shlex\.join\(\[node_executable, '--experimental-strip-types', str\(SCRIPTS \/ 'acpx-worker.ts'\)/);
+		assert.match(broker, /vm_broker\.py/);
 		assert.match(source, /stdin=subprocess\.DEVNULL/);
 		assert.match(source, /start_new_session=True/);
 		const supervisor = readFileSync(join(packageRoot, "scripts/headless_supervisor.py"), "utf8");

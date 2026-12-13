@@ -258,6 +258,8 @@ def credential_case(case: str) -> dict[str, object]:
     codex_home = root / "codex-home"
     codex_home.mkdir()
     saved_codex = os.environ.get("CODEX_HOME")
+    saved_agent = os.environ.get('PI_CODING_AGENT_DIR')
+    os.environ['PI_CODING_AGENT_DIR'] = str(home / '.pi' / 'agent')
     saved_claude = os.environ.get("PI_CLAUDE_OAUTH_TOKEN_FILE")
     os.environ["CODEX_HOME"] = str(codex_home)
     os.environ.pop("PI_CLAUDE_OAUTH_TOKEN_FILE", None)
@@ -317,6 +319,10 @@ def credential_case(case: str) -> dict[str, object]:
             os.environ.pop("CODEX_HOME", None)
         else:
             os.environ["CODEX_HOME"] = saved_codex
+        if saved_agent is None:
+            os.environ.pop('PI_CODING_AGENT_DIR', None)
+        else:
+            os.environ['PI_CODING_AGENT_DIR'] = saved_agent
         if saved_claude is not None:
             os.environ["PI_CLAUDE_OAUTH_TOKEN_FILE"] = saved_claude
         shutil.rmtree(root, ignore_errors=True)

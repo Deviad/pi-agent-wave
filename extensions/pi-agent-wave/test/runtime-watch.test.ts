@@ -243,6 +243,7 @@ test("agent list opens on registered dispatch only", async t => {
 	const originalEnv = { ...process.env };
 	try {
 		const privateRunDir = join(dir, "runs", "delegate-graph-herdr-private-run"); mkdirSync(privateRunDir, { recursive: true });
+		process.env.PI_WAVE_VM_IMAGES = dir;
 		let startBehaviour: "register" | "preflight" = "preflight";
 		let planned: ReturnType<typeof createHeadlessAcpxAttemptIdentity> | null = null;
 		const tool = await harnessWith(dir, async (_command, args) => {
@@ -252,12 +253,12 @@ test("agent list opens on registered dispatch only", async t => {
 				const identity = planned!;
 				const attemptDir = join(privateRunDir, "acpx", "worker-1"); mkdirSync(join(attemptDir, "runtime-output"), { recursive: true });
 				const cancel = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancel, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-				return { code: 0, stdout: JSON.stringify({ agent: "worker-1", "acpx-session": identity.sessionName, "acp-agent": "codex", "acpx-attempt-key": identity.attemptKey, "agentfs-session": identity.agentFsSession, "agentfs-db": join(attemptDir, "delta.db"), "acpx-cancel-script": cancel }), stderr: "", killed: false };
+				return { code: 0, stdout: JSON.stringify({ agent: "worker-1", "acpx-session": identity.sessionName, "acp-agent": "pi", "acpx-attempt-key": identity.attemptKey, "agentfs-session": identity.sessionName, "agentfs-db": join(attemptDir, "vm.db"), "acpx-cancel-script": cancel }), stderr: "", killed: false };
 			}
 			throw new Error(`unexpected execution: ${args.join(" ")}`);
 		});
 		const tui = fakeTui("tui", dir);
-		const init = parsed(await tool.execute("init", { op: "init", story: "list", graph: "research", task: "Investigate", modelPolicy: { kind: "model", model: "openai-codex/gpt-5.6-sol", reason: "fixture" } }, undefined, () => {}, tui.ctx));
+		const init = parsed(await tool.execute("init", { op: "init", story: "list", graph: "research", task: "Investigate", modelPolicy: { kind: "model", model: "fixture/local", reason: "fixture" } }, undefined, () => {}, tui.ctx));
 		assert.equal(init.error, undefined, JSON.stringify(init));
 		const runId: string = init.state.runId; const operation = init.next.operations[0];
 		assert.deepEqual(tui.widgets, [], "graph initialization opens nothing");
@@ -274,7 +275,7 @@ test("agent list opens on registered dispatch only", async t => {
 		const early = parsed(await tool.execute("dispatch", { op: "dispatch", runId, operationId: retried.id, transport: "headless" }, undefined, () => {}, tui.ctx));
 		assert.match(early.error, /retry not ready/);
 		t.mock.timers.tick(1);
-		planned = createHeadlessAcpxAttemptIdentity({ runId, operationId: retried.id, role: "thinker", modelAttempt: retried.model_attempt, transientAttempt: retried.transient_attempts, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
+		planned = createHeadlessAcpxAttemptIdentity({ runId, operationId: retried.id, role: "thinker", modelAttempt: retried.model_attempt, transientAttempt: retried.transient_attempts, selectedModel: "fixture/local", agent: "pi" });
 		const events: string[] = [];
 		const dispatched = parsed(await tool.execute("dispatch", { op: "dispatch", runId, operationId: retried.id, transport: "headless" }, undefined, (u: unknown) => events.push(parsed(u).kind as string), tui.ctx));
 		assert.equal(dispatched.error, undefined, JSON.stringify(dispatched));
@@ -286,7 +287,7 @@ test("agent list opens on registered dispatch only", async t => {
 		// A headless worker registers no pane, so the row's activity comes from its published stream; this
 		// fixture publishes none, so the row says so rather than naming a capture file.
 		await until(() => tui.last()?.[1]?.includes("no live stream") ?? false);
-		assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| running \| gpt-5\.6-sol \| \(no live stream:/, "a worker that publishes nothing says so in its row");
+		assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| running \| local \| \(no live stream:/, "a worker that publishes nothing says so in its row");
 	} finally { process.env = originalEnv; }
 });
 

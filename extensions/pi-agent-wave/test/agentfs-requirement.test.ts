@@ -24,7 +24,7 @@ function registrationTrap(): ExtensionAPI {
 	return new Proxy({}, { get(_target, property) { throw new Error(`registration attempted through ${String(property)}`); } }) as ExtensionAPI;
 }
 
-describe("mandatory AgentFS prerequisite", () => {
+describe("legacy AgentFS probe is independent of registration", () => {
 	test("uses a direct executable argv boundary", () => {
 		const calls: Array<{ command: string; args: readonly string[]; shell: boolean }> = [];
 		requireAgentFs({}, (command, args, options) => {
@@ -34,7 +34,7 @@ describe("mandatory AgentFS prerequisite", () => {
 		assert.deepEqual(calls, [{ command: "agentfs", args: ["--version"], shell: false }]);
 	});
 
-	test("fails before registration when AgentFS is missing or mismatched", () => {
+	test("reaches registration when AgentFS is missing or mismatched", () => {
 		const directory = mkdtempSync(join(tmpdir(), "pi-agent-wave-agentfs-"));
 		directories.push(directory);
 		executable(directory, "herdr", "herdr 0.8.0");
@@ -43,8 +43,8 @@ describe("mandatory AgentFS prerequisite", () => {
 		process.env.HERDR_ENV = "1";
 		process.env.HERDR_WORKSPACE_ID = "workspace:test";
 		process.env.HERDR_TAB_ID = "tab:test";
-		assert.throws(() => delegateGraphExtension(registrationTrap()), /requires AgentFS 0\.6\.4/);
+		assert.throws(() => delegateGraphExtension(registrationTrap()), /registration attempted through on/);
 		executable(directory, "agentfs", "agentfs v0.6.3");
-		assert.throws(() => delegateGraphExtension(registrationTrap()), /requires AgentFS 0\.6\.4; found 0\.6\.3/);
+		assert.throws(() => delegateGraphExtension(registrationTrap()), /registration attempted through on/);
 	});
 });

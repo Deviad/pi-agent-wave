@@ -1,4 +1,6 @@
-import { lstatSync, realpathSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 /**
@@ -61,7 +63,7 @@ export function assertRunDirectory(dbPath: string, candidate: unknown): string {
 	// Only the parent is resolved: a run directory that is itself a symbolic link keeps its own name here
 	// and is refused by removeRunDirectory, instead of being followed to wherever it points.
 	const parent = settled(dirname(lexical));
-	const roots = [runRootFor(dbPath), LEGACY_RUN_ROOT].map(settled);
+	const roots = [join(settled(dirname(resolve(dbPath))), "runs"), settled(LEGACY_RUN_ROOT)];
 	if (!roots.includes(parent)) {
 		throw new RunDirectoryError(`refusing ${lexical}: it is not directly inside the run root ${runRootFor(dbPath)}`);
 	}
@@ -130,7 +132,7 @@ export function removeRunDirectory(dbPath: string, candidate: unknown): boolean 
 		throw error;
 	}
 	if (!isDirectory) throw new RunDirectoryError(`refusing ${owned}: it is not a directory`);
-	rmSync(owned, { recursive: true, force: true });
+	removeGraphChild(dirname(owned), basename(owned));
 	return true;
 }
 
@@ -143,6 +145,16 @@ export function removeNamedChild(parent: string, name: string): boolean {
 	const base = resolve(parent);
 	const target = resolve(base, name);
 	if (dirname(target) !== base) return false;
-	rmSync(target, { recursive: true, force: true });
+	removeGraphChild(join(settled(dirname(base)), basename(base)), name);
 	return true;
+}
+
+// Node recursive removal cannot anchor the walk to a directory descriptor. Use the same
+// isolated Python primitive as launcher cleanup; never fall back to an unchecked path.
+function removeGraphChild(parent: string, name: string): void {
+	const helper = fileURLToPath(new URL("../scripts/cleanup_tree.py", import.meta.url));
+	const result = spawnSync("python3", ["-I", "-S", helper, parent, name], { encoding: "utf8", timeout: 60_000 });
+	if (result.error || result.status !== 0) {
+		throw new RunDirectoryError(`refusing cleanup of ${join(parent, name)}: ${result.error?.message ?? (result.stderr.trim() || "cleanup did not finish")}`);
+	}
 }

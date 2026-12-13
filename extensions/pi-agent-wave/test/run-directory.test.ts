@@ -115,6 +115,24 @@ describe("run directory ownership", () => {
 		assertBystanders(t);
 	});
 
+	test("linked graph subdirectories cannot redirect run cleanup or evidence pruning", () => {
+		const t = tree();
+		const other = join(t.people, "shared");
+		const name = `${RUN_DIRECTORY_PREFIX}unrelated`;
+		mkdirSync(join(other, name));
+		const alias = join(t.home, "second-graph");
+		mkdirSync(alias);
+		symlinkSync(other, join(alias, "runs"));
+		assert.throws(() => removeRunDirectory(join(alias, "graph.db"), join(alias, "runs", name)), RunDirectoryError);
+		assert.ok(existsSync(join(other, name)));
+		for (const kind of ["evidence", "failures"]) {
+			symlinkSync(other, join(alias, kind));
+			assert.throws(() => removeNamedChild(join(alias, kind), name), RunDirectoryError);
+			assert.ok(existsSync(join(other, name)));
+		}
+		assertBystanders(t);
+	});
+
 	test("a named child is removed only when the name is a single path component", () => {
 		const t = tree();
 		const evidence = join(t.graphHome, "evidence");

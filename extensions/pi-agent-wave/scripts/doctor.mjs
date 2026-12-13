@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAgentDir, resolveCatalogPath, resolveFzfPath, resolveRoutingPath } from "../lib/agent-paths.mjs";
 import { analyzeCatalog, isLocalModel, loadCatalog } from "../lib/catalog.mjs";
@@ -74,20 +74,19 @@ export function inspectRouteCredential(agent, model, agentDir) {
 		if (!existsSync(auth)) return { usable: false, reason: `no credential at ${auth}; run codex logout && codex login` };
 		let payload;
 		try { payload = JSON.parse(readFileSync(auth, "utf8")); } catch { return { usable: false, reason: `credential at ${auth} is not parseable JSON; run codex logout && codex login` }; }
-		if (payload && payload.OPENAI_API_KEY) return { usable: true, kind: "api_key" };
-		if (payload && payload.tokens && payload.tokens.access_token) return { usable: true, kind: String(payload.auth_mode || "chatgpt") };
-		return { usable: false, reason: `credential at ${auth} has neither OPENAI_API_KEY nor tokens.access_token; run codex logout && codex login` };
+		if (typeof payload?.tokens?.access_token === "string" && payload.tokens.access_token.trim()) return { usable: true, kind: String(payload.auth_mode || "chatgpt") };
+		return { usable: false, reason: `credential at ${auth} requires tokens.access_token; run codex logout && codex login` };
 	}
-	const tokenFile = process.env.PI_CLAUDE_OAUTH_TOKEN_FILE;
-	if (tokenFile) {
-		try {
-			const metadata = statSync(tokenFile);
-			if (metadata.isFile() && (metadata.mode & 0o077) === 0) return { usable: true, kind: "token-file" };
-		} catch { /* fall through to the store check */ }
-		return { usable: false, reason: "PI_CLAUDE_OAUTH_TOKEN_FILE is not a mode-600 regular file; run claude setup-token" };
-	}
-	if (existsSync(join(homedir(), ".claude", ".credentials.json"))) return { usable: true, kind: "credentials-file" };
-	return { usable: false, reason: "no Claude credential; set PI_CLAUDE_OAUTH_TOKEN_FILE to a mode-600 token file or sign in with claude" };
+	const missing = { usable: false, reason: "Pi claude-code OAuth required; sign in to claude-code in Pi" };
+	try {
+		const path = join(agentDir, "auth.json");
+		const file = lstatSync(path);
+		if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o077)) return missing;
+		const entry = JSON.parse(readFileSync(path, "utf8"))?.["claude-code"];
+		if (entry?.type !== "oauth" || typeof entry.access !== "string" || !/^sk-ant-oat[!-~]{30,}$/.test(entry.access) || !Number.isSafeInteger(entry.expires) || entry.expires <= 0) return missing;
+		if (entry.expires > Date.now()) return { usable: true, kind: "oauth" };
+		return typeof entry.refresh === "string" && entry.refresh.trim() ? { usable: true, kind: "oauth-refresh-required" } : missing;
+	} catch { return missing; }
 }
 
 export function runDoctor(argv = process.argv.slice(2)) {
@@ -116,26 +115,15 @@ export function runDoctor(argv = process.argv.slice(2)) {
 			const probe = runExternal("acpx", [agent, "--help"]);
 			checks.push(probe.status === 0 ? check(`acpx-${agent}-adapter`, "ok", `${agent} registered`) : check(`acpx-${agent}-adapter`, "fail", `${agent} adapter unavailable`));
 		}
-		try {
-			const tokenPath = process.env.PI_CLAUDE_OAUTH_TOKEN_FILE;
-			if (!tokenPath) throw new Error("missing");
-			const metadata = statSync(tokenPath);
-			const token = readFileSync(tokenPath, "utf8").trim();
-			checks.push(metadata.isFile() && (metadata.mode & 0o077) === 0 && token.startsWith("sk-ant-oat")
-				? check("claude-setup-token", "ok", "mode-600 token file is ready")
-				: check("claude-setup-token", "warn", "token file is invalid or not private"));
-		} catch {
-			checks.push(check("claude-setup-token", "warn", "PI_CLAUDE_OAUTH_TOKEN_FILE is not configured"));
-		}
+		const claude = inspectRouteCredential("claude", "claude-code/", agentDir);
+		checks.push(claude.usable ? check("claude-pi-oauth", claude.kind === "oauth" ? "ok" : "warn", claude.kind)
+			: check("claude-pi-oauth", "warn", claude.reason));
 	}
-	const agentfs = runExternal("agentfs", ["--version"]);
-	if (agentfs.error || agentfs.status !== 0) checks.push(check("agentfs-executable", "fail", "agentfs is unavailable"));
-	else {
-		const version = observedVersion(agentfs);
-		checks.push(check("agentfs-executable", "ok", "agentfs"));
-		checks.push(version === "0.6.4" ? check("agentfs-version", "ok", version) : check("agentfs-version", "fail", `expected 0.6.4, found ${version}`));
-		const sandbox = runExternal("agentfs", ["run", "--help"]);
-		checks.push(["darwin", "linux"].includes(process.platform) && sandbox.status === 0 ? check("agentfs-platform-sandbox", "ok", process.platform) : check("agentfs-platform-sandbox", "fail", `unsupported or unavailable on ${process.platform}`));
+	const images = process.env.PI_WAVE_VM_IMAGES;
+	{
+		const present = images && isAbsolute(images) && ["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(images, name), { throwIfNoEntry: false })?.isFile());
+		checks.push(present ? check("vm-images", "ok", "files present; dispatch verifies digests") : check("vm-images", "fail", "PI_WAVE_VM_IMAGES must identify the pinned kernel and root archive"));
+		checks.push(process.platform === "darwin" && process.arch === "arm64" ? check("vm-platform", "ok", "Apple silicon") : check("vm-platform", "fail", "Apple silicon required"));
 	}
 
 	// Agent-directory resolution
