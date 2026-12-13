@@ -33,7 +33,7 @@ import { parseWorkerTransportKind } from "./lib/worker-transport.ts";
 import { DEFAULT_IGNORED_PATHS, ownedRelativePaths, realpathExistingPrefix } from "./lib/agentfs-sandbox.ts";
 import { ORPHAN_RECOVERY, runLiveness } from "./lib/liveness.ts";
 import { assertRunDirectory, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
-import { resolveAgentDir } from "./lib/agent-paths.mjs";
+import { resolveAgentDir, resolveVmImages } from "./lib/agent-paths.mjs";
 import { syncClaudeHeaders } from "./lib/claude-auth-config.ts";
 import { attachHostServices, loadHostServices, resolveHostServicesPath, type AttachedHostService } from "./lib/host-services.mjs";
 import type { AgentRow, VisibleTransport } from "./store.ts";
@@ -1315,7 +1315,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const hostServices: AttachedHostService[] = params.hostServices
 						? attachHostServices(loadHostServices(resolveHostServicesPath(resolveAgentDir())), params.hostServices)
 						: [];
-					const vmImages = process.env.PI_WAVE_VM_IMAGES;
+					const vmImages = resolveVmImages();
+					if (process.env.PI_WAVE_VM_IMAGES === undefined && !["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(vmImages, name), { throwIfNoEntry: false })?.isFile())) {
+						throw new Error(`[dispatch_precondition] Install the pinned kernel and root archive in ${vmImages} or set PI_WAVE_VM_IMAGES; host execution is disabled`);
+					}
 					if (!vmImages || !isAbsolute(vmImages)) throw new Error("[dispatch_precondition] PI_WAVE_VM_IMAGES must identify an absolute VM image directory; host execution is disabled");
 					if (selectedModel.startsWith('claude-code/')) await checkClaudeHeaders(ctx, true);
 					const workerTransport = params.transport ? parseWorkerTransportKind(params.transport) : "headless";

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveAgentDir, resolveCatalogPath, resolveFzfPath, resolveRoutingPath } from "../lib/agent-paths.mjs";
+import { resolveAgentDir, resolveCatalogPath, resolveFzfPath, resolveRoutingPath, resolveVmImages } from "../lib/agent-paths.mjs";
 import { analyzeCatalog, isLocalModel, loadCatalog } from "../lib/catalog.mjs";
 import { parseJsonc } from "../lib/jsonc.mjs";
 import { detectPiFzf, fzfCommandTargets, packageRoutePicker } from "../lib/pi-fzf.mjs";
@@ -119,10 +119,10 @@ export function runDoctor(argv = process.argv.slice(2)) {
 		checks.push(claude.usable ? check("claude-pi-oauth", claude.kind === "oauth" ? "ok" : "warn", claude.kind)
 			: check("claude-pi-oauth", "warn", claude.reason));
 	}
-	const images = process.env.PI_WAVE_VM_IMAGES;
+	const images = resolveVmImages();
 	{
 		const present = images && isAbsolute(images) && ["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(images, name), { throwIfNoEntry: false })?.isFile());
-		checks.push(present ? check("vm-images", "ok", "files present; dispatch verifies digests") : check("vm-images", "fail", "PI_WAVE_VM_IMAGES must identify the pinned kernel and root archive"));
+		checks.push(present ? check("vm-images", "ok", "files present; dispatch verifies digests") : check("vm-images", "fail", `Missing VM images in ${images}; install the pinned kernel and root archive or set PI_WAVE_VM_IMAGES to an absolute directory`));
 		checks.push(process.platform === "darwin" && process.arch === "arm64" ? check("vm-platform", "ok", "Apple silicon") : check("vm-platform", "fail", "Apple silicon required"));
 	}
 

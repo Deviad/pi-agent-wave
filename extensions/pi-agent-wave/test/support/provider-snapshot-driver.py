@@ -170,7 +170,11 @@ def materialization_case(case: str) -> dict[str, object]:
         (home / ".codex").mkdir()
         live = home / ".codex" / "auth.json"
         live.write_text(json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"access_token": "access", "refresh_token": "refresh"}, "last_refresh": "now"}), encoding="utf-8")
-        model = "openai-codex/gpt-6-astra"
+        model = "openai-codex/fixture-model"
+        catalog = home / ".pi" / "agent" / "models.json"
+        entry = dict(id=model.split('/', 1)[1], contextWindow=42000, maxTokens=3000)
+        catalog.write_text(json.dumps({'providers': {'openai-codex': {'models': [entry]}}}), encoding='utf-8')
+        os.environ['PI_MODEL_CATALOG'] = str(catalog)
         private = attempt / "providers" / "codex" / "auth.json"
     else:
         (home / ".claude").mkdir()

@@ -2,6 +2,10 @@ import { mkdtempSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export function resolveVmImages() {
+	return process.env.PI_WAVE_VM_IMAGES ?? join(homedir(), ".cache", "pi-agent-wave");
+}
+
 export const ROUTING_FILENAME = "model-routing.jsonc";
 export const CATALOG_FILENAME = "models.json";
 export const FZF_FILENAME = "fzf.json";

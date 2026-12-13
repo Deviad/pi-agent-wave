@@ -180,13 +180,23 @@ class MandatoryVM(unittest.TestCase):
 
     def test_refuse_before_runtime_or_credential_access(self):
         from argparse import Namespace
-        with patch.dict(os.environ, {}, clear=True), patch.object(core, 'require_worker_runtime', side_effect=AssertionError('runtime reached')):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'HOME': home}, clear=True), patch.object(core, 'require_worker_runtime', side_effect=AssertionError('runtime reached')):
             for value in (None, '', 'relative'):
                 args = Namespace(vm_images=value)
                 with self.assertRaisesRegex(core.DelegateError, 'PI_WAVE_VM_IMAGES'):
                     core.command_start(args)
                 with self.assertRaisesRegex(core.DelegateError, 'PI_WAVE_VM_IMAGES'):
                     core.prepare_acpx_attempt(Path('.'), args, {}, 'fixture', 'test', Path('task'), 'implement')
+            cache = Path(home) / '.cache/pi-agent-wave'
+            cache.mkdir(parents=True)
+            for name in ('Image', 'noble-server-cloudimg-arm64-root.tar.xz'):
+                (cache / name).touch()
+            self.assertEqual(core.required_vm_images(Namespace()), str(cache))
+            os.environ['PI_WAVE_VM_IMAGES'] = home
+            self.assertEqual(core.required_vm_images(Namespace()), home)
+            os.environ['PI_WAVE_VM_IMAGES'] = ''
+            with self.assertRaisesRegex(core.DelegateError, 'PI_WAVE_VM_IMAGES'):
+                core.required_vm_images(Namespace())
 
 
 class StoppedCollection(unittest.TestCase):
@@ -344,6 +354,9 @@ raise SystemExit(7)'''
     def test_codex_session(self):
         self.run_attempt(True, model='openai-codex/gpt-5.4')
 
+    def test_operator_catalog_session(self):
+        self.run_attempt(True, model='openai-codex/fixture-model')
+
     @unittest.skipUnless(os.environ.get('WAVE_TEST_ONLINE_IMAGES'), 'requires explicit network opt-in')
     def test_online_service_and_binary(self):
         self.run_attempt(False, online=True)
@@ -467,7 +480,16 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 store = root / 'auth.json'
                 store.write_text(json.dumps({'claude-code': dict(type='oauth', access='sk-ant-oat' + 'x' * 40, expires=9000000000000)}))
                 store.chmod(0o600)
-            provider_env = nullcontext() if provider_id == 'claude-code' else patch.object(core, 'provider_runtime_environment', return_value=(credentials, []))
+            if provider_id == 'openai-codex':
+                os.environ['CODEX_HOME'] = str(root)
+                (root / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'synthetic'}}))
+                catalog = root / 'custom.json'
+                os.environ['PI_MODEL_CATALOG'] = str(catalog)
+                entry = dict(id=model_id, contextWindow=42000, maxTokens=3000, apiKey='private')
+                catalog.write_text(json.dumps({'providers': {provider_id: {'models': [entry]}}}))
+                if model_id == 'fixture-model':
+                    fake.write_text(fake.read_text().replace('set -eu\n', 'set -eu\ngrep -Fq fixture-model "$PI_CODING_AGENT_DIR/models.json"\n! grep -Fq private "$PI_CODING_AGENT_DIR/models.json"\n'))
+            provider_env = nullcontext() if provider_id != 'offline' else patch.object(core, 'provider_runtime_environment', return_value=(credentials, []))
             with patch.object(core, 'ACTIVE_TRANSPORT', 'headless'), provider_env:
                 resource, environment = core.prepare_acpx_attempt(private, args, {'run_label': uuid.uuid4().hex}, 'fixture', model, task, node)
             if provider_id != 'offline':

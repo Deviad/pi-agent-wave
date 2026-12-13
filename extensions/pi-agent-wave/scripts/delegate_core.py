@@ -646,12 +646,12 @@ def agent_for_model(model: str) -> str:
     return "pi"
 
 
-def claude_agent_dir(real_home: Path) -> Path:
+def provider_agent_dir(real_home: Path) -> Path:
     return Path(os.environ.get('PI_CODING_AGENT_DIR') or real_home / '.pi' / 'agent').expanduser().resolve()
 
 
 def snapshot_claude_headers(real_home: Path, destination: Path) -> dict[str, Any] | None:
-    source = claude_agent_dir(real_home) / 'claude-code-headers.json'
+    source = provider_agent_dir(real_home) / 'claude-code-headers.json'
     try:
         with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
             info = os.fstat(handle.fileno())
@@ -675,7 +675,7 @@ def snapshot_claude_headers(real_home: Path, destination: Path) -> dict[str, Any
 
 def claude_oauth(real_home: Path) -> tuple[str, int]:
     failure = 'worker preflight: valid Pi claude-code OAuth required; sign in to claude-code in Pi'
-    source = claude_agent_dir(real_home) / 'auth.json'
+    source = provider_agent_dir(real_home) / 'auth.json'
     try:
         with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
             info = os.fstat(handle.fileno())
@@ -700,7 +700,7 @@ def claude_access_token(real_home: Path, private_home: Path, command_runner: Any
     token, expires = claude_oauth(real_home)
     if expires > time.time() * 1000:
         return token
-    agent_dir = claude_agent_dir(real_home)
+    agent_dir = provider_agent_dir(real_home)
     # The provider core can otherwise probe the Keychain or run a paid Claude CLI
     # prompt on refresh failure. Only the absolute Node executable is needed.
     # A non-directory HOME also prevents the core's CLI credential write-back.
@@ -810,6 +810,23 @@ def materialize_credential_file(destination: Path, content: str) -> dict[str, st
     }
 
 
+def snapshot_codex_model(real_home: Path, destination: Path, model: str) -> dict[str, str] | None:
+    env = {'HOME': str(real_home), 'PI_CODING_AGENT_DIR': str(provider_agent_dir(real_home))}
+    if os.environ.get('PI_MODEL_CATALOG'):
+        env['PI_MODEL_CATALOG'] = os.environ['PI_MODEL_CATALOG']
+    try:
+        result = subprocess.run([NODE, '--experimental-strip-types', str(SCRIPT_DIR / 'vm-provider.mjs'),
+                                 '--resolve-codex', model], env=env, capture_output=True, check=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DelegateError(f'[dispatch_precondition] Cannot resolve {model} in Pi AI or the Pi model catalog; check PI_MODEL_CATALOG') from error
+    data = result.stdout.strip()
+    if data == b'null':
+        return None
+    target = destination / 'models.json'
+    write_private_bytes(target, data)
+    return {'kind': 'snapshot', 'link': str(target), 'sha256': hashlib.sha256(data).hexdigest(), 'mode': '0o600'}
+
+
 def copy_codex_token(source: Path, destination: Path) -> dict[str, str]:
     try:
         token = json.loads(source.read_bytes())['tokens']['access_token']
@@ -900,6 +917,9 @@ def provider_runtime_environment(attempt_dir: Path, acpx_home: Path, real_home: 
     if agent == "pi":
         links.append(materialize_pi_credentials(pi_agent_dir, real_home, provider, selected_model, command_runner=command_runner))
     elif agent == "codex":
+        model_snapshot = snapshot_codex_model(real_home, pi_agent_dir, selected_model)
+        if model_snapshot:
+            links.append(model_snapshot)
         codex_auth = Path(os.environ.get("CODEX_HOME") or (real_home / ".codex")) / "auth.json"
         links.append(copy_codex_token(codex_auth, codex_home / "auth.json"))
     configuration = {
@@ -996,6 +1016,11 @@ def required_vm_images(args: argparse.Namespace) -> str:
     images = getattr(args, 'vm_images', None)
     if images is None:
         images = os.environ.get('PI_WAVE_VM_IMAGES')
+    if images is None:
+        cache = Path.home() / '.cache' / 'pi-agent-wave'
+        if not all((cache / name).is_file() for name in ('Image', 'noble-server-cloudimg-arm64-root.tar.xz')):
+            raise DelegateError(f'[dispatch_precondition] Install the pinned kernel and root archive in {cache} or set PI_WAVE_VM_IMAGES; host execution is disabled')
+        images = str(cache)
     if not images or not Path(images).is_absolute():
         raise DelegateError('[dispatch_precondition] PI_WAVE_VM_IMAGES must identify an absolute VM image directory; host execution is disabled')
     return images

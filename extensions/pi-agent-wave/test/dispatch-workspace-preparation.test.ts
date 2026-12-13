@@ -44,7 +44,7 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 				if (args[args.indexOf("--workspace-mode") + 1] === "home") invocations.push("vm-home");
 				if (interruptedStart) return { code: -1, stdout: "", stderr: "launcher interrupted", killed: true };
 				const get = (name: string) => { const i = args.indexOf(name); assert.ok(i >= 0); return args[i + 1]; };
-				if (process.env.PI_WAVE_VM_IMAGES) assert.equal(get("--vm-images"), fx.root);
+				assert.equal(get("--vm-images"), process.env.PI_WAVE_VM_IMAGES ?? join(fx.root, '.cache', 'pi-agent-wave'));
 				lastTask = readFileSync(get("--task-file"), "utf8");
 				const manifest = join(args[args.indexOf("start") + 1], "vm-inputs.json");
 				if (existsSync(manifest)) vmInputs = JSON.parse(readFileSync(manifest, "utf8"));
@@ -267,6 +267,7 @@ test("VM mode refuses Herdr before host preparation or launcher creation", async
 		const run = await fx.init();
 		const result = await fx.execute({ op: "dispatch", ...run, transport: "herdr" });
 		assert.match(String(result.error), /VM mode requires/);
+		process.env.HOME = fx.root;
 		delete process.env.PI_WAVE_VM_IMAGES;
 		const downgrade = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.match(String(downgrade.error), /PI_WAVE_VM_IMAGES.*host execution is disabled/);
@@ -275,9 +276,25 @@ test("VM mode refuses Herdr before host preparation or launcher creation", async
 	} finally { fx.cleanup(); }
 });
 
+test("VM launch defaults to the operator cache independent of the workspace and Pi directory", async () => {
+	const fx = await fixture();
+	try {
+		process.env.HOME = fx.root;
+		delete process.env.PI_WAVE_VM_IMAGES;
+		const cache = join(fx.root, '.cache', 'pi-agent-wave');
+		mkdirSync(cache, { recursive: true });
+		for (const name of ['Image', 'noble-server-cloudimg-arm64-root.tar.xz']) writeFileSync(join(cache, name), 'launcher fixture');
+		const run = await fx.init();
+		const result = await fx.execute({ op: 'dispatch', ...run, transport: 'headless' });
+		assert.equal(result.error, undefined);
+		assert.equal(fx.launches, 1);
+	} finally { fx.cleanup(); }
+});
+
 test("an unconfigured fresh workspace cannot downgrade to host execution", async () => {
 	const fx = await fixture(undefined, false);
 	try {
+		process.env.HOME = fx.root;
 		delete process.env.PI_WAVE_VM_IMAGES;
 		rmSync(join(fx.agentDir, "workspace-preparation.jsonc"));
 		const run = await fx.init();
@@ -295,6 +312,7 @@ test("missing VM configuration does not launch or spend fallback attempts; redis
 		fx.save({ ...fx.recipe, baseline: [fx.node("const fs=require('fs');if(!fs.existsSync('.preparation-scratch/allow'))process.exit(8);fs.appendFileSync('.preparation-scratch/events','baseline\\n')")] });
 		fx.approve(); const run = await fx.init();
 		fx.invocations.length = 0;
+		process.env.HOME = fx.root;
 		delete process.env.PI_WAVE_VM_IMAGES;
 		const blocked = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.match(String(blocked.error), /PI_WAVE_VM_IMAGES/);

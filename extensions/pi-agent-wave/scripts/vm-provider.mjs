@@ -4,10 +4,34 @@ import { pathToFileURL } from 'node:url';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import registerClaude from '../claude-code-auth.ts';
 
-export function route(selected) {
+import { resolveAgentDir, resolveCatalogPath } from '../lib/agent-paths.mjs';
+import { readJsonc } from '../lib/jsonc.mjs';
+
+// Only model capabilities cross into the broker. Never forward provider URLs, headers or keys.
+export function codexCatalogEntry(selected, catalog, provider = openaiCodexProvider()) {
+	const native = provider.getModels();
+	if (native.some(m => `${m.provider}/${m.id}` === selected)) return null;
+	const source = catalog ?? readJsonc(resolveCatalogPath(resolveAgentDir()));
+	const config = source.providers?.[provider.id];
+	const matches = config?.models?.filter(m => `${provider.id}/${m.id}` === selected) ?? [];
+	if (matches.length !== 1) throw new Error('Unsupported or ambiguous VM provider model');
+	const { id, name = id, api = config.api ?? native[0]?.api, contextWindow, maxTokens, reasoning = true } = matches[0];
+	if (!native.some(m => m.api === api) || typeof id !== 'string' || !id || typeof name !== 'string' ||
+		typeof reasoning !== 'boolean' || !Number.isSafeInteger(contextWindow) || !Number.isSafeInteger(maxTokens) ||
+		maxTokens <= 0 || contextWindow < maxTokens) throw new Error('Invalid Codex model capabilities');
+	return { id, name, api, contextWindow, maxTokens, reasoning };
+}
+
+export function route(selected, catalog) {
 	if (selected.startsWith('openai-codex/')) {
 		const provider = openaiCodexProvider();
-		const model = provider.getModels().find(m => `${m.provider}/${m.id}` === selected);
+		const entry = codexCatalogEntry(selected, catalog, provider);
+		const model = entry ? {
+			...entry, provider: provider.id, baseUrl: provider.baseUrl, input: ['text'],
+			thinkingLevelMap: entry.reasoning ? { xhigh: 'xhigh' } : undefined,
+			// No subscription prices supplied by the catalog.
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} : provider.getModels().find(m => `${m.provider}/${m.id}` === selected);
 		if (model) return { model, stream: provider.streamSimple.bind(provider) };
 	} else if (selected.startsWith('claude-code/')) {
 		let binding;
@@ -53,13 +77,22 @@ class ProviderFailure extends Error {}
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
 	try {
 		const [, , selected, system, thinking] = process.argv;
+		if (selected === '--resolve-codex') {
+			const entry = codexCatalogEntry(system);
+			console.log(JSON.stringify(entry ? { providers: { 'openai-codex': { models: [entry] } } } : null));
+		} else {
+			await runProvider(selected, system, thinking);
+		}
+	} catch (error) {
+		process.stderr.write(error instanceof ProviderFailure ? `${error.message}\n` : 'VM provider request failed\n');
+		process.exitCode = 1;
+	}
+}
+
+async function runProvider(selected, system, thinking) {
 		const binding = route(selected);
 		const token = binding.model.provider === 'claude-code' ? process.env.CLAUDE_CODE_OAUTH_TOKEN :
 			JSON.parse(readFileSync(join(process.env.CODEX_HOME, 'auth.json'), 'utf8')).tokens?.access_token;
 		const message = await propose(binding, system, readFileSync(0, 'utf8'), token, thinking);
 		console.log(JSON.stringify({ type: 'message_end', message }));
-	} catch (error) {
-		process.stderr.write(error instanceof ProviderFailure ? `${error.message}\n` : 'VM provider request failed\n');
-		process.exitCode = 1;
-	}
 }

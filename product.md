@@ -10,6 +10,8 @@ Show dispatch-ready actions before diagnostics. Allow explicit authorization of 
 
 This document describes the product and every user-facing feature. Each claim is read from the current source and cites the file and symbol it came from; where the behavior is proven only by the shipped documentation or the retained evidence, the citation says so.
 
+VM images live outside any project by default in `~/.cache/pi-agent-wave`. Set `PI_WAVE_VM_IMAGES` to an absolute directory to override this for new runs. Missing images block dispatch without running on the host.
+
 ## Extended VM workloads
 
 Allow owned binary edits. Keep offline execution the default. Explicitly enabled guests may use outbound networking, guest-local dependency installation and live, named service connections. Never mount host paths or run dependency scripts on the host. Online workloads can disclose everything supplied to the guest and are only suitable for trusted inputs.

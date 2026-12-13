@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import * as zlib from 'node:zlib';
 import assert from 'node:assert/strict';
-import { route, propose } from '../scripts/vm-provider.mjs';
+import { route, propose, codexCatalogEntry } from '../scripts/vm-provider.mjs';
 
 test('Claude rejection categories expose neither server detail nor credentials', async () => {
 	const binding = route('claude-code/claude-opus-5-5');
@@ -24,11 +24,27 @@ test('VM keeps Codex HTTP status when the SDK strips the prefix', async () => {
 	})), { message: 'VM provider HTTP 400 unsupported model' });
 });
 
-for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-luna']) {
+const custom = 'openai-codex/test-next-model';
+const entry = { id: custom.split('/')[1], name: 'Test model', api: 'openai-codex-responses', contextWindow: 42000, maxTokens: 3000 };
+const catalog = { providers: { 'openai-codex': { models: [entry] } } };
+
+test('Codex projects only the selected capabilities, never a custom endpoint or credentials', () => {
+	const unsafe = { ...entry, baseUrl: 'https://invalid.invalid', apiKey: 'secret', headers: { secret: 'private' } };
+	const source = { providers: { 'openai-codex': { models: [unsafe, { id: 'another' }] } } };
+	const projected = codexCatalogEntry(custom, source);
+	assert.equal(projected.id, entry.id);
+	assert.doesNotMatch(JSON.stringify(projected), /secret|private|invalid.invalid|another/);
+	assert.equal(route(custom, source).model.baseUrl, route('openai-codex/gpt-5.6-luna').model.baseUrl);
+	for (const models of [[], [entry, entry], [{ ...entry, api: 'wrong' }], [{ ...entry, maxTokens: -1 }]]) {
+		assert.throws(() => route(custom, { providers: { 'openai-codex': { models } } }));
+	}
+});
+
+for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-luna', custom]) {
 	test(`VM ${selected} uses the exact catalog entry without host tools`, async () => {
-		const binding = route(selected);
+		const binding = route(selected, catalog);
 		assert.equal(`${binding.model.provider}/${binding.model.id}`, selected);
-		assert.throws(() => route(`${selected}-unknown`));
+		assert.throws(() => route(`${selected}-unknown`, catalog));
 		const response = await propose(binding, 'system', 'input', 'synthetic', 'high', (model, context, options) => {
 			assert.equal(context.tools, undefined);
 			assert.equal(options.apiKey, 'synthetic');
@@ -45,7 +61,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 	});
 
 	test(`VM ${selected} parses a loopback stream without advertising tools`, async () => {
-		const binding = route(selected);
+		const binding = route(selected, catalog);
 		const item = { type: 'message', role: 'assistant', id: 'msg_1', content: [{ type: 'output_text', text: 'ok', annotations: [] }] };
 		const events = selected.startsWith('claude-code/') ? [
 			{ type: 'message_start', message: { ...item, model: binding.model.id, content: [], usage: { input_tokens: 1, output_tokens: 0 } } },
@@ -77,11 +93,15 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			assert.ok(address && typeof address !== 'string');
 			const model = { ...binding.model, baseUrl: `http://127.0.0.1:${address.port}` };
 			const claim = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } })).toString('base64url');
-			const response = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, 'off',
-				(m, context, options) => binding.stream(m, context, { ...options, transport: 'sse' }));
-			assert.equal(response.content[0].text, 'ok');
-			assert.equal(JSON.parse(request).model, model.id);
-			assert.equal(JSON.parse(request).tools?.length ?? 0, 0);
+			for (const effort of selected === custom ? ['high', 'xhigh'] : ['off']) {
+				const response = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, effort,
+					(m, context, options) => binding.stream(m, context, { ...options, transport: 'sse' }));
+				assert.equal(response.content[0].text, 'ok');
+				const body = JSON.parse(request);
+				assert.equal(body.model, selected.split('/')[1]);
+				assert.equal(body.tools?.length ?? 0, 0);
+				if (selected === custom) assert.equal(body.reasoning.effort, effort);
+			}
 		} finally {
 			server.close();
 			server.closeAllConnections();

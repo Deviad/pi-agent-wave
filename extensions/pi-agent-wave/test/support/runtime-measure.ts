@@ -21,7 +21,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { RuntimeContentStore } from "../../lib/runtime-content.ts";
 import { parseRuntimeStagingManifest } from "../../lib/runtime-staging.ts";
-import { SCRATCH_ROOT, makeScratchDir } from "../../lib/agent-paths.mjs";
+import { SCRATCH_ROOT, makeScratchDir, resolveVmImages } from "../../lib/agent-paths.mjs";
 
 const PACKAGE = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const REPO = resolve(PACKAGE, "..", "..");
@@ -96,7 +96,7 @@ if (mode === "dry-run") process.exit(0);
 const blockers: string[] = [];
 for (const executable of ["node", "python3", "swiftc", "codesign", "pi", "git"]) if (spawnSync("sh", ["-c", `command -v ${executable}`], { encoding: "utf8" }).status !== 0) blockers.push(`missing executable: ${executable}`);
 if (transport !== "headless") blockers.push("VM measurements require headless transport");
-const images = process.env.PI_WAVE_VM_IMAGES;
+const images = resolveVmImages();
 if (!images || !isAbsolute(images)) blockers.push("PI_WAVE_VM_IMAGES must identify an absolute VM image directory");
 else for (const file of ["Image", "noble-server-cloudimg-arm64-root.tar.xz", ...(graph === "operations" ? ["node"] : [])]) {
 	if (!statSync(join(images, file), { throwIfNoEntry: false })?.isFile()) blockers.push(`missing VM artifact: ${file}`);

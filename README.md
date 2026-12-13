@@ -186,7 +186,7 @@ Every run uses one result contract, frozen at creation.
 
 Writable workers suppress Python bytecode and redirect it to private scratch when a subprocess drops suppression but honors `PYTHONPYCACHEPREFIX`. They disable Ruff caching and provide private paths for mypy, import-linter wrappers and coverage data. On the initial worker PATH, `lint-imports` disables implicit caching and `coverage xml` defaults to private scratch even with flags. Coverage versions supporting `COVERAGE_FORCE_CONFIG` also redirect XML for `python -m coverage` and virtual environments. Explicit `-o` outputs take precedence. Outside the initial PATH, use `lint-imports --no-cache`. [Python tool settings](extensions/pi-agent-wave/README.md#environment-and-storage) stay local to each attempt. Unowned writes still block settlement.
 
-**Host safety:** the [restricted VM backend](extensions/pi-agent-wave/README.md#restricted-vm-dispatch) runs model-authored Python inside diskless Linux. `PI_WAVE_VM_IMAGES` is mandatory for dispatch. There is no host fallback. Ownership checks govern what enters a candidate, not what an arbitrary process can do to host paths. Do not rely on them to make destructive commands safe. The VM rehearsal and its current limits are documented in [the recovery handoff](tasks/handoff-automatic-cache-recovery.md).
+**Host safety:** the [restricted VM backend](extensions/pi-agent-wave/README.md#restricted-vm-dispatch) runs model-authored Python inside diskless Linux. Install the pinned images in `~/.cache/pi-agent-wave` or set `PI_WAVE_VM_IMAGES` to an absolute directory. There is no host fallback. Ownership checks govern what enters a candidate, not what an arbitrary process can do to host paths. Do not rely on them to make destructive commands safe. The VM rehearsal and its current limits are documented in [the recovery handoff](tasks/handoff-automatic-cache-recovery.md).
 
 For new headless repository runs, the owning session can retry a candidate-less timeout, explicit provider transport failure or empty answer after verified cleanup. It respects the existing backoff and model budget, including across restart. Check graph status before intervening: uncertainty about a previous launch blocks another automatic launch.
 
@@ -208,7 +208,7 @@ ACPX, `pi-acp`, and Herdr are external runtimes. pi-agent-wave bundles none of t
 npm install -g acpx@0.13.2
 acpx --version
 
-# Set PI_WAVE_VM_IMAGES to the absolute directory holding both pinned files.
+# Put both pinned files in ~/.cache/pi-agent-wave or override with PI_WAVE_VM_IMAGES.
 ```
 
 Ordinary repository workers can run up to three interactive checks in fresh VMs using Python, BusyBox and an optional pinned Linux ARM64 `node` binary. Named inputs up to 256 KiB combined are copied into Linux read-only. Check output can disclose their contents to the selected provider. Independent evidence-only reviews cannot use checks or inputs. For trusted workloads only, `PI_WAVE_VM_NETWORK=nat` enables outbound network access including reachable host and LAN services. Guest code can disclose the whole snapshot and inputs. See `extensions/pi-agent-wave/README.md` for DNS, optional pip/npm image files and interactive services.
