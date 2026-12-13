@@ -155,6 +155,8 @@ Registered in `route-picker.ts` (`routePicker`). `/route [role]` inspects and sa
 
 ### `/claude-headers`
 
+Wave automatically checks trusted Claude CLI installations at session startup and before each Claude worker dispatch. A version change in either direction updates the saved metadata for subsequent requests, not existing attempts. A missing CLI leaves current defaults or saved metadata in place. Detection failures warn without disclosing CLI output; unsafe configurations require repair before dispatch.
+
 Registered in `lib/claude-auth-config.ts:registerClaudeHeadersCommand`. `/claude-headers status` shows the effective and saved Claude Code version; `/claude-headers update` runs `claude --version` (ten-second timeout), validates the result, and atomically saves `$PI_CODING_AGENT_DIR/claude-code-headers.json` mode 600 (`lib/claude-auth-config.ts:updateClaudeHeaders`). A failed query preserves the existing file.
 
 ---

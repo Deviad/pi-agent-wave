@@ -34,6 +34,7 @@ import { DEFAULT_IGNORED_PATHS, ownedRelativePaths, realpathExistingPrefix } fro
 import { ORPHAN_RECOVERY, runLiveness } from "./lib/liveness.ts";
 import { assertRunDirectory, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { resolveAgentDir } from "./lib/agent-paths.mjs";
+import { syncClaudeHeaders } from "./lib/claude-auth-config.ts";
 import { attachHostServices, loadHostServices, resolveHostServicesPath, type AttachedHostService } from "./lib/host-services.mjs";
 import type { AgentRow, VisibleTransport } from "./store.ts";
 import type { GraphKind, ModelPolicyInput, OperationalCommandSpec, OperationRow, ResolvedPolicy, RunInputDeclaration, RunState } from "./types.ts";
@@ -855,6 +856,18 @@ let autoCollectorOwner: string | null = null;
 const identitylessRunsThisProcess = new Set<string>();
 
 /** The collector's identity: the session that owns it, or this process for a supervisor without one. */
+async function checkClaudeHeaders(ctx: ExtensionContext, dispatch: boolean) {
+	try {
+		if (await syncClaudeHeaders() === 'unavailable') {
+			ctx.ui?.notify?.('Claude CLI version check failed; keeping existing metadata. Check /claude-headers status.', 'warning');
+		}
+	} catch {
+		const message = 'Invalid or unsafe Claude header configuration; run /claude-headers update';
+		if (dispatch) throw new Error(`[dispatch_precondition] ${message}`);
+		ctx.ui?.notify?.(message, 'warning');
+	}
+}
+
 function collectorOwnerOf(ctx: ExtensionContext | undefined): { sessionId: string | null; owner: string } {
 	const sessionId = ctx?.sessionManager?.getSessionId?.() ?? null;
 	return { sessionId, owner: sessionId ?? `process-${process.pid}` };
@@ -1304,6 +1317,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						: [];
 					const vmImages = process.env.PI_WAVE_VM_IMAGES;
 					if (!vmImages || !isAbsolute(vmImages)) throw new Error("[dispatch_precondition] PI_WAVE_VM_IMAGES must identify an absolute VM image directory; host execution is disabled");
+					if (selectedModel.startsWith('claude-code/')) await checkClaudeHeaders(ctx, true);
 					const workerTransport = params.transport ? parseWorkerTransportKind(params.transport) : "headless";
 					// A home run works in its recorded root whatever directory the session was started in.
 					const run = graphStore.getRun(runId);
@@ -1609,6 +1623,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 
 	// A resumed session parks nothing: arming here replays any delivery a shutdown interrupted, with no tool call.
 	pi.on("session_start", async (_event, ctx) => {
+		await checkClaudeHeaders(ctx, false);
 		ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 		const session = ctx.sessionManager?.getSessionId?.();
 		if (session) for (const runId of getStore().runsForSupervisor(session)) await advance(runId, ctx);

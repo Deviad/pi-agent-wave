@@ -650,6 +650,29 @@ def claude_agent_dir(real_home: Path) -> Path:
     return Path(os.environ.get('PI_CODING_AGENT_DIR') or real_home / '.pi' / 'agent').expanduser().resolve()
 
 
+def snapshot_claude_headers(real_home: Path, destination: Path) -> dict[str, Any] | None:
+    source = claude_agent_dir(real_home) / 'claude-code-headers.json'
+    try:
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError('unsafe header file')
+            config = json.loads(handle.read(4097).decode('utf-8'))
+            if info.st_size > 4096 or not isinstance(config, dict) or type(config.get('schemaVersion')) is not int or config['schemaVersion'] != 1:
+                raise ValueError('invalid schema')
+            version = config.get('claudeCodeVersion')
+            if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+                raise ValueError('invalid version')
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as error:
+        raise DelegateError('Invalid or unsafe Claude header configuration; run /claude-headers update') from error
+    target = destination / source.name
+    data = json.dumps({'schemaVersion': 1, 'claudeCodeVersion': version}).encode('ascii')
+    write_private_bytes(target, data)
+    return {'kind': 'snapshot', 'link': str(target), 'sha256': hashlib.sha256(data).hexdigest(), 'mode': '0o600'}
+
+
 def claude_oauth(real_home: Path) -> tuple[str, int]:
     failure = 'worker preflight: valid Pi claude-code OAuth required; sign in to claude-code in Pi'
     source = claude_agent_dir(real_home) / 'auth.json'
@@ -898,12 +921,15 @@ def provider_runtime_environment(attempt_dir: Path, acpx_home: Path, real_home: 
             ))
     claude_token_link: Path | None = None
     if agent == 'claude':
+        headers = snapshot_claude_headers(real_home, pi_agent_dir)
         # This private filename is excluded from startup and configuration evidence.
         claude_token_link = claude_home / 'setup-token'
         data = claude_access_token(real_home, claude_home, command_runner).encode('ascii')
         write_private_bytes(claude_token_link, data)
         links.append({'kind': 'snapshot', 'link': str(claude_token_link),
                       'sha256': hashlib.sha256(data).hexdigest(), 'mode': '0o600'})
+        if headers:
+            links.append(headers)
     write_private(pi_agent_dir / "settings.json", json.dumps(worker_pi_settings(real_home, thinking), indent=2, sort_keys=True) + "\n")
     environment = {
         "PI_CODING_AGENT_DIR": str(pi_agent_dir),
@@ -1829,6 +1855,19 @@ def worker_stream_source(resource: dict[str, Any]) -> Path | None:
     return next((path for path in sources if path.is_file()), None)
 
 
+def vm_provider_failure(resource: dict[str, Any]) -> str | None:
+    from vm_diagnostic import PROVIDER_FAILURE
+    source = worker_stream_source(resource)
+    events = _recent_worker_events(source, 1) if source else []
+    if not events or not isinstance(events[0], dict) or events[0].get('jsonrpc') != '2.0':
+        return None
+    error = events[0].get('error')
+    if not isinstance(error, dict) or error.get('code') != -32603:
+        return None
+    message = error.get('message')
+    return message if isinstance(message, str) and PROVIDER_FAILURE.fullmatch(message) else None
+
+
 def _stream_tail(path: Path, limit: int) -> str:
     """The final `limit` stream lines, each truncated to the diagnostic event window and redacted.
 
@@ -2427,7 +2466,8 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
             try:
                 resource['vm_exclusions'], vm_delta = collect(resource)
             except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-                raise DelegateError(f'VM settlement refused: {type(error).__name__}') from error
+                cause = vm_provider_failure(resource) if isinstance(error, FileNotFoundError) else None
+                raise DelegateError(cause or f'VM settlement refused: {type(error).__name__}') from error
         if kind in ("coding", "operational"):
             if resource.get("read_only") is True:
                 raise DelegateError(f"{kind} settlement requires an owned-write attempt")

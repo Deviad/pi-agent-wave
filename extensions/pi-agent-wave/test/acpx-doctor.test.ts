@@ -29,6 +29,22 @@ describe("doctor ACPX and VM readiness", () => {
 			assert.deepEqual(inspect(), { usable: true, kind: "oauth" });
 		} finally { rmSync(root, { recursive: true, force: true }); }
 	});
+	test("measurement preflight checks VM images and Pi OAuth without starting a worker", () => {
+		const root = mkdtempSync(join(tmpdir(), "measure-preflight-"));
+		try {
+			const driver = fileURLToPath(new URL("./support/runtime-measure.ts", import.meta.url));
+			const probe = () => spawnSync(process.execPath, ["--experimental-strip-types", driver, "--preflight", "--model", ROUTE_MODELS[1]], {
+				env: { ...process.env, PI_CODING_AGENT_DIR: root, PI_WAVE_VM_IMAGES: root, PI_CLAUDE_OAUTH_TOKEN_FILE: driver }, encoding: "utf8",
+			});
+			assert.match(probe().stdout, /Pi claude-code OAuth required/);
+			writeFileSync(join(root, "auth.json"), JSON.stringify({ "claude-code": { type: "oauth", access: "sk-ant-oat" + "x".repeat(50), expires: Date.now() + 60000 } }), { mode: 0o600 });
+			const result = probe();
+			assert.equal(result.status, 1);
+			assert.match(result.stdout, /missing VM artifact: Image/);
+			assert.match(result.stdout, /"workersStarted":0/);
+			assert.doesNotMatch(result.stdout, /OAuth required|PI_CLAUDE_OAUTH_TOKEN_FILE|AgentFS/);
+		} finally { rmSync(root, { recursive: true, force: true }); }
+	});
 	test("VM preflight does not execute AgentFS, even if image configuration is invalid", () => {
 		const root = mkdtempSync(join(tmpdir(), "vm-preflight-"));
 		const saved = { ...process.env };

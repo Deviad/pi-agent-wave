@@ -2,8 +2,8 @@
 /**
  * Matched live measurement of the two result contracts on the real research graph or the real build graph.
  *
- * Default and --dry-run print the plan and start nothing. --preflight checks executables, loopback
- * binding and the selected provider credential without dispatching. Only --execute spends provider
+ * Default and --dry-run print the plan and start nothing. --preflight checks executables, VM image
+ * availability and the selected provider credential without dispatching. Only --execute spends provider
  * credits: it drives the production delegate_graph tool, with real ACPX/AgentFS workers on the Pi
  * adapter, through the same task N times, and records
  * monotonic phase durations, attempts, retries, fallbacks and outcomes. The driver acts as the
@@ -14,8 +14,9 @@
  */
 import { execFile, spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
-import { basename, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { inspectRouteCredential } from "../../scripts/doctor.mjs";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { RuntimeContentStore } from "../../lib/runtime-content.ts";
@@ -93,16 +94,21 @@ console.log(JSON.stringify(plan, null, 2));
 if (mode === "dry-run") process.exit(0);
 
 const blockers: string[] = [];
-for (const executable of ["node", "acpx", "agentfs", "pi", "git"]) if (spawnSync("sh", ["-c", `command -v ${executable}`], { encoding: "utf8" }).status !== 0) blockers.push(`missing executable: ${executable}`);
-await new Promise<void>((done) => { const server = createServer(); server.once("error", (error: NodeJS.ErrnoException) => { blockers.push(`AgentFS loopback prerequisite unavailable: ${error.code}`); done(); }); server.listen(0, "127.0.0.1", () => server.close(() => done())); });
+for (const executable of ["node", "python3", "swiftc", "codesign", "pi", "git"]) if (spawnSync("sh", ["-c", `command -v ${executable}`], { encoding: "utf8" }).status !== 0) blockers.push(`missing executable: ${executable}`);
+if (transport !== "headless") blockers.push("VM measurements require headless transport");
+const images = process.env.PI_WAVE_VM_IMAGES;
+if (!images || !isAbsolute(images)) blockers.push("PI_WAVE_VM_IMAGES must identify an absolute VM image directory");
+else for (const file of ["Image", "noble-server-cloudimg-arm64-root.tar.xz", ...(graph === "operations" ? ["node"] : [])]) {
+	if (!statSync(join(images, file), { throwIfNoEntry: false })?.isFile()) blockers.push(`missing VM artifact: ${file}`);
+}
 const provider = model.split("/")[0];
 if (adapter === "pi") {
 	const credential = spawnSync("pi", ["auth", "check", "--provider", provider, "--json", "--no-refresh"], { encoding: "utf8" });
 	try { if (credential.status !== 0 || JSON.parse(credential.stdout.trim().split("\n").at(-1) ?? "{}").status !== "ready") blockers.push(`provider ${provider} credential is not ready`); } catch { blockers.push(`provider ${provider} credential check returned no JSON`); }
-} else if (adapter === "codex") {
-	const home = process.env.CODEX_HOME ?? join(process.env.HOME ?? "", ".codex");
-	if (!existsSync(join(home, "auth.json"))) blockers.push(`Codex credential store ${join(home, "auth.json")} is missing`);
-} else if (!process.env.PI_CLAUDE_OAUTH_TOKEN_FILE || !existsSync(process.env.PI_CLAUDE_OAUTH_TOKEN_FILE)) blockers.push("PI_CLAUDE_OAUTH_TOKEN_FILE must name an existing token file for a Claude run");
+} else {
+	const credential = inspectRouteCredential(adapter, model, process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
+	if (!credential.usable) blockers.push(credential.reason ?? `missing ${provider} credential`);
+}
 if (blockers.length) { console.log(JSON.stringify({ blocked: blockers, workersStarted: 0 })); process.exit(1); }
 if (mode === "preflight") { console.log(JSON.stringify({ prerequisitesAvailable: true, workersStarted: 0 })); process.exit(0); }
 
@@ -210,10 +216,11 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 	};
 	try {
 		const tool = await loadTool(dbPath);
-		const init = await timed("init", null, null, () => tool.execute({ op: "init", story: `measure-${graph}-${contract}-${repeat}`, graph, task: TASK, modelPolicy: { kind: "model", model, reason: "matched live measurement" }, ...(graph === "operations" ? { commands: operationsCommands(repo) } : {}) }, progress, ctx).then(parsed));
+		const init = await timed("init", null, null, () => tool.execute({ op: "init", story: `measure-${graph}-${contract}-${repeat}`, graph, task: TASK, modelPolicy: { kind: "model", model, reason: "matched live measurement" }, ...(graph === "operations" ? { commands: operationsCommands(repo), inputs: [{ name: "search.mjs", path: join(repo, "search.mjs") }] } : {}) }, progress, ctx).then(parsed));
 		if (init.error) throw new Error(`init failed: ${init.error}`);
 		const runId: string = init.state.runId; record.runId = runId;
 		for (let iteration = 0; iteration < 60; iteration += 1) {
+			if (flag("--stop-on-failure") && record.failures.length) break;
 			if (now() - started > runTimeoutMs) throw new Error(`run exceeded ${runTimeoutMs} ms`);
 			// A supervisor error that repeats on the same operation is a driver or product defect, never progress; stop instead of spinning.
 			const repeated = record.failures.filter((item) => /^(decide|integrate|verdict|collect): /.test(item));
@@ -289,6 +296,7 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 					record.completions += 1;
 				} else {
 					record.failures.push(`attempt ${attempt.processState}${attempt.candidate ? "" : " without a candidate"}: ${attempt.outcome?.error ?? attempt.outcome?.reason ?? attempt.observation?.captureStatus ?? ""}`);
+					if (flag("--stop-on-failure")) return;
 					const retried = await timed("retry", operation.id, operation.node, () => tool.execute({ op: "retry", runId, operationId: operation.id }, progress, ctx).then(parsed));
 					if (retried.error) { record.failures.push(`retry: ${retried.error}`); return; }
 					record.retries += 1; if (retried.retry && retried.retry.modelAttempt > operation.model_attempt) record.modelFallbacks += 1;
@@ -330,7 +338,7 @@ const summary = {
 	cost: "unknown: provider usage is not reported by the worker path and is not estimated",
 };
 writeFileSync(join(evidenceDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
-const lines = ["# Matched live measurement", "", `Measured ${summary.measuredAt} on Pi ${summary.hostPiVersion}, model \`${model}\`, adapter pi, ${graph} graph, ${repeats} repeat(s) per contract. Cost: ${summary.cost}.`, "", "| contract | repeat | terminal | status | total ms | dispatches | retries | fallbacks | completions | failures | post-settle | verdicts | workspace changed | error |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |", ...summary.runs.map((run) => `| ${run.contract} | ${run.repeat} | ${run.terminal} | ${run.finalStatus} | ${run.totalMs} | ${run.dispatches} | ${run.retries} | ${run.modelFallbacks} | ${run.completions} | ${run.failures.length} | ${run.postSettlementFailures.length} | ${run.verdicts.map((item) => `${item.node}=${item.verdict ?? "none"}`).join(" ") || "-"} | ${run.workspaceChanged ?? "-"} | ${run.error ?? ""} |`), "", "Runtime-v1 candidates were accepted automatically by the driver; this measures latency, turns and recovery, not quality or independent review. Review, test and audit verdicts were read from the worker. A post-settle count is how many post-settlement failures the collects reported, which settle the attempt and report a teardown that did not converge. Sums of parallel collect phases exceed elapsed time by design."];
+const lines = ["# Matched live measurement", "", `Measured ${summary.measuredAt} on Pi ${summary.hostPiVersion}, model \`${model}\`, adapter ${adapter}, ${graph} graph, ${repeats} repeat(s) per contract. Cost: ${summary.cost}.`, "", "| contract | repeat | terminal | status | total ms | dispatches | retries | fallbacks | completions | failures | post-settle | verdicts | workspace changed | error |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |", ...summary.runs.map((run) => `| ${run.contract} | ${run.repeat} | ${run.terminal} | ${run.finalStatus} | ${run.totalMs} | ${run.dispatches} | ${run.retries} | ${run.modelFallbacks} | ${run.completions} | ${run.failures.length} | ${run.postSettlementFailures.length} | ${run.verdicts.map((item) => `${item.node}=${item.verdict ?? "none"}`).join(" ") || "-"} | ${run.workspaceChanged ?? "-"} | ${run.error ?? ""} |`), "", "Runtime-v1 candidates were accepted automatically by the driver; this measures latency, turns and recovery, not quality or independent review. Review, test and audit verdicts were read from the worker. A post-settle count is how many post-settlement failures the collects reported, which settle the attempt and report a teardown that did not converge. Sums of parallel collect phases exceed elapsed time by design."];
 writeFileSync(join(evidenceDir, "summary.md"), lines.join("\n") + "\n", { mode: 0o600 });
 console.log(JSON.stringify({ evidenceDir, summary: join(evidenceDir, "summary.md"), runs: summary.runs.length, terminal: summary.runs.filter((run) => run.terminal).length }));
 process.exitCode = records.every((record) => record.terminal && !record.error) ? 0 : 1;

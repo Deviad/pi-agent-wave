@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, realpathSync, statSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
@@ -44,11 +44,72 @@ async function installedClaudeVersion(): Promise<string> {
   return result.stdout;
 }
 
+function parseVersion(output: string) {
+  return /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(output.trim())?.[1];
+}
+
+async function detectTrustedVersion() {
+  const home = homedir();
+  const trusted = new Set([join(home, '.local/bin'), join(home, '.brew/bin'), join(home, 'bin'),
+    '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin']);
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(dir => trusted.has(dir));
+  const canonicalHome = realpathSync(home);
+  const roots = [join(canonicalHome, '.local'), join(canonicalHome, '.brew'), join(canonicalHome, 'bin'), '/usr/local', '/opt/homebrew', '/usr/bin'];
+  for (const dir of dirs) {
+    const executable = join(dir, 'claude');
+    const file = statSync(executable, { throwIfNoEntry: false });
+    if (!file) continue;
+    const target = realpathSync(executable);
+    if (!roots.some(root => target.startsWith(`${root}/`)) || !file.isFile() || (file.mode & 0o022)
+        || (file.uid !== 0 && file.uid !== process.getuid?.())) {
+      throw new Error('Unsafe Claude executable');
+    }
+    const result = await runFile(target, ['--version'], {
+      timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096, cwd: home, env: { HOME: home, PATH: dirs.join(delimiter) },
+    });
+    return result.stdout;
+  }
+  return undefined;
+}
+
+type SyncResult = 'missing' | 'unavailable' | 'unchanged' | 'updated';
+const pending = new Map<string, Promise<SyncResult>>();
+
+export function syncClaudeHeaders(agentDir = claudeAgentDir(), detect = detectTrustedVersion): Promise<SyncResult> {
+  const active = pending.get(agentDir);
+  if (active) return active;
+  const check = synchronize(agentDir, detect).finally(() => pending.delete(agentDir));
+  pending.set(agentDir, check);
+  return check;
+}
+
+async function synchronize(agentDir: string, detect: typeof detectTrustedVersion): Promise<SyncResult> {
+  const file = lstatSync(claudeHeadersPath(agentDir), { throwIfNoEntry: false });
+  if (file && (!file.isFile() || file.size > 4096 || (file.mode & 0o022) || file.uid !== process.getuid?.())) {
+    throw new Error('Invalid Claude header configuration; run /claude-headers update');
+  }
+  const current = file && readClaudeHeaders(agentDir);
+  try {
+    const output = await detect();
+    if (output === undefined) return 'missing';
+    const version = parseVersion(output);
+    if (!version) return 'unavailable';
+    const latest = lstatSync(claudeHeadersPath(agentDir), { throwIfNoEntry: false });
+    if (latest?.ino !== file?.ino || latest?.ctimeMs !== file?.ctimeMs) return 'unavailable';
+    if (version === current?.claudeCodeVersion) return 'unchanged';
+    saveClaudeHeaders(agentDir, version);
+    return 'updated';
+  } catch { return 'unavailable'; }
+}
+
 export async function updateClaudeHeaders(agentDir = claudeAgentDir(), detect = installedClaudeVersion) {
-  const output = (await detect()).trim();
-  const match = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(output);
-  if (!match) throw new Error('Could not parse the installed Claude Code version; header configuration was not changed');
-  const config = { schemaVersion: 1, claudeCodeVersion: match[1] };
+  const version = parseVersion(await detect());
+  if (!version) throw new Error('Could not parse the installed Claude Code version; header configuration was not changed');
+  return saveClaudeHeaders(agentDir, version);
+}
+
+function saveClaudeHeaders(agentDir: string, version: string) {
+  const config = { schemaVersion: 1, claudeCodeVersion: version };
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   const path = claudeHeadersPath(agentDir);
   const temporary = `${path}.${randomUUID()}.tmp`;

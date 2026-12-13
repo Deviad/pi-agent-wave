@@ -16,6 +16,35 @@ import delegate_core as core
 
 
 class MandatoryVM(unittest.TestCase):
+    def test_provider_diagnostic_only_accepts_a_fixed_category_or_http_status(self):
+        import time
+        from vm_broker import ask, ProviderFailure
+        spec = {'model': 'claude-code/fixture', 'providerNode': 'node', 'pi': 'pi', 'thinking': None}
+        with patch.dict(os.environ, {'CLAUDE_CODE_OAUTH_TOKEN': 'synthetic'}, clear=True):
+            for stderr, expected in [('VM provider HTTP 401\n', 'HTTP 401'),
+                                     ('VM provider HTTP 429 rate limited\n', 'HTTP 429 rate limited'),
+                                     ('VM provider stream failed\n', 'stream failed'),
+                                     ('VM provider HTTP 401\nsecret\n', 'request failed'),
+                                     ('secret', 'request failed')]:
+                failure = subprocess.CompletedProcess([], 1, '', stderr)
+                with patch('vm_broker.subprocess.run', return_value=failure), self.assertRaises(ProviderFailure) as caught:
+                    ask(spec, '{}', 'system', time.monotonic() + 10)
+                self.assertEqual(str(caught.exception), 'VM provider ' + expected)
+
+    def test_only_terminal_broker_failure_explains_missing_vm_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'worker.stdout.ndjson'
+            resource = {'attempt_dir': tmp}
+            for message in ('VM provider HTTP 429 rate limited', 'VM provider HTTP 400 unsupported model', 'VM provider stream failed'):
+                event = {'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': message}}
+                path.write_text(json.dumps(event) + '\n')
+                self.assertEqual(core.vm_provider_failure(resource), message)
+                path.write_text(json.dumps(event) + '\n{}\n')
+                self.assertIsNone(core.vm_provider_failure(resource))
+                event['error']['message'] += ' secret'
+                path.write_text(json.dumps(event))
+                self.assertIsNone(core.vm_provider_failure(resource))
+
     def test_vm_credentials_match_stream_requirements(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             root = Path(tmp)
@@ -26,6 +55,60 @@ class MandatoryVM(unittest.TestCase):
             for agent in ('codex', 'claude'):
                 with self.assertRaises(core.DelegateError):
                     core.preflight_agent_credentials(agent, '', 'fixture', root)
+
+    def test_claude_header_parity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'PATH': os.environ['PATH']}, clear=True):
+            root = Path(tmp)
+            agent = root / 'custom'
+            agent.mkdir()
+            os.environ['PI_CODING_AGENT_DIR'] = str(agent)
+            store = agent / 'auth.json'
+            store.write_text(json.dumps({'claude-code': dict(type='oauth', access='sk-ant-oat' + 'x' * 40, expires=9000000000000)}))
+            store.chmod(0o600)
+            source = agent / 'claude-code-headers.json'
+            config = dict(schemaVersion=1, claudeCodeVersion='2.1.332')
+            source.write_text(json.dumps({**config, 'extra': 'not-for-worker'}))
+            model = 'claude-code/claude-opus-5-5'
+            env, links = core.provider_runtime_environment(root / 'attempt', root, root, model)
+            script = '''
+                import {buildClaudeRequestMetadata, transformClaudeRequest} from './lib/claude-auth-headers.ts';
+                const model = 'claude-opus-5-5';
+                const meta = buildClaudeRequestMetadata(model);
+                const req = transformClaudeRequest({model, messages:[{role:'user', content:'hello'}]}, meta);
+                const billing = req.system.find(b => b.text.startsWith('x-anthropic-billing-header:')).text;
+                console.log(JSON.stringify([meta.headers['user-agent'], billing.match(/cc_version=([0-9]+[.][0-9]+[.][0-9]+)/)[1]]));
+            '''
+            def metadata(directory):
+                return json.loads(subprocess.check_output([core.NODE, '--experimental-strip-types', '--input-type=module', '-e', script],
+                    cwd=SCRIPTS.parent, env={'PATH': os.environ['PATH'], 'PI_CODING_AGENT_DIR': str(directory)}))
+            self.assertEqual(metadata(agent), metadata(env['PI_CODING_AGENT_DIR']))
+            snapshot = Path(env['PI_CODING_AGENT_DIR']) / source.name
+            self.assertEqual(json.loads(snapshot.read_bytes()), config)
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+            self.assertIn(str(snapshot), [link['link'] for link in links])
+            cli = root / '.local/bin/claude'
+            cli.parent.mkdir(parents=True)
+            cli.write_text('#!/bin/sh\n[ "$1" = --version ] && [ -z "$ANTHROPIC_API_KEY" ] || exit 1\necho 2.1.333\n')
+            cli.chmod(0o700)
+            project = root / 'repo'
+            project.mkdir()
+            (project / 'claude').write_text('#!/bin/sh\necho 9.9.9\n')
+            (project / 'claude').chmod(0o700)
+            subprocess.run([core.NODE, '--experimental-strip-types', '--input-type=module', '-e',
+                "import {syncClaudeHeaders} from './lib/claude-auth-config.ts'; await syncClaudeHeaders();"],
+                cwd=SCRIPTS.parent, check=True, env={'HOME': tmp, 'PI_CODING_AGENT_DIR': str(agent),
+                'PATH': os.pathsep.join([str(project), str(cli.parent)]), 'ANTHROPIC_API_KEY': 'synthetic'})
+            updated, _ = core.provider_runtime_environment(root / 'updated', root, root, model)
+            self.assertEqual(metadata(agent)[1], '2.1.333')
+            self.assertEqual(metadata(agent), metadata(updated['PI_CODING_AGENT_DIR']))
+            source.write_text('{}')
+            self.assertEqual(metadata(snapshot.parent)[1], '2.1.332')
+            with self.assertRaisesRegex(core.DelegateError, 'Claude header'):
+                core.provider_runtime_environment(root / 'bad', root, root, model)
+            source.unlink()
+            source.symlink_to(store)
+            with self.assertRaisesRegex(core.DelegateError, 'Claude header'):
+                core.provider_runtime_environment(root / 'link', root, root, model)
 
     def test_pi_claude_subscription(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
@@ -256,7 +339,7 @@ raise SystemExit(7)'''
         self.run_attempt(False, mode='operations')
 
     def test_claude_session(self):
-        self.run_attempt(True, model='claude-code/claude-sonnet-4-6')
+        self.run_attempt(True, model='claude-code/claude-opus-5-5')
 
     def test_codex_session(self):
         self.run_attempt(True, model='openai-codex/gpt-5.4')
@@ -379,6 +462,8 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 fake.write_text('#!/bin/sh\nset -eu\ntest -n "$' + required + '"\ntest "$3" = "' + model + '"\ncat <<\'EOF\'\n' + json.dumps(event) + '\nEOF\n')
             if provider_id == 'claude-code':
                 os.environ['PI_CODING_AGENT_DIR'] = str(root)
+                (root / 'claude-code-headers.json').write_text(json.dumps(dict(schemaVersion=1, claudeCodeVersion='2.1.332')))
+                fake.write_text(fake.read_text().replace('set -eu\n', 'set -eu\ngrep -Fq 2.1.332 "$PI_CODING_AGENT_DIR/claude-code-headers.json"\n'))
                 store = root / 'auth.json'
                 store.write_text(json.dumps({'claude-code': dict(type='oauth', access='sk-ant-oat' + 'x' * 40, expires=9000000000000)}))
                 store.chmod(0o600)

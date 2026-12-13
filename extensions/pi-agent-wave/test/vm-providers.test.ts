@@ -5,7 +5,26 @@ import * as zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { route, propose } from '../scripts/vm-provider.mjs';
 
-for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.4']) {
+test('Claude rejection categories expose neither server detail nor credentials', async () => {
+	const binding = route('claude-code/claude-opus-5-5');
+	for (const [detail, category] of [['400 invalid billing header secret', '400 check Claude headers'], ['403 private', '403 access denied'], ['400 private', '400']]) {
+		await assert.rejects(propose(binding, '', '', 'synthetic', 'off', () => ({
+			result: async () => ({ stopReason: 'error', errorMessage: detail }),
+		})), { message: `VM provider HTTP ${category}` });
+	}
+});
+
+test('VM keeps Codex HTTP status when the SDK strips the prefix', async () => {
+	const binding = route('openai-codex/gpt-5.6-luna');
+	await assert.rejects(propose(binding, '', '', 'synthetic', 'off', (_, __, options) => ({
+		result: async () => {
+			await options.onResponse({ status: 400 });
+			return { stopReason: 'error', errorMessage: 'The model secret is not supported for your account' };
+		},
+	})), { message: 'VM provider HTTP 400 unsupported model' });
+});
+
+for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-luna']) {
 	test(`VM ${selected} uses the exact catalog entry without host tools`, async () => {
 		const binding = route(selected);
 		assert.equal(`${binding.model.provider}/${binding.model.id}`, selected);
@@ -18,6 +37,11 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.4']
 		});
 		assert.equal(response.content[0].text, 'ok');
 		await assert.rejects(propose(binding, '', '', '', 'off'));
+		for (const [detail, expected] of [['429 rate_limit_error secret', 'VM provider HTTP 429 rate limited'], ['401 sensitive body', 'VM provider HTTP 401'], ['token 401 secret', 'VM provider stream failed']]) {
+			await assert.rejects(propose(binding, '', '', 'synthetic', 'off', () => ({
+				result: async () => ({ stopReason: 'error', errorMessage: detail }),
+			})), { message: expected });
+		}
 	});
 
 	test(`VM ${selected} parses a loopback stream without advertising tools`, async () => {

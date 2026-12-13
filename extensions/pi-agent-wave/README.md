@@ -874,6 +874,10 @@ Use these commands in Pi:
 /claude-headers update
 ```
 
+Wave checks `claude --version` at session startup and before a Claude graph dispatch. It searches only trusted PATH entries (`~/.local/bin`, `~/.brew/bin`, `~/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`) and checks the resolved executable. The automatic probe has a five-second timeout and receives only HOME and a filtered PATH. Upgrades and downgrades update the saved file; unchanged versions do not rewrite it. If no supported CLI is found, the saved version or built-in default remains in use. A failed check warns without showing CLI output. Invalid or unsafe configuration blocks Claude dispatch. Use the manual command only with a trusted PATH.
+
+For `HTTP 400 check Claude headers`, compare `status` with your CLI version, check explicit overrides and run `update` if necessary. A matching version does not guarantee protocol compatibility. For HTTP 401 check Pi OAuth, for 403 check account access, and for 429 check subscription limits. No retry switches to API-key billing for Claude.
+
 `update` runs only `claude --version`, with a ten-second timeout, validates the result and atomically saves a mode-600 JSON file. The file is `$PI_CODING_AGENT_DIR/claude-code-headers.json`, defaulting to `~/.pi/agent/claude-code-headers.json`:
 
 ```json
@@ -882,6 +886,8 @@ Use these commands in Pi:
   "claudeCodeVersion": "2.1.268"
 }
 ```
+
+At dispatch, Claude VM workers snapshot only the schema and saved CLI version into the host broker’s private Pi directory. Updates apply to subsequent attempts. The file must be a regular, user-owned file of at most 4096 bytes, not a symlink or writable by group or others. The guest receives neither this file nor OAuth credentials.
 
 The default is 2.1.268 when the file is absent. Each request reads the file, so a successful update takes effect immediately. Invalid JSON or an unsupported schema produces an explicit error. A failed version query preserves the existing file. After installing a new Claude Code release, run `update`; there is no background polling or automatic installation of releases.
 

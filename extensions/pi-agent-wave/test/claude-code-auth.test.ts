@@ -8,7 +8,7 @@ import registerClaudeAuth from '../claude-code-auth.ts';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { updateClaudeHeaders, readClaudeHeaders, claudeHeadersPath } from '../lib/claude-auth-config.ts';
+import { syncClaudeHeaders, updateClaudeHeaders, readClaudeHeaders, claudeHeadersPath } from '../lib/claude-auth-config.ts';
 import { buildClaudeRequestMetadata, transformClaudeRequest } from '../lib/claude-auth-headers.ts';
 
 const model: Model<'anthropic-messages'> = {
@@ -173,6 +173,33 @@ test('header update validates the detected version and persists private JSON wit
     assert.equal(readFileSync(path, 'utf8'), before);
     writeFileSync(path, '{}');
     assert.throws(() => readClaudeHeaders(dir), /Invalid/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('automatic header checks coalesce, skip unchanged files and follow upgrades and downgrades', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wave-auto-headers-'));
+  try {
+    const path = claudeHeadersPath(dir);
+    let calls = 0;
+    const detect = async () => { calls++; return '2.1.332 (Claude Code)'; };
+    await Promise.all([syncClaudeHeaders(dir, detect), syncClaudeHeaders(dir, detect)]);
+    assert.equal(calls, 1);
+    const initial = statSync(path);
+    assert.equal(initial.mode & 0o777, 0o600);
+    await syncClaudeHeaders(dir, detect);
+    assert.equal(statSync(path).ino, initial.ino);
+    for (const version of ['2.1.333', '2.1.331']) {
+      await syncClaudeHeaders(dir, async () => version);
+      assert.equal(readClaudeHeaders(dir).claudeCodeVersion, version);
+    }
+    const before = readFileSync(path);
+    for (const detectFailure of [async () => 'invalid', async () => { throw new Error('private stderr'); }]) {
+      assert.equal(await syncClaudeHeaders(dir, detectFailure), 'unavailable');
+      assert.deepEqual(readFileSync(path), before);
+    }
+    writeFileSync(path, '{}');
+    await assert.rejects(syncClaudeHeaders(dir, detect), /Invalid Claude header/);
+    assert.equal(readFileSync(path, 'utf8'), '{}');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

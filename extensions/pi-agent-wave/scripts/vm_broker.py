@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from vm_diagnostic import PROVIDER_FAILURE
 from vm.replay import recover
 from vm.transfer import boot, prepare, node_runtime
 from stopped_tree import derive_delta, parents, source_bytes
@@ -28,6 +30,10 @@ position. Previous slices are included. After eight reads you must submit the an
 Do not claim to have inspected files not supplied.'''
 
 
+class ProviderFailure(Exception):
+    pass
+
+
 def ask(spec, payload, system, deadline):
     provider, model = spec['model'].split('/', 1)
     argv = [spec['pi'], '--provider', provider, '--model', model, '--mode', 'json', '--print',
@@ -44,7 +50,11 @@ def ask(spec, payload, system, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('VM proposal deadline exceeded')
-    result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, check=True)
+    result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env)
+    if result.returncode and provider in ('claude-code', 'openai-codex'):
+        message = result.stderr.removesuffix('\n')
+        raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
+    result.check_returncode()
     messages = [event['message'] for line in result.stdout.splitlines() if line.strip()
                 if (event := json.loads(line)).get('type') == 'message_end' and event['message']['role'] == 'assistant']
     message, = messages
@@ -207,6 +217,9 @@ def serve(path):
         elif method == 'session/prompt' and params.get('sessionId') == session:
             try:
                 answer = execute(path, spec, [p['text'] for p in params['prompt']])
+            except ProviderFailure as error:
+                send(id=event['id'], error={'code': -32603, 'message': str(error)})
+                continue
             except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, sqlite3.Error) as error:
                 send(id=event['id'], error={'code': -32603, 'message': 'VM execution failed: ' + type(error).__name__})
                 continue

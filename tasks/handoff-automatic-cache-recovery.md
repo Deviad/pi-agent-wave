@@ -144,6 +144,35 @@ Working tree based on `37879cd`. The earlier 401 was from a different store. A r
 
 Focused verification: 27 isolated Node tests (`acpx-doctor`, `vm-providers`, `claude-vm-oauth`, `dispatch-workspace-preparation`), 1 credential rejection test and 6 Python cases (`MandatoryVM`, `Dispatch.test_claude_session`) passed. The renewal test uses the real Pi credential store implementation with synthetic credentials and stubbed HTTP; the VM session uses synthetic inference. Typecheck and diff checks passed; npm pack dry run included the renewal helper. Not installed or deployed.
 
+## Production validation on `b308f99` plus working-tree fixes
+
+**Release blocked.** Evidence: `agent-output/validation-b308f99/`. The first live Claude research worker stopped before producing a candidate (`claude-research`, `CalledProcessError` before the diagnostic change). The first live Codex build worker also failed (`codex-build`, `VM provider stream failed`). Both graphs parked at `awaiting_user`. Neither local token was expired when checked; this does not establish entitlement or the cause of either failure. The collector reported a missing VM result rather than the provider error; the retained ACP error event was needed. No production migration or installation.
+
+- `offline.log`: `scripts/test-vm.sh` passed 106 with 1 online-only skip before the follow-up changes. The guest deleted its synthetic checkout; the host sentinel survived. `scale2.log`: clean snapshot of this revision with executable protection enabled, 338 files, 22 protected, 4.96 s wall time, 34,406,400 bytes maximum RSS. Not a full self-hosted build.
+- `rehearsal-research`, `verified-build`, `verified-operations`: temporary graph stores, synthetic provider process in a disposable package copy, real VM execution. All terminal, respectively 4, 5 and 3 completions without failures or teardown errors. Build applied one change, operations placed both outputs. Synthetic verdicts prove plumbing only. The driver now checks VM prerequisites and Pi OAuth, freezes `search.mjs` as a named input and labels the actual adapter.
+- `dispatch-validation.log`: 13 passed, including Claude and Codex VM sessions with synthetic providers. `diagnostic.log`: 6 passed including stderr rejection. `final-node2.log`: 65 passed, no skips, including automatic recovery, cleanup and isolated installation. These runs overlap. `final-node.log` initially caught generated VM bytecode entering the package; `lib/vm/.npmignore` excludes it without deleting local caches. `pack.json` retains the VM sources. Typecheck passed.
+
+## Live diagnosis (working tree on `b308f99`, release still blocked)
+
+One authorized synthetic prompt per subscription through `scripts/vm-provider.mjs` directly, not the VM graph. The probe intercepted fetch, disabled WebSocket and allowed only one outbound POST per endpoint. `agent-output/validation-b308f99/probe-result.log` records HTTP status and allowlisted response keywords only. These findings reproduce current failures; the original logs cannot establish identical historical causes.
+
+- `claude-code/claude-sonnet-4-6`: HTTP 429, `rate_limit`. OAuth usage GET returned 200 with five-hour utilization 0% and seven-day 13%. The specific throttle or account requirement and reset time remain unknown. No evidence that refreshing credentials fixes it.
+- `openai-codex/gpt-5.4`: HTTP 400, `model_not_found`, not supported for the account. Usage GET returned 200, allowed with no reached limit. The authenticated Codex catalog for CLI 0.174.0 omits `gpt-5.4` despite the installed Pi catalog including it. `gpt-5.6-luna` is listed by both; untested. Use a fresh run, not a change to an existing frozen route.
+
+No deployment, model configuration changes or inference retries.
+
+## Live graph recheck (working tree on `b308f99`)
+
+Evidence under `agent-output/validation-b308f99/`. The isolated broker import issue caught by `dry2-research` was fixed. Synthetic research (`dry3-research`) passed; the combined command timed out during build, then `dry4-build` passed separately. The measurement flag `--stop-on-failure` stops the driver before a graph retry and leaves failed runs nonterminal. It does not disable SDK-level retries.
+
+- `luna-validation`: live `openai-codex/gpt-5.6-luna` build reached terminal, 5 dispatches and completions, 0 graph retries/fallbacks, 0 failures or post-settlement failures. Review PASS, test GREEN, audit PASS (worker verdicts). The workspace diff modifies only `src/import.ts`, invalidating each key after setting it. No change to production model routing.
+- `claude-recheck`: live `claude-code/claude-sonnet-4-6` research stopped on its first dispatch with `VM provider HTTP 429 rate limited` in the graph failure itself, 0 graph retries. Usage GET still returned 200, 0% five-hour and 13% seven-day. The actual throttle scope and reset remain unknown. Installed Anthropic SDK defaults to two retries and handles Retry-After; Wave classifies 429 as transient. No further live retries authorized. No deployment.
+- `node-luna.log` 31 passed, no skips; `py-luna.log` 7 passed. Typecheck and diff checks passed.
+
+## Claude Opus 5.5 header parity (working tree on `b308f99`)
+
+`agent-output/validation-b308f99/opus55-live` initially reported HTTP 400. The new synthetic comparison reproduced host 2.1.332 versus isolated 2.1.268 in both User-Agent and billing version before the fix. Dispatch now projects the saved Pi configuration into a digest-checked host-only snapshot. `parity-py.log`: 9 passed including the broker environment in a real VM session with synthetic inference. `parity-node.log`: 17 passed. `opus55-parity-fixture` and `opus55-parity-live` both reached terminal. Live research `run_973ff75e-ff18-471e-bc32-b3f9ea165ddd` used `claude-code/claude-opus-5-5` throughout: 4 completions, 0 retries, fallbacks, failures or post-settlement failures. This establishes live Opus success after the fix, not the cause of the earlier rejection or a Sonnet retest.
+
 ## Acceptance tests
 
 - [ ] Real writable Pi/AgentFS fixture: edit an owned screen file and run Python and pytest outside that ownership scope. Verify prevention with ordinary settings and exercise recovery with forced bytecode writes. Include a clean control. Prove the intended source diff survives byte-for-byte, no cache reaches the host, and normal review still runs.

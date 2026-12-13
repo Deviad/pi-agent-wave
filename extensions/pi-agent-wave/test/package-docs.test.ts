@@ -61,8 +61,9 @@ describe("package documentation", () => {
 			for (const text of ["ACPX `0.13.2`", "VM-only", "npm install -g acpx@0.13.2", "acpx --version", "PI_WAVE_VM_IMAGES", "AgentFS is not required for new runs"]) expect(readme).toContain(text);
 			expect(readme).not.toContain("agentfs --version");
 			expect(readme).toContain("external");
-			expect(readme).toContain("claude setup-token");
-			expect(readme).toContain("PI_CLAUDE_OAUTH_TOKEN_FILE");
+			expect(readme).toContain("/login claude-code");
+			expect(readme).toContain("Claude VM workers use Pi’s `claude-code`");
+			expect(readme).not.toContain("claude setup-token");
 			expect(readme).toContain("production-audit.ts");
 			expect(readme).toContain("--no-terminal");
 		}
