@@ -471,15 +471,16 @@ function open(store: GraphStore, ctx: ExtensionContext, intervalMs: number, acti
 
 /**
  * Called after a worker registered successfully in this session. Appends the attempt (once) with the next
- * number and opens the list if it is not on screen. A manual close does not block a later registration
- * from reopening it. Non-TUI contexts get nothing: no widget, no subscription, no timer.
+ * number. Dedicated viewers leave a closed list on demand; fallback registration opens it.
+ * Non-TUI contexts get nothing: no widget, no subscription, no timer.
  */
-export function noteRegisteredAttempt(store: GraphStore, ctx: ExtensionContext, registration: { attemptKey: string; runId: string; operationId: string }, intervalMs: number, actions: AgentListActions): void {
+export function noteRegisteredAttempt(store: GraphStore, ctx: ExtensionContext, registration: { attemptKey: string; runId: string; operationId: string }, intervalMs: number, actions: AgentListActions, autoOpen = true): void {
 	if (ctx.mode !== "tui") return;
 	if (!entries.some((entry) => entry.attemptKey === registration.attemptKey)) {
 		entries.push({ number: entries.length + 1, attemptKey: registration.attemptKey, runId: registration.runId, operationId: registration.operationId });
 	}
 	if (session) { ensureTimer(); draw(); refreshThenDraw(store); return; }
+	if (!autoOpen) return;
 	open(store, ctx, intervalMs, actions);
 	// Paint from what is known now, then enrich: waiting for the refresh would leave a newly registered
 	// worker out of the list until the next interval, and the read is only ever an addition to the view.

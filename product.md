@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+VM workers submit typed requests and outcomes. Native tool calls and JSON fallback share one contract regardless of model. A malformed proposal can spend one correction, never bypass VM authorization or decide a graph gate.
+
+In a Herdr TUI, each VM attempt gets an unfocused, independent live viewer tab. Closing it never stops execution. Successful captures close automatically; failures stay visible until dismissed. Session resume reuses existing views. `/graph agents` remains available on demand. Outside Herdr the existing headless worker and inline UI behaviour remain.
+
 ## Independent revision review
 
 For a closed question, explicitly request one read-only reviewer over named repository files and declared inputs. This is a separate one-node workflow, not a shortcut through a build or research run. A credible FAIL closes the review with findings; a PASS applies only to the frozen revision. Changed bytes invalidate reuse, never erase evidence. A replacement explicitly links prior findings and repeats the checks. No implicit inclusion of local edits, host permissions or provider calls for semantic decisions.
@@ -34,7 +38,7 @@ Independent VM review is available for explicitly evidence-only, text-only froze
 
 Claude VM workers use the existing Pi `claude-code` subscription via OAuth. Pi handles renewal on the host at dispatch. No separate setup token or API-key fallback.
 
-The mandatory headless Pi backend keeps inference on the host without tools. For ordinary repository work it supports interactive checks in disposable guests with Python, BusyBox and optional pinned Node, and bounded named inputs. The model can inspect failures and revise its proposal; only the final execution can produce a candidate. No agent credentials or host mounts enter Linux. The collector recovers the stopped inventory before staging; unsupported configurations must refuse rather than fall back to host execution. Tracked executable text can be inspected and passed to guest interpreters as data but cannot be edited or promoted. There is no host shell, network, arbitrary dependency installation or persistent terminal. Evidence-only review has no check capability.
+The mandatory headless backend keeps inference on the host without granting host tool access. For ordinary repository work it supports interactive checks in disposable guests with Python, BusyBox and optional pinned Node, and bounded named inputs. The model can inspect failures and revise its proposal; only the final execution can produce a candidate. No agent credentials or host mounts enter Linux. The collector recovers the stopped inventory before staging; unsupported configurations must refuse rather than fall back to host execution. Tracked executable text can be inspected and passed to guest interpreters as data but cannot be edited or promoted. There is no host shell, network, arbitrary dependency installation or persistent terminal. Evidence-only review has no check capability.
 
 The target is a worker that can lose its entire filesystem without deleting host data. Launch only against disposable copies, never a writable host checkout, host home or control socket. Destructive supervisor cleanup must stay inside its authorized scope even when directory names change. Automatic technical recovery should be quiet, bounded and visible in status; ask the operator only for authorization, unsafe or unresolved conditions, exhausted recovery or product decisions. Integration and semantic review remain explicit.
 

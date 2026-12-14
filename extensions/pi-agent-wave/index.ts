@@ -8,6 +8,7 @@ import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
+import { openWorkerViewer } from "./lib/worker-view.ts";
 import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { RuntimeIntegration } from "./lib/runtime-integration.ts";
@@ -1188,6 +1189,13 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 
 	let store: GraphStore | undefined;
 	const getStore = () => (store ??= new GraphStore());
+	async function present(ctx: ExtensionContext, runId: string, operationId: string, attemptKey: string, role: string) {
+		if (ctx.mode !== "tui") return;
+		const graph = getStore();
+		const visible = await openWorkerViewer(graph.dbPath, attemptKey, role);
+		if (!visible) stopFollow("replaced by agent list");
+		noteRegisteredAttempt(graph, ctx, { attemptKey, runId, operationId }, watchIntervalMs(), listActions(graph, pi), !visible);
+	}
 
 	async function advance(runId: string, ctx: ExtensionContext) {
 		const session = ctx.sessionManager?.getSessionId?.();
@@ -1491,8 +1499,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							progress("runtime_attempt_registered", { runId, operationId, agentName, transport: workerTransport, attemptKey: attempt.attemptKey });
 							// The worker is registered; presentation runs after that fact and a UI failure cannot reclassify the dispatch.
 							try {
-								if (ctx.mode === "tui") stopFollow("replaced by agent list");
-								noteRegisteredAttempt(graphStore, ctx, { attemptKey: attempt.attemptKey, runId, operationId }, watchIntervalMs(), listActions(graphStore, pi));
+								await present(ctx, runId, operationId, attempt.attemptKey, role);
 							} catch (error) {
 								ctx.ui.notify(`agent list unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
 							}
@@ -1629,7 +1636,21 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		await checkClaudeHeaders(ctx, false);
 		ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 		const session = ctx.sessionManager?.getSessionId?.();
-		if (session) for (const runId of getStore().runsForSupervisor(session)) await advance(runId, ctx);
+		if (session) for (const runId of getStore().runsForSupervisor(session)) {
+			const graph = getStore();
+			if (ctx.mode === "tui" && graph.getRun(runId).status === "active") {
+				const agents = graph.agents(runId);
+				for (const op of graph.operations(runId, true)) {
+					if (op.status !== "running") continue;
+					const agent = agents.find(a => a.id === op.agent_id);
+					if (agent?.transport !== "headless" || !agent.acpx_attempt_key) continue;
+					try {
+						if (!graph.runtimeAttempt(agent.acpx_attempt_key).outcome) await present(ctx, runId, op.id, agent.acpx_attempt_key, agent.role);
+					} catch { /* An incomplete registration must not prevent recovery. */ }
+				}
+			}
+			await advance(runId, ctx);
+		}
 	});
 	// The session's acknowledgement of a wake-up: queued behind a running turn, or a turn started on it.
 	pi.on("input", (event) => { if (event.streamingBehavior) wakeAcknowledgements.acknowledge(event.text); });

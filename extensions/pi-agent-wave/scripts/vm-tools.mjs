@@ -1,0 +1,67 @@
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { Type } from 'typebox';
+import { Value } from 'typebox/value';
+
+const object = fields => Type.Object(fields, { additionalProperties: false });
+const text = Type.String({ pattern: '\\S' });
+const choices = values => Type.String({ enum: values });
+const tool = (name, description, fields) => ({ name, description, parameters: object(fields) });
+
+export function toolsFor(policy) {
+	const tools = [];
+	if (policy.reads > 0) {
+		const request = object({ read: text, offset: Type.Integer({ minimum: 0 }) });
+		tools.push(tool('read_files', 'Read snapshot slices at zero-based character offsets.', {
+			reads: Type.Array(request, { minItems: 1, maxItems: policy.reads }),
+		}));
+	}
+	if (policy.check) tools.push(tool('run_check', 'Run a disposable Python check.', { check: Type.String({ minLength: 1, maxLength: 32768 }) }));
+	if (policy.services?.length) tools.push(tool('call_service', 'Send a message to an attached service.', {
+		service: choices(policy.services), message: Type.String({ maxLength: 4096 }),
+	}));
+	if (!policy.readOnly) {
+		tools.push(tool('submit_changes', 'Submit final Python source and public answer.', { answer: text, program: text }));
+	} else if (policy.node === 'thinker_plan' || policy.node === 'thinker_split') {
+		const fields = { id: text, name: text, task: text };
+		if (policy.node === 'thinker_plan') fields.ownedPaths = Type.Array(text, { minItems: 1 });
+		tools.push(tool('submit_plan', 'Submit distinct slices with self-contained worker instructions.', {
+			slices: Type.Array(object(fields), { minItems: 1 }),
+		}));
+	} else if (policy.verdicts?.length) {
+		tools.push(tool('submit_review', 'Submit findings without a VERDICT line. Wave appends the verdict.', {
+			findings: text, verdict: choices(policy.verdicts),
+		}));
+	} else tools.push(tool('submit_answer', 'Submit the final public answer.', { answer: text }));
+	return tools;
+}
+
+export function normalize(tools, call) {
+	const selected = tools.find(t => t.name === call?.name);
+	if (!selected || Object.keys(call).some(key => !['name', 'arguments'].includes(key)) || !Value.Check(selected.parameters, call.arguments)) {
+		throw new Error('Invalid VM tool proposal');
+	}
+	const args = call.arguments;
+	switch (call.name) {
+		case 'read_files': return args.reads;
+		case 'run_check': case 'call_service': case 'submit_changes': return args;
+		case 'submit_plan':
+			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new Error('Duplicate slice');
+			return { answer: JSON.stringify(args), program: '' };
+		case 'submit_review':
+			if (/^\s*VERDICT:/im.test(args.findings)) throw new Error('Duplicate verdict');
+			return { answer: `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`, program: '' };
+		case 'submit_answer': return { answer: args.answer, program: '' };
+		default: throw new Error('Unknown proposal');
+	}
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+	const { policy, call } = JSON.parse(readFileSync(0, 'utf8'));
+	const tools = toolsFor(policy);
+	if (call === undefined) console.log(JSON.stringify(tools));
+	else {
+		try { console.log(JSON.stringify(normalize(tools, call))); }
+		catch { console.log('null'); }
+	}
+}

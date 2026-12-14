@@ -11,7 +11,7 @@ import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { setPaneReaderForTests, type PaneReader } from "../lib/pane-read.ts";
 import { renderFollow, renderWatch, watchRun } from "../index.ts";
-import { AGENT_LIST_WIDGET, agentListState, attemptDetail, noteRegisteredAttempt, refreshAgentListLiveViews, resetAgentListForTests, type AgentListActions, type CancelRunReport } from "../agent-list.ts";
+import { AGENT_LIST_WIDGET, reopenAgentList, agentListState, attemptDetail, noteRegisteredAttempt, refreshAgentListLiveViews, resetAgentListForTests, type AgentListActions, type CancelRunReport } from "../agent-list.ts";
 import { LIVE_VIEW_UNAVAILABLE, resetLiveViewsForTests } from "../lib/live-stream.ts";
 import { cancelRunWorkers } from "../index.ts";
 import { renderStatus } from "../commands.ts";
@@ -243,6 +243,7 @@ test("agent list opens on registered dispatch only", async t => {
 	const originalEnv = { ...process.env };
 	try {
 		const privateRunDir = join(dir, "runs", "delegate-graph-herdr-private-run"); mkdirSync(privateRunDir, { recursive: true });
+		delete process.env.HERDR_ENV;
 		process.env.PI_WAVE_VM_IMAGES = dir;
 		let startBehaviour: "register" | "preflight" = "preflight";
 		let planned: ReturnType<typeof createHeadlessAcpxAttemptIdentity> | null = null;
@@ -289,6 +290,19 @@ test("agent list opens on registered dispatch only", async t => {
 		await until(() => tui.last()?.[1]?.includes("no live stream") ?? false);
 		assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| running \| local \| \(no live stream:/, "a worker that publishes nothing says so in its row");
 	} finally { process.env = originalEnv; }
+});
+
+test("a dedicated viewer leaves the inline list available on demand", () => {
+	const dir = mkdtempSync(join(tmpdir(), "agent-list-viewer-")); dirs.push(dir);
+	const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+	const tui = fakeTui();
+	const { runId, operationId } = newRun(store, "viewer");
+	const { attemptKey } = registerWorker(store, dir, runId, operationId, "worker-viewer", { transport: "headless" });
+	noteRegisteredAttempt(store, tui.ctx, { attemptKey, runId, operationId }, 60, actions, false);
+	assert.equal(agentListState().open, false);
+	assert.equal(agentListState().entries[0]?.attemptKey, attemptKey);
+	assert.equal(reopenAgentList(store, tui.ctx, 60, actions), true);
+	assert.equal(agentListState().open, true);
 });
 
 test("registered attempts append without renumbering or replacing selection", async () => {

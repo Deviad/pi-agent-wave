@@ -159,6 +159,9 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     spec = {'attempt': resource['acpx_attempt_key'], 'model': config['selectedModel'], 'revision': resource['base_revision'],
                 'owned': owned, 'readOnly': resource['read_only'], 'policy': POLICY, 'source': source, 'thinking': thinking,
                 'images': images, 'pi': pi}
+    spec['graphNode'] = config['node']
+    spec['verdicts'] = config.get('verdicts')
+    spec['schemaNode'] = node_executable
     spec['agent'] = config['agent']
     spec['providerNode'] = node_executable
     spec['protected'] = protected

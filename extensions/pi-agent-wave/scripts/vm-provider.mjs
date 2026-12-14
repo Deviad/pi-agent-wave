@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import registerClaude from '../claude-code-auth.ts';
+import { toolsFor } from './vm-tools.mjs';
 
 import { resolveAgentDir, resolveCatalogPath } from '../lib/agent-paths.mjs';
 import { readJsonc } from '../lib/jsonc.mjs';
@@ -44,15 +46,23 @@ export function route(selected, catalog) {
 	throw new Error('Unsupported VM provider model');
 }
 
-export async function propose(binding, systemPrompt, content, apiKey, thinking, stream = binding.stream) {
+export async function propose(binding, systemPrompt, content, apiKey, thinking, stream = binding.stream, tools = []) {
 	if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Missing VM provider credential');
 	const context = { systemPrompt, messages: [{ role: 'user', content, timestamp: Date.now() }] };
+	if (tools.length) context.tools = tools;
 	let responseStatus;
 	const options = {
 		apiKey, reasoning: thinking && thinking !== 'off' ? thinking : undefined,
 		onResponse({ status }) { responseStatus = status; },
 	};
-	const message = await stream(binding.model, context, options).result();
+	const events = stream(binding.model, context, options);
+	const fragments = new Map();
+	if (tools.length) {
+		for await (const event of events) {
+			if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);
+		}
+	}
+	const message = await events.result();
 	if (message.stopReason === 'error') {
 		const detail = message.errorMessage ?? '';
 		const status = /^[45]\d{2}$/.test(String(responseStatus)) ? String(responseStatus) :
@@ -67,8 +77,20 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 		}
 		throw new ProviderFailure(status ? `VM provider HTTP ${status}` : 'VM provider stream failed');
 	}
-	if (message.role !== 'assistant' || message.stopReason !== 'stop' || message.provider !== binding.model.provider ||
-		message.model !== binding.model.id || message.content.some(block => block.type === 'toolCall')) throw new Error('Invalid VM provider response');
+	if (message.role !== 'assistant' || !['stop', 'toolUse'].includes(message.stopReason) || message.provider !== binding.model.provider ||
+		message.model !== binding.model.id || (!tools.length && (message.stopReason === 'toolUse' || message.content.some(block => block.type === 'toolCall')))) throw new Error('Invalid VM provider response');
+	// Streaming SDKs can repair partial JSON for display. Never execute that approximation.
+	for (const [index, block] of message.content.entries()) {
+		if (block.type !== 'toolCall') continue;
+		const raw = fragments.get(index);
+		try {
+			if (!raw || !isDeepStrictEqual(JSON.parse(raw), block.arguments)) throw new Error('incomplete tool arguments');
+			block.rawArguments = raw;
+		} catch {
+			// An invalid call goes through the broker's existing bounded correction.
+			block.arguments = null;
+		}
+	}
 	return message;
 }
 
@@ -93,6 +115,7 @@ async function runProvider(selected, system, thinking) {
 		const binding = route(selected);
 		const token = binding.model.provider === 'claude-code' ? process.env.CLAUDE_CODE_OAUTH_TOKEN :
 			JSON.parse(readFileSync(join(process.env.CODEX_HOME, 'auth.json'), 'utf8')).tokens?.access_token;
-		const message = await propose(binding, system, readFileSync(0, 'utf8'), token, thinking);
+		const policy = JSON.parse(process.argv[5]);
+		const message = await propose(binding, system, readFileSync(0, 'utf8'), token, thinking, binding.stream, toolsFor(policy));
 		console.log(JSON.stringify({ type: 'message_end', message }));
 }

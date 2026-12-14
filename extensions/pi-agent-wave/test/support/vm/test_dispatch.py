@@ -31,11 +31,121 @@ class MandatoryVM(unittest.TestCase):
                     ask(spec, '{}', 'system', time.monotonic() + 10)
                 self.assertEqual(str(caught.exception), 'VM provider ' + expected)
 
+    def test_broker_json_boundaries(self):
+        import vm_broker as broker
+        spec = dict(model='fixture/model', pi='pi', thinking=None, source={}, owned=[], readOnly=True)
+        final = dict(answer='a\u2028b\u0085c\u2029d', program='')
+        def tool(name, **args):
+            return json.dumps(dict(name=name, arguments=args), ensure_ascii=False)
+        text = tool('submit_answer', answer=final['answer'])
+
+        def reply(value):
+            message = dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                           content=[dict(type='text', text=value)])
+            line = json.dumps(dict(type='message_end', message=message), ensure_ascii=False)
+            return subprocess.CompletedProcess([], 0, line + '\n', '')
+
+        for value in (text, '  ' + text + '\n'):
+            with patch.object(broker.subprocess, 'run', return_value=reply(value)) as run:
+                self.assertEqual(broker.proposal(spec, 'task'), final)
+                self.assertEqual(run.call_count, 1)
+        plan = 'Plan: edit "screen.py"\n```json\n{"check":"not a command"}\n```'
+        marked = reply(tool('submit_answer', answer=plan))
+        with patch.object(broker.subprocess, 'run', side_effect=[marked]) as run:
+            self.assertEqual(broker.proposal(spec, 'task', self.fail), dict(answer=plan, program=''))
+            self.assertIn('submit_answer', run.call_args.args[0][-1])
+        with patch.object(broker.subprocess, 'run', return_value=marked):
+            with self.assertRaises(broker.ProviderFailure):
+                broker.proposal(dict(spec, readOnly=False), 'task')
+        markdown = '## Slices\n1. Read the spec\n2. Implement\n```json\n{"check":"never"}\n```'
+        for invalid in [markdown, '```json\n' + text + '\n```', 'WAVE_FINAL\n' + plan, tool('run_check', check='pass', extra=True)]:
+            with patch.object(broker.subprocess, 'run', return_value=reply(invalid)), self.assertRaises(broker.ProviderFailure):
+                broker.proposal(spec, 'task', self.fail)
+        indexed = dict(spec, source={'one': 'a' * 48001, 'two': 'second'})
+        reads = [{'read': 'one', 'offset': 0}, {'read': 'two', 'offset': 0}]
+        for batch in (tool('read_files', reads=reads),):
+            with patch.object(broker.subprocess, 'run', side_effect=[reply(batch), marked]) as run:
+                self.assertEqual(broker.proposal(indexed, 'task')['answer'], plan)
+                self.assertEqual([s['path'] for s in json.loads(run.call_args.kwargs['input'])['slices']], ['one', 'two'])
+        for batch in (reads + [{'check': 'never'}], reads * 2, reads + [{'read': 'one', 'offset': i} for i in range(1, 8)]):
+            with patch.object(broker.subprocess, 'run', return_value=reply(tool('read_files', reads=batch))):
+                with self.assertRaises((ValueError, broker.ProviderFailure)):
+                    broker.proposal(indexed, 'task', self.fail)
+        with patch.object(broker.subprocess, 'run', return_value=reply(markdown)):
+            with self.assertRaises(broker.ProviderFailure):
+                broker.proposal(dict(spec, readOnly=False), 'task')
+        bad = reply('private prose ' + text)
+        with patch.object(broker.subprocess, 'run', side_effect=[bad, marked]) as run:
+            self.assertEqual(broker.proposal(spec, 'task')['answer'], plan)
+            self.assertIn('previous reply was invalid', run.call_args.args[0][-1])
+        with patch.object(broker.subprocess, 'run', side_effect=[bad, reply(text)]) as run:
+            self.assertEqual(broker.proposal(spec, 'task'), final)
+            first, second = run.call_args_list
+            self.assertEqual(first.kwargs['input'], second.kwargs['input'])
+            self.assertNotIn('private prose', str(second))
+            self.assertLessEqual(second.kwargs['timeout'], first.kwargs['timeout'])
+        with patch.object(broker.subprocess, 'run', side_effect=[bad, reply(tool('run_check', check='test')), bad]) as run:
+            checks = []
+
+            def check(program):
+                checks.append(program)
+                return {'status': 0, 'output': ''}
+
+            with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal JSON \(prose then prose\)$'):
+                broker.proposal(spec, 'task', check)
+            self.assertEqual(checks, ['test'])
+            self.assertEqual(run.call_count, 3)
+        for stream in ('private', '', '{}', 'null', '[]'):
+            with patch.object(broker.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stream, '')) as run:
+                with self.assertRaisesRegex(broker.ProviderFailure, '^VM provider invalid event stream$'):
+                    broker.proposal(spec, 'task')
+                self.assertEqual(run.call_count, 1)
+
+    def test_native_planner_correction_never_runs_an_unvalidated_call(self):
+        import vm_broker as broker
+        spec = dict(model='openai-codex/custom', pi='pi', providerNode='node', thinking='high',
+                    source={}, owned=[], readOnly=True, graphNode='thinker_plan')
+        plan = dict(slices=[dict(id='ui', name='UI', task='edit', ownedPaths=['screen.py'])])
+
+        def reply(*blocks):
+            message = dict(provider='openai-codex', model='custom', role='assistant', stopReason='toolUse', content=blocks)
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(type='message_end', message=message)), '')
+
+        final = dict(type='toolCall', name='submit_plan', arguments=plan, rawArguments=json.dumps(plan))
+        check = dict(type='toolCall', name='run_check', arguments=dict(check='pass'), rawArguments='{"check":"pass"}')
+        with patch.dict(os.environ, {'CODEX_HOME': 'fixture'}):
+            for invalid in [reply(check, final), reply(dict(check, rawArguments='{"check":"pass"')),
+                            reply(dict(check, rawArguments='{"check":"other","check":"pass"}')),
+                            reply(dict(final, name='submit_changes')), reply(dict(final, arguments={})),
+                            reply(dict(final, rawArguments='{"slices":[]}'))]:
+                with patch.object(broker.subprocess, 'run', side_effect=[invalid, reply(final)]) as run:
+                    result = broker.proposal(spec, 'task', self.fail)
+                    self.assertEqual(json.loads(result['answer']), plan)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(json.loads(run.call_args.args[0][-1])['node'], 'thinker_plan')
+
+    def test_failed_vm_closes_after_exit_and_cancels_only_when_needed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'ACTIVE_TRANSPORT', 'headless'):
+            launcher = Path(tmp) / 'cancel-acpx.sh'
+            launcher.touch()
+            for exited, close_ok in [(True, True), (True, False), (False, False)]:
+                resource = dict(acpx_session='fixture', acpx_cancel_script=str(launcher), vm_request='fixture',
+                                worker_exit={'exited': exited})
+                with patch.object(core, 'write_failure_diagnostics'), patch.object(core, 'run_acpx_again', return_value={
+                        'processExitCode': 0, 'closed': True, 'noSession': close_ok}) as close:
+                    cancelled = []
+                    core.abort_acpx_attempt(Path(tmp), resource, lambda _: cancelled.append(True) or {'noSession': True})
+                    self.assertEqual(close.called, exited)
+                    self.assertEqual(cancelled, [] if close_ok else [True])
+                    self.assertEqual(resource['session_closure'], 'close-proved' if close_ok else 'cancel-proved')
+
     def test_only_terminal_broker_failure_explains_missing_vm_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'worker.stdout.ndjson'
             resource = {'attempt_dir': tmp}
-            for message in ('VM provider HTTP 429 rate limited', 'VM provider HTTP 400 unsupported model', 'VM provider stream failed'):
+            for message in ('VM provider HTTP 429 rate limited', 'VM provider HTTP 400 unsupported model', 'VM provider stream failed',
+                            'VM provider invalid event stream', 'VM provider invalid proposal JSON',
+                            'VM provider invalid proposal JSON (empty then object)', 'VM execution invalid JSON'):
                 event = {'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': message}}
                 path.write_text(json.dumps(event) + '\n')
                 self.assertEqual(core.vm_provider_failure(resource), message)
@@ -354,6 +464,9 @@ raise SystemExit(7)'''
     def test_codex_session(self):
         self.run_attempt(True, model='openai-codex/gpt-5.4')
 
+    def test_exited_invalid_proposal_closes_real_session(self):
+        self.run_attempt(True, model='openai-codex/invalid-reply')
+
     def test_operator_catalog_session(self):
         self.run_attempt(True, model='openai-codex/fixture-model')
 
@@ -445,9 +558,18 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 args.vm_nat = True
                 args.vm_dns = '1.1.1.1'
                 command = 'import socket; assert socket.getaddrinfo("pypi.org",443); open("screen.py","wb").write(bytes([255,0]))'
-            text = json.dumps({'answer': answer, 'program': command})
+            if command:
+                call = dict(name='submit_changes', arguments=dict(answer=answer, program=command))
+            else:
+                findings, verdict = answer.split('\nVERDICT: ')
+                call = dict(name='submit_review', arguments=dict(findings=findings, verdict=verdict))
+            text = json.dumps(call)
+            if model_id == 'invalid-reply':
+                text = 'malformed synthetic reply'
             event = {'type': 'message_end', 'message': {'role': 'assistant', 'provider': provider_id, 'model': model_id,
                      'stopReason': 'stop', 'content': [{'type': 'text', 'text': text}]}}
+            if provider_id != 'offline' and model_id != 'invalid-reply':
+                event['message'].update(stopReason='toolUse', content=[dict(type='toolCall', id='one', rawArguments=json.dumps(call['arguments']), **call)])
             trap = root / 'agentfs'
             trap.write_text('#!/bin/sh\ntouch "$HOME/agentfs-invoked"\nexit 88\n')
             trap.chmod(0o700)
@@ -455,12 +577,12 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             provider = '#!/bin/sh\nset -eu\ncase " $* " in *" --no-tools "*) :;; *) exit 1;; esac\n'
             if online:
                 query = json.loads(json.dumps(event))
-                query['message']['content'][0]['text'] = json.dumps({'service': 'talk', 'message': 'question'})
+                query['message']['content'][0]['text'] = json.dumps(dict(name='call_service', arguments=dict(service='talk', message='question')))
                 provider += ('if ! grep -q fixture-response; then\ncat <<\'EOF\'\n' + json.dumps(query) + '\nEOF\nexit 0\nfi\n')
             elif applied:
                 program = "assert open('screen.py').read() == 'after'; print('observed-working-copy')"
                 probe = json.loads(json.dumps(event))
-                probe['message']['content'][0]['text'] = json.dumps({'check': program})
+                probe['message']['content'][0]['text'] = json.dumps(dict(name='run_check', arguments=dict(check=program)))
                 provider += ('if ! grep -q \'"output": "observed-working-copy\'; then\ncat <<\'EOF\'\n'
                              + json.dumps(probe) + '\nEOF\nexit 0\nfi\n')
             else:
@@ -506,6 +628,15 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             self.assertEqual(resource['execution'], 'acpx-vm')
             self.assertEqual(Path(resource['agentfs_db_path']), Path(resource['vm_request']).with_suffix('.db'))
             self.assertNotIn('agentfs run', Path(core.first_launcher(resource)).read_text())
+            if model_id == 'invalid-reply':
+                with subprocess.Popen([core.first_launcher(resource)], env=environment) as worker:
+                    resource['worker_pid'] = worker.pid
+                    worker.wait(timeout=160)
+                with self.assertRaises(core.DelegateError) as failure:
+                    core.settle_runtime_attempt(private, resource)
+                self.assertEqual(str(failure.exception), 'VM provider invalid proposal JSON (prose then prose)')
+                self.assertEqual(resource['session_closure'], 'close-proved')
+                return
             result = subprocess.run([core.first_launcher(resource)], env=environment, timeout=160, check=False)
             self.assertEqual(result.returncode, 0, Path(resource['worker_config']).read_text())
             # Start collection in a fresh interpreter, without the proposal provider.

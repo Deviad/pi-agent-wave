@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import * as zlib from 'node:zlib';
 import assert from 'node:assert/strict';
+import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
 import { route, propose, codexCatalogEntry } from '../scripts/vm-provider.mjs';
 
 test('Claude rejection categories expose neither server detail nor credentials', async () => {
@@ -60,7 +61,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 		}
 	});
 
-	test(`VM ${selected} parses a loopback stream without advertising tools`, async () => {
+	test(`VM ${selected} parses loopback text and native tool streams`, async () => {
 		const binding = route(selected, catalog);
 		const item = { type: 'message', role: 'assistant', id: 'msg_1', content: [{ type: 'output_text', text: 'ok', annotations: [] }] };
 		const events = selected.startsWith('claude-code/') ? [
@@ -83,7 +84,21 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			const bytes = Buffer.concat(chunks);
 			request = (req.headers['content-encoding'] === 'zstd' ? zlib.zstdDecompressSync(bytes) : bytes).toString();
 			res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-			for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+			const name = JSON.parse(request).tools?.[0]?.name;
+			const args = JSON.stringify({ answer: 'native' });
+			const fn = { type: 'function_call', name, id: 'fc_1', call_id: 'call_1', arguments: args };
+			const stream = !name ? events : selected.startsWith('claude-code/') ? [
+				events[0],
+				{ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', name, id: 'call_1', input: {} } },
+				{ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: args } },
+				events[3], { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 1 } }, events[5],
+			] : [
+				{ type: 'response.output_item.added', item: { ...fn, arguments: '' } },
+				{ type: 'response.function_call_arguments.delta', delta: args },
+				{ type: 'response.output_item.done', item: fn },
+				{ type: 'response.completed', response: { id: 'resp_2', status: 'completed', output: [fn] } },
+			];
+			for (const event of stream) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 			res.end();
 		});
 		server.listen(0, '127.0.0.1');
@@ -101,6 +116,13 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 				assert.equal(body.model, selected.split('/')[1]);
 				assert.equal(body.tools?.length ?? 0, 0);
 				if (selected === custom) assert.equal(body.reasoning.effort, effort);
+				const tools = toolsFor({ readOnly: true });
+				const native = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, effort,
+					(m, context, options) => binding.stream(m, context, { ...options, transport: 'sse' }), tools);
+				const block = native.content[0];
+				assert.equal(block.type, 'toolCall');
+				assert.equal(block.name, 'submit_answer');
+				assert.equal(normalize(tools, { name: block.name, arguments: block.arguments }).answer, 'native');
 			}
 		} finally {
 			server.close();

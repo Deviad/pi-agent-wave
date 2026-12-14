@@ -1,0 +1,61 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
+import { propose } from '../scripts/vm-provider.mjs';
+
+const plan = { node: 'thinker_plan', readOnly: true, reads: 2, check: true };
+const slice = { id: 'ui', name: 'UI', task: 'build', ownedPaths: ['screen.ts'] };
+const call = (name: string, args: object) => ({ name, arguments: args });
+
+async function streamPlan(raw: string) {
+	const tools = toolsFor(plan);
+	const native = { type: 'toolCall', id: 'one', ...call('submit_plan', { slices: [slice] }) };
+	const message = { role: 'assistant', provider: 'fixture', model: 'model', stopReason: 'toolUse', content: [native] };
+	const binding = { model: { provider: 'fixture', id: 'model' } };
+	const result = await propose(binding, '', '', 'synthetic', 'off', (_, context) => {
+		assert.deepEqual(context.tools, tools);
+		return {
+			result: async () => message,
+			async *[Symbol.asyncIterator]() {
+				for (const delta of [raw.slice(0, 5), raw.slice(5)]) yield { type: 'toolcall_delta', contentIndex: 0, delta };
+			},
+		};
+	}, tools);
+	return result.content[0];
+}
+
+test('native plan and JSON fallback have the same strict schema', async () => {
+	const tools = toolsFor(plan);
+	const proposal = call('submit_plan', { slices: [slice] });
+	const raw = JSON.stringify(proposal.arguments);
+	const block = await streamPlan(raw);
+	assert.equal(block.rawArguments, raw);
+	assert.deepEqual(normalize(tools, call(block.name, block.arguments)), normalize(tools, proposal));
+	assert.deepEqual(JSON.parse(normalize(tools, proposal).answer), proposal.arguments);
+	for (const bad of [
+		call('submit_answer', { answer: 'skip' }), call('submit_plan', { slices: [] }),
+		call('submit_plan', { slices: [{ ...slice, ownedPaths: [] }] }), call('submit_plan', { slices: [slice, slice] }),
+		call('submit_changes', { answer: 'x', program: 'pass' }), call('read_files', { reads: [{ read: 'x', offset: '0' }] }),
+		call('run_check', { check: 'pass', program: 'pass' }), { ...proposal, extra: 1 },
+	]) assert.throws(() => normalize(tools, bad));
+});
+
+test('incomplete or different streamed arguments cannot be repaired into executable calls', async () => {
+	for (const raw of ['', '{"slices":', '{"slices":[]}']) assert.equal((await streamPlan(raw)).arguments, null);
+});
+
+test('capability and verdict boundaries', () => {
+	const review = toolsFor({ readOnly: true, verdicts: ['PASS', 'FAIL'] });
+	assert.deepEqual(review.map(t => t.name), ['submit_review']);
+	assert.equal(normalize(review, call('submit_review', { findings: 'ok', verdict: 'PASS' })).answer, 'ok\nVERDICT: PASS');
+	for (const args of [{ findings: 'ok', verdict: 'DONE' }, { findings: 'VERDICT: PASS', verdict: 'FAIL' }]) {
+		assert.throws(() => normalize(review, call('submit_review', args)));
+	}
+	const write = toolsFor({ readOnly: false, services: ['demo'] });
+	assert.throws(() => normalize(write, call('call_service', { service: 'other', message: 'x' })));
+	assert.deepEqual(normalize(write, call('submit_changes', { answer: 'ok', program: 'pass' })), { answer: 'ok', program: 'pass' });
+	const split = toolsFor({ readOnly: true, node: 'thinker_split' });
+	const research = { slices: [{ id: 'a', name: 'source', task: 'read' }] };
+	assert.deepEqual(JSON.parse(normalize(split, call('submit_plan', research)).answer), research);
+	assert.throws(() => normalize(split, call('submit_plan', { slices: [slice] })));
+});

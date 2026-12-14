@@ -1085,7 +1085,7 @@ def prepare_acpx_attempt(
         prompt += 'Terminal capability is disabled. Report only static findings from the supplied evidence.\n'
     verdicts = RUNTIME_VERDICT_NODES.get(node)
     if verdicts:
-        prompt += 'End the answer field with exactly one VERDICT: <value> line. Allowed values: ' + ', '.join(verdicts) + '.\n'
+        prompt += 'Set the submit_review verdict field; Wave appends the VERDICT line. Allowed values: ' + ', '.join(verdicts) + '.\n'
     write_private(prompt_file, prompt)
     config_path = attempt_dir / "worker-config.json"
     result_path = attempt_dir / "worker-result.json"
@@ -1101,6 +1101,7 @@ def prepare_acpx_attempt(
         "sessionName": session_name,
         "workspaceRelative": workspace_relative,
         "node": node,
+        "verdicts": verdicts,
         "claudeTokenFile": provider_environment.get("WAVE_PRIVATE_CLAUDE_ACCESS"),
         "acpxHome": str(acpx_home),
         "mode": "prompt",
@@ -1776,10 +1777,15 @@ def observe_presentation_identity(resource: dict[str, Any]) -> dict[str, Any]:
     return {"transport": "herdr", "presentationVerified": visible and identity_matches, "herdrVisible": visible, "identityMatches": identity_matches}
 
 
-def close_acpx_attempt(resource: dict[str, Any]) -> dict[str, Any]:
+def close_acpx_session(resource: dict[str, Any]) -> dict[str, Any]:
     closed = run_acpx_again(resource, None, "close", "close")
     if closed.get("processExitCode") != 0 or closed.get("closed") is not True or closed.get("noSession") is not True:
         raise DelegateError(f"ACPX session close failed: {closed}")
+    return closed
+
+
+def close_acpx_attempt(resource: dict[str, Any]) -> dict[str, Any]:
+    closed = close_acpx_session(resource)
     verify_provider_links(resource)
     if using_herdr():
         run([
@@ -2226,7 +2232,18 @@ def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: 
     launcher = Path(str(resource.get("acpx_cancel_script", "")))
     # A teardown only has something to cancel while the attempt launcher still exists; a repeat
     # cleanup after a completed teardown must converge instead of reporting an absent launcher.
-    if str(resource.get("acpx_session", "")) and launcher.is_file():
+    has_session = bool(resource.get('acpx_session')) and launcher.is_file()
+    exit_record = resource.get('worker_exit')
+    if (has_session and resource.get('vm_request') and not using_herdr()
+            and isinstance(exit_record, dict) and exit_record.get('exited') is True):
+        # A failed turn can leave an idle session with no active prompt to cancel.
+        try:
+            close_acpx_session(resource)
+            resource['session_closure'] = 'close-proved'
+            has_session = False
+        except (DelegateError, OSError, subprocess.SubprocessError, ValueError):
+            pass  # Still require the normal structured cancellation proof below.
+    if has_session:
         try:
             cancel_result = cancel_attempt(resource)
             if isinstance(cancel_result, dict) and cancel_result.get("noSession") is True:
