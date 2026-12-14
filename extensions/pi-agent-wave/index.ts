@@ -324,11 +324,20 @@ export function retainedDebugEvidence(store: GraphStore, runId: string, operatio
 				if (typeof text !== "string" || text.length > 131100) return undefined;
 			}
 		}
-		const { settlement, broker } = debug;
+		const { settlement, broker, proposalRejections } = debug;
+		if (proposalRejections !== undefined) {
+			if (!Array.isArray(proposalRejections) || proposalRejections.length > 2) return undefined;
+			for (const item of proposalRejections) {
+				if (!isRecord(item) || Object.keys(item).length !== 1) return undefined;
+				if (item.namespace === "declared-input" || item.namespace === "tracked-but-absent" || item.namespace === "unknown") continue;
+				if (typeof item.shape !== "string" || !/^(?:empty|(?:text|toolCall|other)(?:\+(?:text|toolCall|other)){0,2}(?:\+more)?)$/.test(item.shape)) return undefined;
+			}
+		}
 		for (const trace of [settlement, broker]) {
 			if (trace !== undefined && (typeof trace !== "string" || trace.length > 8192)) return undefined;
 		}
 		return { binding: debug.binding, checks: debug.checks, execution: debug.execution,
+			...(proposalRejections ? { proposalRejections } : {}),
 			...(broker ? { broker } : {}), ...(settlement ? { settlement } : {}) };
 	} catch { return undefined; }
 }
@@ -1277,7 +1286,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			"Operate the durable delegation state machine. Initialize a build, research, or operations run, read pending graph operations with their frozen model route, dispatch and collect workers, decide their retained answers, or inspect state. A running dispatch echoes modelPolicy and policyDigest from op=next plus selectedModel and modelAttempt; same-model retryReason and cross-model fallbackReason remain distinct. Graph edges, joins, retry caps, review/test loops, and evidence gates are enforced by the extension.",
 		promptSnippet: "Use delegate_graph for every /delegate graph transition; never invent or skip edges.",
 		promptGuidelines: [
-			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
+			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Say: inspect with run_check; the file is at /inputs/<name> inside your program, not in read_files. Split oversized implementation slices instead of replaying the same failed task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
 			"Per operation: op=next, op=dispatch, then wait: a finished worker's result is collected and delivered to this session automatically, as its retained answer, VERDICT line and decide template. Never poll for it and never open a view to trigger it. op=cancel with runId ends the whole run; an operationId does not limit it to one step.",
 			"The delivered decide template carries the operationId, verdict and payload shape to reuse in op=decide, and its verdict is the one to send rather than one derived from the answer's prose. op=collect captures the same worker by hand and is the recovery path when a delivered outcome reports a failed capture.",
 			"op=decide takes decision accepted or rejected plus a reason; an accepted decision at review, test, audit or source_search also needs one of that node's verdicts, which the collect brief lists with what each one does. A review that finds defects is accepted with FAIL, not rejected: acceptance sends the findings to implement as one more fix iteration. thinker_plan and thinker_split need payload.slices (id, name, task, ownedPaths on the build graph); coding and operational candidates need op=integrate first.",

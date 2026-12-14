@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+Named inputs are guest files, not repository snapshot keys. Ask workers to inspect them with `run_check` at `/inputs/<name>`. Malformed provider proposals can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
+
 Failed VM work can leave [private debugging evidence](extensions/pi-agent-wave/README.md#failed-vm-debugging-evidence) for the supervisor. Inspect the retained failure bundle before retrying. Never run its contents on the host or apply them as a candidate.
 
 During a VM run, `/graph status`, `/graph watch`, `/graph agents` and dedicated worker tabs report the last confirmed broker step. A waiting phase describes the last request, not proof of a stalled worker. No separate monitor is needed. Worker tabs and inline agent detail also show a separate untrusted live draft when native providers emit eligible public lines. Tool-only calls may have none. In a tab, use ↑/↓ to scroll and G to resume following.

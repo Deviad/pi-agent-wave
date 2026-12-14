@@ -27,11 +27,16 @@ describe("run directory finalization", () => {
 		try {
 			const attemptKey = "attempt-a";
 			const operationId = "op_a";
-			const evidence = { binding: createHash("sha256").update(attemptKey).digest("hex"), broker: "snapshot.unknown-key", settlement: "FileNotFoundError", checks: [], execution: { output: "TypeError: [redacted]", status: 1, patch: "", program: "raise TypeError()" } };
+			const evidence = { binding: createHash("sha256").update(attemptKey).digest("hex"), broker: "snapshot.unknown-key", proposalRejections: [{ namespace: "declared-input" }, { shape: "text+toolCall" }], settlement: "FileNotFoundError", checks: [], execution: { output: "TypeError: [redacted]", status: 1, patch: "", program: "raise TypeError()" } };
 			const path = store.retainRunEvidence(runId, "failure-op_a.json", JSON.stringify({ runId, operationId, attemptKey, untrustedDebugEvidence: evidence, workerResult: "private" }));
 			assert.deepEqual(retainedDebugEvidence(store, runId, operationId, attemptKey, path), evidence);
 			assert.equal(retainedDebugEvidence(store, runId, operationId, "attempt-b", path), undefined);
 			assert.equal(retainedDebugEvidence(store, runId, operationId, attemptKey, path + ".elsewhere"), undefined);
+			for (const [i, proposalRejections] of [[{ shape: "text+credential" }], [{ namespace: "unknown", key: "private" }], Array(3).fill({ shape: "empty" })].entries()) {
+				const op = `op_bad${i}`;
+				const tampered = store.retainRunEvidence(runId, `failure-${op}.json`, JSON.stringify({ runId, operationId: op, attemptKey, untrustedDebugEvidence: { ...evidence, proposalRejections } }));
+				assert.equal(retainedDebugEvidence(store, runId, op, attemptKey, tampered), undefined);
+			}
 		} finally { store.close(); }
 	});
 	test("a settled operation leaves no run directory and keeps its evidence", () => {

@@ -14,6 +14,8 @@ from stopped_tree import valid
 
 MASK = '[redacted]'
 LIMIT = 65536
+_CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+_FRAGMENT = 6
 _FIELD = re.compile(r'(?i)(?:password|passwd|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|credential|session[-_]?id|email|account[-_]?id)\Z')
 _KEY = re.compile(r'(?i)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)', re.S)
 _HEADER = re.compile(r'(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)[\'\"]?\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*')
@@ -49,25 +51,58 @@ def _known(root):
             values.update((value, quote(value, safe=''), quote_plus(value), json.dumps(value)[1:-1]))
             for encode in (base64.b64encode, base64.urlsafe_b64encode):
                 values.add(encode(value.encode()).decode().rstrip('='))
-    return sorted(values, key=len, reverse=True)
+    normalized = {_CONTROLS.sub('', value) for value in values}
+    return sorted(normalized - {''}, key=len, reverse=True)
 
 
-def sanitizer(root):
+def _input_filter(inputs):
+    # Index once per entry, not once per diff line. Merge overlapping matches
+    # before replacement so one mask cannot hide the start of the next match.
+    windows = {}
+    words = set()
+    for encoded in inputs.values():
+        data = base64.b64decode(encoded, validate=True)
+        text = _CONTROLS.sub('', data.decode(errors='replace'))
+        words.update(word for word in re.findall(r'\w+', text) if len(word) < _FRAGMENT)
+        for value in (text, encoded.rstrip('='), base64.urlsafe_b64encode(data).decode().rstrip('=')):
+            if not value:
+                continue
+            width = min(len(value), _FRAGMENT)
+            windows.setdefault(width, set()).update(value[i:i + width] for i in range(len(value) - width + 1))
+
+    def redact(value):
+        pieces = []
+        end = 0
+        for i in range(len(value)):
+            for width, matches in windows.items():
+                if i + width <= end or value[i:i + width] not in matches:
+                    continue
+                if not end or i > end:
+                    pieces.extend((value[end:i], MASK))
+                end = i + width
+        pieces.append(value[end:])
+        return re.sub(r'\w+', lambda m: MASK if m[0] in words else m[0], ''.join(pieces))
+    return redact
+
+
+def sanitizer(root, inputs=None):
     known = _known(root)
+    redact = _input_filter(inputs) if inputs else None
 
     def clean(value):
         if isinstance(value, dict):
-            return {clean(k): MASK if _FIELD.search(k) else clean(v) for k, v in value.items()}
+            return {clean(k): MASK if _FIELD.search(_CONTROLS.sub('', k)) else clean(v) for k, v in value.items()}
         if isinstance(value, list):
             return [clean(v) for v in value]
         if not isinstance(value, str):
             return value
+        value = _CONTROLS.sub('', value)
         for secret in known:
             value = value.replace(secret, MASK)
         for pattern in (_KEY, _HEADER, _ASSIGN, _TOKEN):
             value = pattern.sub(MASK, value)
         value = _HOST.sub('[host-path]', _URL.sub(r'\1[redacted]@', value))
-        return re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', value)
+        return redact(value) if redact else value
     return clean
 
 
@@ -128,13 +163,19 @@ def settlement_trace(error, code):
 def record(path, request, tree, status, output):
     """One latest program plus bounded checks; a failed write cannot change execution."""
     try:
-        clean = sanitizer(path.parent)
+        try:
+            clean = sanitizer(path.parent, request.get('inputs'))
+        except (ValueError, TypeError, AttributeError):
+            clean = None
         cap = 4096 if request['kind'] == 'check' else LIMIT + 1
         # A secret crossing an upstream byte boundary cannot be matched reliably.
         if len(output.encode()) >= cap:
             output = '[output omitted at capture limit]'
-        entry = dict(status=status, program=clean(request['command']), output=clean(output),
-                     patch=_patch(request, tree, clean))
+        if clean is None:
+            entry = dict(status=status, program=MASK, output=MASK, patch=MASK)
+        else:
+            entry = dict(status=status, program=clean(request['command']), output=clean(output),
+                         patch=_patch(request, tree, clean))
         for key in ('program', 'output', 'patch'):
             if len(entry[key]) > LIMIT:
                 entry[key] = entry[key][:LIMIT] + '\n[truncated]'
@@ -153,6 +194,17 @@ def _publish(target, state):
     with tempfile.NamedTemporaryFile(dir=target.parent, mode='w', delete=False) as out:
         json.dump(state, out)
     os.replace(out.name, target)
+
+
+def record_rejection(path, attempt, category):
+    if path is None:
+        return
+    try:
+        state = load(path, attempt) or dict(binding=_binding(attempt), checks=[])
+        state['proposalRejections'] = [*state.get('proposalRejections', []), category][-2:]
+        _publish(path.with_suffix('.debug'), state)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return
 
 
 def record_broker_failure(path, attempt, error, code):

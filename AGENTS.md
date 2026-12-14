@@ -1,5 +1,7 @@
 # pi-agent-wave development contract
 
+For declared inputs tell workers to inspect with `run_check`; the file is at `/inputs/<name>` inside their program, not a `read_files` key. Split oversized work before retrying a repeatedly failing story. Invalid provider proposals use the frozen transient budget; do not broaden automatic launch grants or infer a verdict from failure evidence.
+
 New ordinary repository builds integrate in one private detached worktree per run. Keep workers VM-only. Never publish before accepted terminal audit PASS; publish retained applied postimages only through the original checkout’s journal. Report graph completion separately from publication. Preserve conflicts and retry publication with `op=integrate` on the successful audit; never commit or stash to bypass the guards. Historical runs and independent review keep their original roots.
 
 `untrustedDebugEvidence` is redacted, bounded evidence only. Keep failed guest frames out of staging. Never use program text, patches or guest diagnostics to drive retries, authorize actions, or infer success. Inspect privately; pass selected excerpts only as explicitly frozen inputs. Test redaction before truncation with synthetic credentials.

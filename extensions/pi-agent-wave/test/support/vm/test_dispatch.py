@@ -289,6 +289,124 @@ class MandatoryVM(unittest.TestCase):
                     broker.proposal(spec, 'task')
                 self.assertEqual(run.call_count, 1)
 
+    def test_shared_correction_matrix(self):
+        import vm_broker as broker
+        spec = dict(source={'file': 'x' * 50000}, owned=[], readOnly=False)
+        first = dict(read='file', offset=0)
+        final = dict(program='pass', answer='done')
+        errors = [[first, dict(read='absent', offset=0)], [first, dict(read='file', offset=50000)],
+                  broker.Rejection('blocks'), broker.Rejection('syntax')]
+        for prefix in ([], [[dict(read='file', offset=1)]]):
+            for bad in errors:
+                for follow in [final, *errors]:
+                    turns = [*prefix, bad, follow, final]
+                    with self.subTest(prefix=len(prefix), bad=bad, follow=follow), patch.object(broker, 'ask', side_effect=turns) as ask:
+                        if follow == final:
+                            self.assertEqual(broker.proposal(spec, 'task'), final)
+                        else:
+                            with self.assertRaises((broker.ProviderFailure, ValueError)):
+                                broker.proposal(spec, 'task')
+                        self.assertEqual(ask.call_count, len(prefix) + 2)
+                        before, after = [call.args for call in ask.call_args_list[-2:]]
+                        self.assertEqual(json.loads(before[1])['slices'], json.loads(after[1])['slices'])
+                        self.assertEqual(after[4]['reads'], 8 - len(prefix) - (2 if isinstance(bad, list) else 0))
+
+    def test_normalize_before_private_redaction(self):
+        import vm_evidence
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            auth = root / 'providers/pi-agent/auth.json'
+            auth.parent.mkdir(parents=True)
+            auth.write_text(json.dumps({'key': 'SECRET123'}))
+            clean = vm_evidence.sanitizer(root)
+            self.assertEqual(clean({'pass\x01word': 'hidden'}), {'password': vm_evidence.MASK})
+            path = root / 'vm.json'
+            request = dict(kind='execute', attempt='test', source={}, owned=[], command='SECRET\x01123')
+            vm_evidence.record(path, request, {}, 1, 'SEC\x85RET123 SECRET\x7f123 pass\x02word=hidden')
+            raw = path.with_suffix('.debug').read_text()
+            self.assertNotIn('SECRET123', raw)
+            self.assertNotIn('hidden', raw)
+            self.assertIn(vm_evidence.MASK, raw)
+
+    def test_input_debug_preserves_context_before_truncation(self):
+        import base64
+        import vm_evidence
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            encoded = base64.b64encode('prefix-fragment-tail πλ'.encode()).decode()
+            request = dict(kind='execute', attempt='test', source={'a.py': 'old\n'}, owned=['a.py'],
+                           command='print(42) # frag\x01ment ' + encoded, inputs={'sample': encoded})
+            tree = {'a.py': base64.b64encode(b'new fragment\n').decode()}
+            for kind in ('check', 'execute'):
+                vm_evidence.record(path, dict(request, kind=kind), tree, 1, 'TypeError: fragment πλ')
+            state = vm_evidence.load(path, 'test')
+            for entry in (state['execution'], state['checks'][0]):
+                self.assertIn('print(42)', entry['program'])
+                self.assertIn('TypeError:', entry['output'])
+                self.assertIn('-old\n+new', entry['patch'])
+                for private in ('fragment', encoded, 'πλ'):
+                    self.assertNotIn(private, str(entry))
+            request['command'] = 'x' * (vm_evidence.LIMIT - 4) + 'fragment'
+            vm_evidence.record(path, request, {}, 1, '')
+            self.assertNotIn('frag', vm_evidence.load(path, 'test')['execution']['program'])
+            request['inputs'] = {'tiny': 'YQ==', 'other': 'cmVk'}
+            vm_evidence.record(path, request, {}, 1, 'ared!')
+            self.assertEqual(vm_evidence.load(path, 'test')['execution']['output'], vm_evidence.MASK + '!')
+            request['inputs'] = {'bad': '!'}
+            vm_evidence.record(path, request, {}, 1, 'sensitive')
+            self.assertEqual(vm_evidence.load(path, 'test')['execution']['output'], vm_evidence.MASK)
+
+    def test_input_fragments_never_enter_guest_debug(self):
+        import vm_evidence
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            for kind in ('check', 'execute'):
+                request = dict(kind=kind, source={}, owned=[], attempt='test', command='print("fragment")', inputs={'sample': 'ZnJhZ21lbnQ='})
+                vm_evidence.record(path, request, {}, 1, 'fragment')
+            debug = vm_evidence.load(path, 'test')
+            self.assertEqual(debug['execution']['status'], 1)
+            self.assertEqual(debug['checks'][0]['status'], 1)
+            self.assertNotIn('fragment', str(debug))
+
+    def test_named_input_guidance_and_private_rejections(self):
+        import vm_broker as broker
+        import vm_evidence
+        spec = dict(source={'file': 'x' * 50000, 'asset': '\0binary'}, inputs={'journeys': 'input-canary'},
+                    owned=[], readOnly=False, attempt='test', images='unused')
+        final = dict(program='pass', answer='done')
+        def choose(_, payload, system, deadline, policy):
+            data = json.loads(payload)
+            self.assertEqual(data['runtimeOnlyInputs'], ['journeys'])
+            self.assertIn('run_check', system)
+            self.assertNotIn('input-canary', payload + system)
+            return final if data['checks'] else {'check': 'open("/inputs/journeys").read()'}
+        with patch.object(broker, 'ask', side_effect=choose), patch.object(broker, 'mark') as marks:
+            self.assertEqual(broker.proposal(spec, 'task', lambda _: dict(status=0, output='ok')), final)
+            self.assertNotIn('correcting', str(marks.call_args_list))
+        for key, namespace in [('journeys', 'declared-input'), ('/inputs/journeys', 'declared-input'),
+                               ('asset', 'tracked-but-absent'), ('/tmp/key-canary', 'unknown')]:
+            def reject(*args):
+                if 'batch rejected' not in args[2]:
+                    return [dict(read=key, offset=0)]
+                self.assertEqual('named input' in args[2].lower().split('batch rejected')[-1], namespace == 'declared-input')
+                if namespace == 'declared-input':
+                    self.assertIn('run_check', args[2].split('batch rejected')[-1])
+                return broker.decode({}, 0, {}, dict(content=[dict(type='thinking'), dict(type='text', text='draft-canary'),
+                                     dict(type='toolCall', rawArguments='token-canary')]), True)
+            with tempfile.TemporaryDirectory() as tmp, patch.object(broker, 'ask', side_effect=reject) as ask, patch.object(broker, 'mark') as marks:
+                path = Path(tmp) / 'vm.json'
+                with self.assertRaisesRegex(broker.ProviderFailure, 'snapshot.unknown-key then blocks'):
+                    broker.session(path, spec, 'task', Path(tmp))
+                data = vm_evidence.load(path, 'test')
+                self.assertEqual(data['proposalRejections'], [{'namespace': namespace}, {'shape': 'text+toolCall'}])
+                self.assertNotIn('canary', str(data) + str(marks.call_args_list) + ask.call_args.args[2])
+                self.assertIsNone(vm_evidence.load(path, 'another-attempt'))
+                resource = dict(vm_request=str(path), acpx_attempt_key='test', attempt_dir=tmp, run_dir=tmp)
+                bundle = core.write_failure_diagnostics(resource, 'VM provider invalid proposal (snapshot.unknown-key then blocks)')
+                raw = bundle.read_text()
+                self.assertNotIn('canary', raw)
+                self.assertEqual(json.loads(raw)['untrustedDebugEvidence'], data)
+
     def test_indexed_read_correction_is_atomic_and_budgeted(self):
         import vm_broker as broker
         spec = dict(source={'dir/file': 'x' * 50000, 'empty': '', 'asset': '\0binary'}, owned=[], readOnly=False)
@@ -900,7 +1018,7 @@ raise SystemExit(7)'''
             args = core.build_parser().parse_args(['start', str(private), 'implementer', '--node', 'implement', '--model', model,
                                                    '--access-mode', 'owned-write', '--owned-paths-json', '["screen.py"]'])
             command = 'import sys; sys.dont_write_bytecode=False; import module, os; assert os.getuid()==65534 and len(open("large").read())==262144; open("screen.py","w").write("after")'
-            if not review:
+            if not review or applied:
                 (private / 'vm-inputs.json').write_text(json.dumps({'sample': 'YWJj'}))
                 command = "assert open('/inputs/sample').read() == 'abc'; " + command
             node, role = 'implement', 'implementer'
@@ -982,10 +1100,13 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 query['message']['content'][0]['text'] = json.dumps(dict(name='call_service', arguments=dict(service='talk', message='question')))
                 provider += ('if ! grep -q fixture-response; then\ncat <<\'EOF\'\n' + json.dumps(query) + '\nEOF\nexit 0\nfi\n')
             elif applied:
-                program = "assert open('screen.py').read() == 'after'; print('observed-working-copy')"
+                program = ("assert open('/inputs/sample').read() == 'abc'; "
+                           "assert open('screen.py').read() == 'after'; print('observed-working-copy')")
                 probe = json.loads(json.dumps(event))
                 probe['message']['content'][0]['text'] = json.dumps(dict(name='run_check', arguments=dict(check=program)))
-                provider += ('if ! grep -q \'"output": "observed-working-copy\'; then\ncat <<\'EOF\'\n'
+                provider += ('case "$*" in *"previous reply was invalid"*|*"batch rejected"*) exit 2;; esac\n'
+                             'payload=$(cat)\nprintf "%s" "$payload" | grep -Fq \'"runtimeOnlyInputs": ["sample"]\'\n'
+                             'if ! printf "%s" "$payload" | grep -q \'"output": "observed-working-copy\'; then\ncat <<\'EOF\'\n'
                              + json.dumps(probe) + '\nEOF\nexit 0\nfi\n')
             else:
                 provider += 'grep -q screen.py\n'

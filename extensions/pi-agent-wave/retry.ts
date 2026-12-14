@@ -1,3 +1,5 @@
+import { APPROVAL_BLOCK_PATTERN, NEVER_LAUNCHED_PATTERN, OWNERSHIP_FAILURE, isInvalidProposal } from "./lib/model-failover-native.mjs";
+
 export interface FailureClassification {
 	kind: "transient" | "permanent";
 	reason: string;
@@ -45,24 +47,6 @@ const TRANSIENT_PATTERNS: Array<[RegExp, string]> = [
 	[/ACPX worker result present but worker process \d+ did not exit within/i, "timeout"],
 ];
 
-/**
- * Approval and permission denials, matched before the transient scan because a
- * denied authorization replays identically on retry and is never retryable
- * infrastructure. This is worker-settlement classification; provider HTTP errors are
- * classified separately in lib/model-failover-native.mjs. The two lanes must not
- * disagree, so test/approval-block-routing.test.ts pins that a denial is permanent
- * here and terminal there even when the provider marks the error retryable.
- */
-const APPROVAL_BLOCK_PATTERN =
-	/permission[_ -]?denied|permission (?:request )?(?:denied|cancelled)|permission denied for (?:terminal|fs|tool)|denied (?:by|before) [^,.;\n]*(?:approval|permission)|approval (?:gate )?(?:block|block(?:ed)?|denied|rejected)/i;
-
-/**
- * A worker that was never registered left no session, no report and no attempt to replay, so
- * retrying cannot change the outcome. Checked only after the real transport signals above, so a
- * launch that failed with genuine infrastructure text still falls back across the frozen chain.
- */
-const NEVER_LAUNCHED_PATTERN = /no worker was registered|command never started|worker never launched/i;
-
 /** Classifies infrastructure-shaped failures without treating semantic verdicts as retryable. */
 export function classifyFailure(message: string, semanticVerdict = false): FailureClassification {
 	if (semanticVerdict) return { kind: "permanent", reason: "semantic-verdict" };
@@ -70,8 +54,9 @@ export function classifyFailure(message: string, semanticVerdict = false): Failu
 	// a path, so it is matched before the transient scan can mistake that path for provider text.
 	if (/^\[dispatch_precondition\]/.test(message)) return { kind: "permanent", reason: "dispatch-precondition" };
 	// Ownership failures stay permanent even when their path names resemble provider errors.
-	if (/\[owned_path_escape\]|AgentFS (?:contains unowned changes|export failed[^\n]*: unowned changes)/i.test(message)) return { kind: "permanent", reason: "unclassified" };
+	if (OWNERSHIP_FAILURE.test(message)) return { kind: "permanent", reason: "unclassified" };
 	if (APPROVAL_BLOCK_PATTERN.test(message)) return { kind: "permanent", reason: "approval-block" };
+	if (isInvalidProposal(message)) return { kind: "transient", reason: "provider-proposal-invalid" };
 	for (const [pattern, reason] of TRANSIENT_PATTERNS) {
 		if (pattern.test(message)) return { kind: "transient", reason };
 	}

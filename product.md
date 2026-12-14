@@ -1,5 +1,7 @@
 # pi-agent-wave — Product Description
 
+Named inputs are runtime-only: inspect them with `run_check` inside the guest, not snapshot reads. Exhausted proposal-format corrections qualify for bounded retries on the frozen route. Failure evidence identifies namespaces and block shapes without exposing rejected content. Keep one shared correction and strict single-block decoding.
+
 New repository builds share one temporary integration worktree per run, not per worker. The operator’s files stay untouched until review, testing and audit pass. Only reviewed changes are published as uncommitted edits. Conflicts preserve local work and allow publication retry without rerunning workers.
 
 VM live draft: show eligible public assistant prose as it arrives, separately labelled as untrusted below the trusted milestone in the worker tab and inline detail. Permit scrolling and returning to the tail in the tab. No text is expected for tool-only calls; the CLI JSON proposal route is final-only. Never substitute draft text for a result or generate extra narration.

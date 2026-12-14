@@ -515,6 +515,10 @@ Staging reads a consistent SQLite backup of the closed delta with a 30-second bu
 
 ### Declared inputs and resource preparation
 
+Tell the worker: “Inspect with `run_check`; the file is at `/inputs/<name>` inside your program.” The `runtimeOnlyInputs` list is not part of the `read_files` inventory. A mistaken snapshot request consumes its whole batch and shares one correction with formatting errors. Split oversized slices rather than repeating an unchanged task.
+
+`op=retry` treats invalid provider proposal formats as `provider-proposal-invalid` within the existing frozen budget. Exact locks never change models; validator failures are not formatting errors. This grants no new automatic launches. In `untrustedDebugEvidence.proposalRejections`, `declared-input` denotes an input miss, `tracked-but-absent` a frozen source entry outside the text inventory, and `unknown` anything else. Block shapes exclude thinking and contain no commentary. Guest debug programs, patches and output retain surrounding context. Wave strips control characters before matching credentials and masks six-character spans of decoded or base64 inputs, shorter whole inputs and short words before truncation. Invalid input encoding suppresses these fields. Short substrings and transformed data may escape matching; keep evidence private.
+
 Provide resources before launching workers so they can run unattended without routine operator repair:
 
 ```json

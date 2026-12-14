@@ -9,7 +9,13 @@ from vm_diagnostic import HINTS
 
 
 class Rejection(ValueError):
-    def __init__(self, reason):
+    def __init__(self, reason, blocks=None):
+        self.shape = None
+        if blocks is not None:
+            kinds = [b['type'] if b['type'] in ('text', 'toolCall') else 'other' for b in blocks[:3]]
+            self.shape = '+'.join(kinds) or 'empty'
+            if len(blocks) > 3:
+                self.shape += '+more'
         self.reason = reason if reason in HINTS else 'validator-failure'
         super().__init__(self.reason)
 
@@ -58,7 +64,7 @@ def parse(text):
 def decode(spec, deadline, policy, message, native):
     blocks = [b for b in message['content'] if b['type'] != 'thinking']
     if len(blocks) != 1:
-        raise Rejection('blocks')
+        raise Rejection('blocks', blocks)
     block = blocks[0]
     if block['type'] == 'toolCall' and native:
         if not isinstance(block.get('rawArguments'), str) or block.get('argumentsParseError'):
@@ -72,7 +78,7 @@ def decode(spec, deadline, policy, message, native):
             raise Rejection('stop')
         call = parse(block['text'].strip())
     else:
-        raise Rejection('blocks')
+        raise Rejection('blocks', blocks)
     if (not isinstance(call, dict) or set(call) != {'name', 'arguments'}
             or not isinstance(call['name'], str) or not isinstance(call['arguments'], dict)):
         raise Rejection('envelope')

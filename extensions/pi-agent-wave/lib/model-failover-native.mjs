@@ -105,6 +105,18 @@ export function loadTierRoute(configFile, tier) {
 	return parseFailoverRoute(models.join(","));
 }
 
+export const NEVER_LAUNCHED_PATTERN = /no worker was registered|command never started|worker never launched/i;
+export const APPROVAL_BLOCK_PATTERN = /permission[_ -]?denied|permission (?:request )?(?:denied|cancelled)|permission denied for (?:terminal|fs|tool)|denied (?:by|before) [^,.;\n]*(?:approval|permission)|approval (?:gate )?(?:block|block(?:ed)?|denied|rejected)/i;
+export const OWNERSHIP_FAILURE = /\[owned_path_escape\]|AgentFS (?:contains unowned changes|export failed[^\n]*: unowned changes)/i;
+
+// Only the broker's bounded reason envelope, not arbitrary text or a broken local validator.
+const reason = String.raw`(?:snapshot\.(?:unknown-key|invalid-offset)|syntax|duplicate-key|blocks|envelope|argument-integrity|schema-policy|stop)`;
+const invalidProposal = new RegExp(`VM provider invalid proposal \\(${reason}(?: then ${reason})?\\)`);
+export function isInvalidProposal(text) {
+	return invalidProposal.test(text) && !NEVER_LAUNCHED_PATTERN.test(text) && !APPROVAL_BLOCK_PATTERN.test(text)
+		&& !OWNERSHIP_FAILURE.test(text) && !/^\[dispatch_precondition\]/.test(text);
+}
+
 export function classifyFailoverError(message, native = {}) {
 	if (!message || message.role !== "assistant" || message.stopReason !== "error" || typeof message.errorMessage !== "string" || !message.errorMessage.trim()) {
 		return { kind: "none", category: "none", statusCode: undefined, sourceRetryable: false };
@@ -125,6 +137,9 @@ export function classifyFailoverError(message, native = {}) {
 	}
 	if (structuredTerminal(structured) || native.isContextOverflow?.(message, native.contextWindow ?? 0) || terminalCategory(text, status)) {
 		return { kind: "terminal", category: "terminal", statusCode: status, sourceRetryable: false };
+	}
+	if (isInvalidProposal(text)) {
+		return { kind: "ordinary", category: "provider-proposal-invalid", statusCode: status, sourceRetryable };
 	}
 	if (sourceRetryable && ordinaryCategory(text, status)) {
 		return { kind: "ordinary", category: "provider", statusCode: status, sourceRetryable: true };

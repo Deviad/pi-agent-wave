@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { classifyFailure, selectModelFallback } from "../retry.ts";
+import { automaticTransportFailure, classifyFailure, selectModelFallback } from "../retry.ts";
 import { detectApprovalBlock } from "../scripts/acpx-worker.ts";
 import { classifyFailoverError } from "../lib/model-failover-native.mjs";
 
@@ -16,6 +16,26 @@ function observe(caseName: string): { case: string; raised: string | null; exitC
 }
 
 const CHAIN = ["openai-codex/gpt-6-astra", "anthropic/some-other-model"] as const;
+
+test("both retry lanes recognize invalid proposals without overriding permanent failures", () => {
+	const error = "VM provider invalid proposal (snapshot.unknown-key then blocks)";
+	const native = (errorMessage: string) => classifyFailoverError({ role: "assistant", stopReason: "error", errorMessage });
+	assert.deepEqual(classifyFailure(error), { kind: "transient", reason: "provider-proposal-invalid" });
+	assert.equal(native(error).kind, "ordinary");
+	assert.equal(native(error).category, "provider-proposal-invalid");
+	assert.equal(automaticTransportFailure(error), false);
+	assert.equal(classifyFailure(error, true).reason, "semantic-verdict");
+	for (const reason of ["validator-failure", "syntax then validator-failure", "unknown", "blocks then blocks then blocks"]) {
+		const invalid = `VM provider invalid proposal (${reason})`;
+		assert.equal(classifyFailure(invalid).kind, "permanent");
+		assert.equal(native(invalid).kind, "terminal");
+	}
+	assert.equal(selectModelFallback(CHAIN, 0, error, { exactLock: true }).advance, false);
+	for (const guard of ["[owned_path_escape]", "[dispatch_precondition]", "approval denied", "command never started", "no worker was registered"]) {
+		assert.equal(classifyFailure(`${guard} ${error}`).kind, "permanent");
+		assert.equal(native(`${guard} ${error}`).kind, "terminal");
+	}
+});
 
 describe("approval block routing", () => {
 	for (const caseName of ["denied-completed", "denied-terminal-failed"]) {

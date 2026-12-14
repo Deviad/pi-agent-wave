@@ -436,6 +436,28 @@ test("a startup failure followed by a different error, or by a different startup
 	}
 });
 
+test("invalid proposals spend the frozen budget on each model, then park", () => {
+	const { store, run, operation, input } = fixture("research", "chain");
+	let identity = input.identity;
+	for (const modelAttempt of [0, 1]) {
+		for (let transientAttempt = 0; transientAttempt <= 3; transientAttempt++) {
+			identity = createHeadlessAcpxAttemptIdentity({ ...identity, modelAttempt, transientAttempt });
+			store.beginRuntimeAttempt({ ...input, identity, sessionId: identity.sessionName });
+			store.settleRuntimeAttempt(failedSettlement(identity.attemptKey, "VM provider invalid proposal (snapshot.unknown-key then blocks)"));
+			const result = store.retryRuntimeAttempt({ runId: run.runId, operationId: operation.id });
+			if (transientAttempt < 3) assert.deepEqual([result.retry?.modelAttempt, result.retry?.attempt], [modelAttempt, transientAttempt + 1]);
+			else if (!modelAttempt) {
+				assert.equal(result.operation.fallback_reason, "provider-proposal-invalid");
+				assert.equal(result.retry?.selectedModel, "claude-code/claude-opus-5");
+				identity = createHeadlessAcpxAttemptIdentity({ ...identity, selectedModel: "claude-code/claude-opus-5", agent: "claude" });
+			} else {
+				assert.equal(result.retry, null);
+				assert.equal(result.state.status, "awaiting_user");
+			}
+		}
+	}
+});
+
 test("the same-model budget is three, then the frozen chain advances once, then the run parks", () => {
 	const { store, run, operation, input } = fixture("research", "chain");
 	let identity = input.identity;
