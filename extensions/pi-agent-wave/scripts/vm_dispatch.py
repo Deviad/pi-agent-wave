@@ -137,11 +137,25 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     pi = shutil.which('pi')
     if not pi or not images or not Path(images).is_absolute():
         raise ValueError('VM requires Pi and an absolute image directory')
-    checked(Path(images) / 'Image', KERNEL)
-    checked(Path(images) / 'noble-server-cloudimg-arm64-root.tar.xz', ROOTFS)
+    pin = resource.get('vm_generation')
+    if pin is not None:
+        from vm.prepared import allocate
+        try:
+            with allocate(Path(images) / 'generations', pin):
+                pass
+        except (OSError, ValueError) as error:
+            raise ValueError('restore the pinned VM generation or prepare a compatible image for a new run') from error
+    else:
+        checked(Path(images) / 'Image', KERNEL)
+        checked(Path(images) / 'noble-server-cloudimg-arm64-root.tar.xz', ROOTFS)
     if applied is not None and (not resource['read_only'] or config['noTerminal'] or not isinstance(applied, list)):
         raise ValueError('invalid VM integration projection')
     protected = []
+    owned = [Path(p).relative_to(repo).as_posix() for p in resource['owned_paths']]
+    check_paths(set(owned))
+    build = resource.get('vm_build')
+    if build is not None and build != {'revision': resource['base_revision'], 'owned': owned}:
+        raise ValueError('VM build revision or ownership changed; verify HEAD and remove path aliases')
     if config['noTerminal']:
         if not resource['read_only'] or resource['owned_paths']:
             raise ValueError('VM evidence review cannot own paths')
@@ -151,9 +165,8 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
             raise ValueError('explicit VM output ownership required')
         source = {}
     else:
-        source = snapshot(repo, resource['base_revision'], clean=True, applied=applied, protected=protected)
-    owned = [Path(p).relative_to(repo).as_posix() for p in resource['owned_paths']]
-    check_paths(set(owned))
+        source = snapshot(repo, resource['base_revision'], clean=True, applied=applied, protected=protected,
+                          build_owned=owned if build is not None else None)
     if set(owned).intersection(protected):
         raise ValueError('cannot edit protected executable text')
     spec = {'attempt': resource['acpx_attempt_key'], 'model': config['selectedModel'], 'revision': resource['base_revision'],
@@ -161,6 +174,8 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                 'images': images, 'pi': pi}
     spec['graphNode'] = config['node']
     spec['verdicts'] = config.get('verdicts')
+    if pin is not None:
+        spec['generation'] = pin
     spec['schemaNode'] = node_executable
     spec['agent'] = config['agent']
     spec['providerNode'] = node_executable
@@ -173,8 +188,9 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     from vm.transfer import PIP, NODE_ARCHIVE
     for tool, filename, digest in [('pip', 'pip.whl', PIP), ('npm', 'node-v24.21.0-linux-arm64.tar.xz', NODE_ARCHIVE)]:
         package = Path(images) / filename
-        if package.exists() and not config['noTerminal']:
-            checked(package, digest)
+        if (pin is not None or package.exists()) and not config['noTerminal']:
+            if pin is None:
+                checked(package, digest)
             spec[tool] = digest
     spec['inputs'] = validate_inputs({} if inputs is None else inputs, config['noTerminal'])
     if resource.get('host_services'):
@@ -190,8 +206,9 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
             (service_root / 'rpc.json').write_text(json.dumps(interactive))
         spec['inputs'] = service_inputs(service_root, [entry for entry in attached if entry['env'] != RPC_ENV], spec['inputs'])
     node = Path(images) / 'node'
-    if node.exists() and not config['noTerminal']:
-        checked(node, NODE)
+    if (pin is not None or node.exists()) and not config['noTerminal']:
+        if pin is None:
+            checked(node, NODE)
         spec['node'] = NODE
     if 'vm_command' in resource:
         spec['operation'] = operation_program(resource['vm_command'], repo, spec)
@@ -240,7 +257,7 @@ def collect(resource):
         if spec.get('evidenceOnly') or not isinstance(checks, list) or not 1 <= len(checks) <= 3:
             raise ValueError('invalid VM checks')
         expected_request['checks'] = checks
-    if (request != expected_request or spec['policy'] != POLICY
+    if (request != expected_request or spec['policy'] != POLICY or spec.get('generation') != resource.get('vm_generation')
             or spec['attempt'] != resource['acpx_attempt_key'] or spec['revision'] != resource['base_revision']
             or spec['readOnly'] != resource['read_only']):
         raise ValueError('VM attempt binding mismatch')
@@ -253,6 +270,10 @@ def collect(resource):
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             root = Path(tmp)
             def reproduce(name, text, cache, payload):
+                if 'generation' in spec:
+                    from vm.prepared import boot_generation
+                    return boot_generation(Path(spec['images']), spec['generation'], kind='verify', name=name,
+                                           source=text, cache=cache, payload=payload)
                 if not (root / 'boot').exists():
                     prepare(root, Path(spec['images']))
                 return boot(root, kind='verify', name=name, source=text, cache=cache, payload=payload)
@@ -265,5 +286,6 @@ def collect(resource):
     delta = None if spec['readOnly'] else {
         'attemptKey': spec['attempt'], 'baseRevision': spec['revision'], 'ownedPaths': spec['owned'],
         'edits': result['owned'], 'excluded': result['excluded'], 'policy': spec['policy'],
+        'inputsDigest': hashlib.sha256(json.dumps(spec.get('inputs', {}), sort_keys=True).encode()).hexdigest(),
     }
     return result['excluded'], delta

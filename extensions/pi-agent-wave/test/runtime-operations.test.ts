@@ -160,26 +160,29 @@ import delegate_core as core
 core.ACTIVE_TRANSPORT = 'headless'
 root = Path(sys.argv[2])
 home = root / 'home'; (home / '.codex').mkdir(parents=True)
-(home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'offline-fixture-not-a-credential'}))
+(home / '.codex' / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'offline-fixture-not-a-credential'}}))
 os.environ['HOME'] = str(home); os.environ['CODEX_HOME'] = str(home / '.codex'); os.environ.pop('PI_CLAUDE_OAUTH_TOKEN_FILE', None)
 base = root / 'base'; (base / 'runs' / 'linkedin').mkdir(parents=True); private = root / 'private'; private.mkdir(mode=0o700)
 os.chdir(base)
+sys.path.insert(0, str(Path(core.__file__).parents[1] / 'test/support'))
+import lifecycle_fixture
+lifecycle_fixture.prepare(base)
 model = 'openai-codex/gpt-5.6-sol'
 task = private / 'task.md'; task.write_text('Run the source.'); task.chmod(0o600)
-command = json.dumps({'executable': 'node', 'args': ['search.mjs'], 'cwd': str(base), 'checkpoint': 'runs/linkedin/checkpoint.json'})
-args = core.build_parser().parse_args(['start', str(private), 'searcher', '--node', 'source_search', '--model', model, '--owned-paths-json', json.dumps([str(base / 'runs' / 'linkedin')]), '--command-json', command])
+command = json.dumps({'executable': 'python3', 'args': ['-c', 'print(42)'], 'cwd': str(base), 'checkpoint': 'runs/linkedin/checkpoint.json'})
+args = core.build_parser().parse_args(['start', str(private), 'searcher', '--node', 'source_search', '--model', model, '--owned-paths-json', json.dumps([str(base / 'runs' / 'linkedin')]), '--vm-operations', '--command-json', command])
 resource, _ = core.prepare_acpx_attempt(private, args, {'run_label': 'ops-fixture'}, 'fixture-worker', model, task, 'source_search')
-prompt = Path(resource['prompt_file']).read_text()
+spec = json.loads(Path(resource['vm_request']).read_text())
 try:
     core.operational_instruction(json.dumps({'executable': 'node', 'args': [], 'cwd': str(root / 'elsewhere')}), base)
     foreign = 'accepted'
 except core.DelegateError as error:
     foreign = str(error)
-print(json.dumps({'checkpointPath': resource.get('checkpoint_path'), 'readOnly': resource.get('read_only'), 'baseRevision': resource.get('base_revision'), 'promptHasArgv': '"node", "search.mjs"' in prompt or '["node", "search.mjs"]' in prompt, 'promptHasVerdict': 'VERDICT: <value>' in prompt and 'DONE, BLOCKED' in prompt, 'noReport': 'No report file is required' in prompt, 'promptCwdDot': 'cwd: "."' in prompt and str(base) not in prompt.split('Operational command contract')[1], 'foreignCwd': foreign}))
+print(json.dumps({'checkpointPath': resource.get('checkpoint_path'), 'readOnly': resource.get('read_only'), 'baseRevision': resource.get('base_revision'), 'program': spec['operation'], 'graphNode': spec['graphNode'], 'foreignCwd': foreign}))
 `, scripts, root], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
 		assert.equal(result.status, 0, result.stderr);
 		const out = JSON.parse(result.stdout);
-		assert.deepEqual(out, { checkpointPath: join(realpathSync(root), "base", "runs", "linkedin", "checkpoint.json"), readOnly: false, baseRevision: null, promptHasArgv: true, promptHasVerdict: true, noReport: true, promptCwdDot: true, foreignCwd: "operational command cwd must be the worker working directory" });
+		assert.deepEqual(out, { checkpointPath: join(realpathSync(root), "base", "runs", "linkedin", "checkpoint.json"), readOnly: false, baseRevision: "vm-create-only", program: "import os; os.execv('/usr/bin/python3.12', ['/usr/bin/python3.12', '-c', 'print(42)'])", graphNode: "source_search", foreignCwd: "operational command cwd must be the worker working directory" });
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 

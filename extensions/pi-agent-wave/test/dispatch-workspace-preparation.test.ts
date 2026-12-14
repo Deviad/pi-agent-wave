@@ -47,7 +47,14 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 				assert.equal(get("--vm-images"), process.env.PI_WAVE_VM_IMAGES ?? join(fx.root, '.cache', 'pi-agent-wave'));
 				lastTask = readFileSync(get("--task-file"), "utf8");
 				const manifest = join(args[args.indexOf("start") + 1], "vm-inputs.json");
-				if (existsSync(manifest)) vmInputs = JSON.parse(readFileSync(manifest, "utf8"));
+				if (existsSync(manifest)) {
+					vmInputs = JSON.parse(readFileSync(manifest, "utf8"));
+					const build = JSON.parse(readFileSync(join(dirname(manifest), "vm-build.json"), "utf8"));
+					const snapshot = spawnSync("python3", ["-ISB", join(import.meta.dirname, "../scripts/vm_snapshot.py"), build.revision, "--owned"],
+						{ cwd: options?.cwd, input: JSON.stringify(build.owned), encoding: "utf8" });
+					assert.equal(snapshot.status, 0, snapshot.stderr);
+					assert.doesNotMatch(snapshot.stdout, /original.bin|private-marker/);
+				}
 				if (lastTask.includes("REVISION:")) {
 					assert.equal(readFileSync(join(options!.cwd!, "example"), "utf8"), "A");
 					assert.ok(args.includes("--no-terminal"));
@@ -127,7 +134,8 @@ test("an elapsed owner grant starts exactly one VM replacement without host prep
 test("VM receives only frozen input bytes, refusing oversized data before start", async () => {
 	const fx = await fixture();
 	try {
-		const path = join(fx.root, "original.bin");
+		const path = join(fx.workspace, "original.bin");
+		writeFileSync(join(fx.workspace, "other"), "private-marker");
 		writeFileSync(path, Buffer.from([0, 255]));
 		const inputs = [{ name: "sample", path }];
 		const first = await fx.init("build", { inputs });

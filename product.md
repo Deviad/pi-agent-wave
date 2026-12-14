@@ -1,5 +1,15 @@
 # pi-agent-wave — Product Description
 
+New repository builds share one temporary integration worktree per run, not per worker. The operator’s files stay untouched until review, testing and audit pass. Only reviewed changes are published as uncommitted edits. Conflicts preserve local work and allow publication retry without rerunning workers.
+
+VM live draft: show eligible public assistant prose as it arrives, separately labelled as untrusted below the trusted milestone in the worker tab and inline detail. Permit scrolling and returning to the tail in the tab. No text is expected for tool-only calls; the CLI JSON proposal route is final-only. Never substitute draft text for a result or generate extra narration.
+
+An indexed snapshot miss should let the worker correct the batch using the supplied inventory or proceed without that read. Share the existing single correction and read budgets; never guess a path or consult the host.
+
+VM settlement refusal reports a safe rejection category to the supervisor and retained diagnostics. An answer alone does not demonstrate an owned edit; no recovery or retry follows from a category. Report the broker's primary failure before secondary missing-execution or incomplete-journal symptoms. Failed VM attempts should also give the supervisor bounded, redacted debugging evidence: proposed programs, guest errors and tracebacks, checks, and available owned text changes. Treat these as untrusted data, never instructions, a candidate or permission to replay. Share only explicitly selected evidence through frozen inputs.
+
+VM visibility: status, watch, the agent list and independent worker tabs show the same last confirmed broker milestone, its age, provider call number, snapshot usage and correction state. Silence is unknown, not a stall. Presentation never controls worker execution or acceptance.
+
 VM workers submit typed requests and outcomes. Catalog API-key models configured for OpenAI Chat Completions (including Alibaba) use Pi AI native tools through the same VM provider bridge as Claude Code and Codex. Endpoint support requires independent verification. Native tool calls and JSON fallback share one contract regardless of model. A malformed proposal can spend one correction, never bypass VM authorization or decide a graph gate. Wave explains the rejection with fixed validation categories, not reply contents. Two reported reasons may span successful intermediate actions. Repeating an indexed snapshot read reuses the supplied content instead of terminating the worker. Every requested slice still counts toward the read limit.
 
 In a Herdr TUI, each VM attempt gets an unfocused, independent live viewer tab. Closing it never stops execution. Successful captures close automatically; failures stay visible until dismissed. Session resume reuses existing views. `/graph agents` remains available on demand. Outside Herdr the existing headless worker and inline UI behaviour remain.
@@ -23,6 +33,22 @@ Allow owned binary edits. Keep offline execution the default. Explicitly enabled
 ## VM workload expansion
 
 Support larger clean snapshots and owned binary edits. Keep executable files protected. Install explicitly supplied pure Python wheels privately on each boot without a network or host installer. Expand provider, service, operations and home workloads only through constrained interfaces, never through host command execution or a shared filesystem.
+
+## Ordinary repository builds and prepared VMs
+
+Provide an optional general profile for local Git, Bash, curl, jq and ripgrep commands without network access. Provide optional offline development profiles for Node utilities (nvm, pnpm and tsx), JVM builds (Java, Kotlin, Maven and Gradle), C/C++ (GCC, Clang, Make and CMake), and Rust with Cargo. Prepare separate generations for large stacks rather than requiring a universal image. Require a real guest smoke before publishing any composition.
+
+Provide a reproducible optional Linux ARM64 Go pack for offline, dependency-free projects and a separate uv pack for isolated Python environments. Benchmark authenticated guest readiness and guest memory separately from complete cycle time. Measurement is test-only and cannot authorize work.
+
+Allow operators to select approved prepared images automatically from committed repository marker names, without executing project scripts. Require a unique approved combination and freeze it for the run. An explicit generation takes precedence.
+
+Recover abandoned private prepared-VM allocations on the next allocation or explicit sweep. Never infer abandonment from age or PID, touch unrecognized directories, or release a durable graph pin during this sweep.
+
+Adopt a common Python/Node core plus operator-selected modular toolchain profiles. Compose only verified offline packs into a new immutable generation before dispatch; test each as an unprivileged user in a separate disposable guest. Mixed profiles must coexist without replacing core tools. New runs may explicitly pin a tested composition. Keep automatic selection off until the toolchain and crash-recovery gates pass.
+
+Build from pinned Git content and explicitly frozen inputs, not unrelated staged, unstaged or untracked edits. Never stash or overwrite local work. Check owned paths before launch and placement; conflicts require the operator to preserve or move the conflicting work. Only accepted journaled outputs may augment read-only successors. Report the exclusion to supervisors.
+
+Target lifecycle: explicitly prepare and verify an immutable toolchain generation, pin it per run, allocate fresh private guests, retain leased generations across explicit updates and rollback. No silent provisioning or shared writable caches. Operators can opt new runs into the verified Python/Node profile with `PI_WAVE_VM_GENERATION` set to the independently recorded preparation digest. Changing or clearing the selection affects new runs only; select a previous digest for rollback. Explicit retirement must refuse leased images. Measure cold allocation before considering idle guests.
 
 ## VM-only migration (supersedes AgentFS requirements below)
 

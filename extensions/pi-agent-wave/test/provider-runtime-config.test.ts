@@ -23,10 +23,8 @@ interface RuntimeResult {
 }
 
 const expected = {
-	codex: ["attempt/providers/codex/auth.json", "attempt/providers/codex/config.toml"],
-	"codex-custom": ["attempt/providers/codex/auth.json", "attempt/providers/codex/config.toml"],
+	// Only Pi stages CLI configuration. VM OAuth snapshots are covered in test_dispatch.py.
 	pi: ["attempt/providers/pi-agent/auth.json", "attempt/providers/pi-agent/models.json", "attempt/providers/pi-agent/models-store.json", "attempt/providers/pi-agent/model-routing.jsonc"],
-	claude: ["attempt/providers/claude/.credentials.json", "acpx/.claude.json", "attempt/providers/claude/settings.json", "attempt/providers/claude/setup-token"],
 };
 
 for (const [agent, paths] of Object.entries(expected)) {
@@ -42,7 +40,7 @@ for (const [agent, paths] of Object.entries(expected)) {
 		assert.deepEqual(result.retention, { cleanupRemoved: true, count: 1, exact: true, mode: "0o600", hashesMatch: true, privateDataLeaked: false });
 		assert.equal(result.afterCatalog, null, "a live Pi catalog rewrite must not invalidate an isolated attempt");
 		assert.deepEqual(result.destinations.sort(), paths.sort());
-		assert.equal(result.claudeTokenEnvironment, agent === "claude");
+		assert.equal(result.claudeTokenEnvironment, false);
 		assert.ok(result.copies.length > 0 && result.copies.every(Boolean));
 		assert.ok(result.modes.every((mode) => mode === "0o600"));
 		assert.equal(result.configMatched, true);
@@ -50,23 +48,8 @@ for (const [agent, paths] of Object.entries(expected)) {
 		assert.equal(result.unchanged, true);
 		assert.equal(result.mutations.length, result.copies.length);
 		assert.match(result.credentialSpecialMode ?? "", /mode changed/);
-		if (agent === "claude") {
-			const selfWrites = result.selfWrites;
-			assert.ok(selfWrites, "claude reports its tolerated self-write checks");
-			assert.deepEqual(selfWrites.tolerated, [".claude.json", "settings.json"]);
-			assert.equal(selfWrites.rewritten, null, "a JSON rewrite of Claude's own configuration is tolerated");
-			assert.deepEqual(selfWrites.recorded.map((item) => ({ name: item.name, addedKeys: item.addedKeys, removedKeys: item.removedKeys, contentChanged: item.contentChanged })), [
-				{ name: ".claude.json", addedKeys: ["promptQueueUseCount"], removedKeys: [], contentChanged: true },
-				{ name: "settings.json", addedKeys: ["added"], removedKeys: [], contentChanged: true },
-			]);
-			assert.match(selfWrites.notJson ?? "", /changed and is no longer a JSON object/);
-			assert.match(selfWrites.notObject ?? "", /changed and is no longer a JSON object/);
-			assert.equal(selfWrites.restored, null);
-			assert.deepEqual(selfWrites.restoredRecorded, [], "an unchanged snapshot records no self-write");
-		} else {
-			assert.equal(result.selfWrites, null);
-			assert.ok(result.mutations.every((mutation) => !("selfWrites" in mutation)));
-		}
+		assert.equal(result.selfWrites, null);
+		assert.ok(result.mutations.every((mutation) => !("selfWrites" in mutation)));
 		for (const mutation of result.mutations) {
 			if (mutation.mutableCatalog) assert.equal(mutation.changed, null);
 			else assert.match(mutation.changed ?? "", /changed/);

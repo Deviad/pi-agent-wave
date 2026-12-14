@@ -23,8 +23,18 @@ function action(output: string, name: string): Record<string, unknown> | null {
 }
 
 export function cancelAttempt(config: CancelConfig) {
-	const cancelled = run(config, [config.agent, "cancel", "--session", config.sessionName]);
-	const cancelObserved = cancelled.exitCode === 0 && action(cancelled.stdout, "cancel_result")?.cancelled === true;
+	// Registration precedes session ensure and queue startup. Only an explicit
+	// negative acknowledgement permits another request, never ambiguous output.
+	const startupDeadline = Date.now() + Math.min(config.timeoutSeconds, 10) * 1000;
+	let cancelObserved = false;
+	do {
+		const result = run(config, [config.agent, "cancel", "--session", config.sessionName]);
+		if (result.exitCode !== 0) break;
+		const acknowledged = action(result.stdout, "cancel_result")?.cancelled;
+		cancelObserved = acknowledged === true;
+		if (acknowledged !== false) break;
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+	} while (Date.now() < startupDeadline);
 	let structuredCancelled = false;
 	if (cancelObserved) {
 		// Sandbox command kill plus turn teardown can exceed the acpx CLI call timeout; bound the structured wait separately.

@@ -592,7 +592,14 @@ function cancelExecutor(known: Map<string, Registered>, behaviour: (worker: Regi
 for (const via of ["tool", "ui"]) for (const fixture of ["parallel", "blocked"]) test(`${via} cancels the ${fixture} run without touching a neighbour`, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "cancel-parity-")); dirs.push(dir);
 	const saved = { ...process.env };
-	const known = new Map<string, Registered>(); const cancel = cancelExecutor(known, () => "ok");
+	const { tryCollectionLock } = await import("../lib/collection-lock.ts");
+	const unlocked: string[] = [];
+	const known = new Map<string, Registered>(); const cancel = cancelExecutor(known, worker => {
+		const release = tryCollectionLock(join(dir, "graph.db"), worker.attemptKey);
+		release?.();
+		if (release) unlocked.push(worker.attemptKey);
+		return "ok";
+	});
 	const tabs: { tab_id: string; label: string }[] = []; const closed: string[] = [];
 	const exec: Exec = async (cmd, args) => {
 		if (cmd !== "herdr") return cancel.exec(cmd, args);
@@ -639,6 +646,7 @@ for (const via of ["tool", "ui"]) for (const fixture of ["parallel", "blocked"])
 			assert.deepEqual(store.operations(runId, true).map(o => [o.status, o.verdict]), ops.map(() => fixture === "parallel" ? ["cancelled", null] : ["completed", "FAIL"]));
 			assert.ok(store.agents(runId).every(a => a.status !== "running")); assert.equal(snapshot(store, other.runId), keep);
 			assert.deepEqual(closed, fixture === "parallel" ? ["w1:t9"] : []); assert.equal(cancel.calls.length, known.size);
+			assert.deepEqual(unlocked, [], "automatic collection must not close a session during cancellation");
 			const event = store.events(runId).filter(e => e.type === "run_cancelled"); assert.equal(event.length, 1);
 			const payload = JSON.parse(event[0].payload_json); assert.ok(payload.reason); assert.deepEqual(payload.operations.sort(), fixture === "parallel" ? ops.map(o => o.id).sort() : []);
 			const repeat = parsed(await tool.execute("cancel", { op: "cancel", runId }, undefined, () => {}, {} as ExtensionContext));

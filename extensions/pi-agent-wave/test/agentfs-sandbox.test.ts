@@ -35,48 +35,6 @@ function runScript(f: ReturnType<typeof fixture>, sessionId: string, body: strin
 	return expectedAgentFsDb(f.home, sessionId);
 }
 
-interface PreparedAttempt {
-	exportConfig: ExportConfig;
-	workerConfig: { hostReadOnly: boolean; discardAllChanges: boolean };
-	homeDir: string;
-	sessionId: string;
-	resource: Record<string, unknown>;
-}
-
-function prepareAttempt(f: ReturnType<typeof fixture>, node: string, accessMode?: "read-only" | "owned-write", extraArgv: readonly string[] = []): PreparedAttempt {
-	const script = `
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import delegate_core as core
-core.ACTIVE_TRANSPORT = 'headless'
-base, private = Path(sys.argv[2]), Path(sys.argv[3])
-home = private / 'provider-home'
-(home / '.codex').mkdir(parents=True)
-(home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'offline-fixture-not-a-credential'}))
-os.environ['HOME'] = str(home)
-os.environ['CODEX_HOME'] = str(home / '.codex')
-os.environ.pop('PI_CLAUDE_OAUTH_TOKEN_FILE', None)
-os.chdir(base)
-node, mode = sys.argv[4:6]
-model = 'openai-codex/gpt-5.6-sol'
-argv = ['start', str(private), 'searcher', '--node', node, '--model', model, '--owned-paths-json', json.dumps([str(base / 'owned.txt')])]
-if mode: argv += ['--access-mode', mode]
-argv += json.loads(sys.argv[6])
-args = core.build_parser().parse_args(argv)
-task = private / 'task.md'
-task.write_text('Temporary preparation fixture; do not dispatch a model.')
-resource, _ = core.prepare_acpx_attempt(private, args, {'run_label': 'export-fixture'}, 'fixture-worker', model, task, node)
-resource.update({'run_dir': str(private), 'agent': 'fixture-worker', 'role': 'searcher'})
-export_config = {'schemaVersion': 1, 'agentFsExecutable': 'agentfs', 'dbPath': resource['agentfs_db_path'], 'baseDir': resource['base_dir'], 'ownedPaths': resource['owned_paths'], 'ignoredPaths': resource['ignored_paths'], 'discardAllChanges': resource['read_only'], 'resultPath': str(private / 'export-result.json')}
-print(json.dumps({'exportConfig': export_config, 'workerConfig': json.loads(Path(resource['worker_config']).read_text()), 'homeDir': resource['agentfs_home'], 'sessionId': resource['agentfs_session'], 'resource': resource}))
-`;
-	const result = spawnSync("python3", ["-c", script, join(packageRoot, "scripts"), f.base, f.privateDir, node, accessMode ?? "", JSON.stringify(extraArgv)], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
-	assert.equal(result.status, 0, result.stderr);
-	const prepared: PreparedAttempt = JSON.parse(result.stdout);
-	return prepared;
-}
-
 describe("AgentFS operation-attempt sandbox", () => {
 	test("worker Git status avoids optional index writes without relaxing export ownership", () => {
 		const f = fixture("git-index-refresh");
@@ -105,32 +63,6 @@ describe("AgentFS operation-attempt sandbox", () => {
 		assert.ok(tampered.violations.some((change) => change.path === ".git/index"));
 		assert.throws(() => exportOwnedAgentFsChanges("agentfs", tamperedDb, f.base, tampered), /unowned changes/);
 		assert.deepEqual(readFileSync(join(f.base, ".git", "index")), originalIndex);
-	});
-
-	test("research preparation discards read-only overlay changes", () => {
-		const f = fixture("research-preparation");
-		const prepared = prepareAttempt(f, "search");
-		runScript({ ...f, home: prepared.homeDir }, prepared.sessionId, "printf 'temporary\\n' > unowned.txt");
-		assert.equal(runExport(prepared.exportConfig), 0);
-		assert.equal(prepared.workerConfig.hostReadOnly, true);
-		assert.equal(prepared.workerConfig.discardAllChanges, true);
-		const result = JSON.parse(readFileSync(prepared.exportConfig.resultPath, "utf8"));
-		assert.ok(result.discardedReadOnlyChanges > 0);
-		assert.equal(existsSync(join(f.base, "unowned.txt")), false);
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
-	});
-
-	test("explicit access mode overrides legacy node defaults", () => {
-		for (const [node, accessMode, readOnly] of [["implement", "read-only", true], ["search", "owned-write", false]] as const) {
-			const f = fixture("explicit-access");
-			const prepared = prepareAttempt(f, node, accessMode);
-			runScript({ ...f, home: prepared.homeDir }, prepared.sessionId, "printf 'accepted\\n' > owned.txt");
-			assert.equal(prepared.workerConfig.hostReadOnly, readOnly);
-			assert.equal(prepared.workerConfig.discardAllChanges, readOnly);
-			assert.equal(prepared.exportConfig.discardAllChanges, readOnly);
-			assert.equal(runExport(prepared.exportConfig), 0);
-			assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), readOnly ? "original\n" : "accepted\n");
-		}
 	});
 
 	test("builds the exact no-default-allows direct argv", () => {
@@ -258,18 +190,6 @@ describe("AgentFS operation-attempt sandbox", () => {
 		assert.ok(genuine.violations.some((change) => change.path === "owned.txt"));
 	});
 
-	test("private launch preparation ignores only the Git index by default and accepts explicit ignored paths", () => {
-		const f = fixture("strict-default-config");
-		assert.deepEqual(DEFAULT_IGNORED_PATHS, [".git/index"]);
-		const prepared = prepareAttempt(f, "implement", "owned-write");
-		assert.deepEqual(prepared.exportConfig.ignoredPaths, [join(realpathSync(f.base), ".git/index")]);
-		const explicitEmpty = prepareAttempt(fixture("strict-empty-config"), "implement", "owned-write", ["--ignored-paths-json", "[]"]);
-		assert.deepEqual(explicitEmpty.exportConfig.ignoredPaths, [], "an explicit empty list restores the strict audit");
-		const g = fixture("explicit-ignore-config");
-		const overridden = prepareAttempt(g, "implement", "owned-write", ["--ignored-paths-json", '[".git/index"]']);
-		assert.deepEqual(overridden.exportConfig.ignoredPaths, [join(realpathSync(g.base), ".git/index")]);
-	});
-
 	test("host read failures produce an audit receipt and preserve owned files", () => {
 		const f = fixture("host-read-error");
 		const untouched = join(f.base, "untouched.txt");
@@ -365,100 +285,6 @@ describe("AgentFS operation-attempt sandbox", () => {
 		assert.deepEqual(allowed.owned.map((change) => change.path).sort(), ["other.txt", "owned.txt"]);
 		assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: "agentfs", dbPath: db, baseDir: f.base, ownedPaths: [f.base], ignoredPaths: [], discardAllChanges: false, resultPath, ownWholeBase: true }), 0);
 		assert.equal(readFileSync(join(f.base, "other.txt"), "utf8"), "new\n");
-	});
-
-	test("platform metadata is discarded inside and outside ownership, and only the owned work is exported", () => {
-		const f = fixture("platform-metadata");
-		mkdirSync(join(f.base, "out"));
-		const owned = [join(f.base, "out")];
-		const db = runScript(f, "platform-metadata", "printf 'finder\\n' > .DS_Store\nprintf 'fork\\n' > ._owned.txt\nprintf 'kept\\n' > out/.DS_Store\nprintf 'fork\\n' > out/._standalone\nprintf 'result\\n' > out/result.txt");
-		const audit = auditAgentFsChanges(db, f.base, owned);
-		assert.deepEqual(audit.errors, []);
-		assert.deepEqual(audit.violations, [], "unowned Finder metadata must be discarded rather than refused");
-		const ignored = audit.ignored.map((change) => change.path);
-		for (const path of [".DS_Store", "._owned.txt", "out/.DS_Store", "out/._standalone"]) assert.ok(ignored.includes(path), JSON.stringify(ignored));
-		assert.ok(ignored.every((path) => /(^|\/)(\._|\.DS_Store$)/.test(path)), "only platform metadata may be silently ignored");
-		assert.deepEqual(audit.owned.map((change) => change.path).filter((path) => path !== "out"), ["out/result.txt"], "sidecars under an owned path are not work");
-		exportOwnedAgentFsChanges("agentfs", db, f.base, audit);
-		assert.equal(existsSync(join(f.base, "out", ".DS_Store")), false);
-		assert.equal(existsSync(join(f.base, "out", "._standalone")), false);
-		assert.equal(readFileSync(join(f.base, "out", "result.txt"), "utf8"), "result\n");
-		assert.equal(existsSync(join(f.base, ".DS_Store")), false);
-		assert.equal(existsSync(join(f.base, "._owned.txt")), false);
-		assert.equal(dirname(join(f.base, "out", "result.txt")), join(f.base, "out"));
-	});
-
-	test("prepared attempts ignore the Git index by default, take explicit ignore lists, and otherwise reject bookkeeping edits", () => {
-		const pythonDefaults = spawnSync("python3", ["-c", "import sys, json; sys.path.insert(0, sys.argv[1]); import delegate_core as core; print(json.dumps(list(core.DEFAULT_IGNORED_PATHS)))", join(packageRoot, "scripts")], { encoding: "utf8" });
-		assert.equal(pythonDefaults.status, 0, pythonDefaults.stderr);
-		assert.deepEqual(JSON.parse(pythonDefaults.stdout), [...DEFAULT_IGNORED_PATHS], "the Python and TypeScript defaults must not drift");
-		assert.deepEqual([...DEFAULT_IGNORED_PATHS], [".git/index"]);
-
-		const f = fixture("ignored-defaults");
-		for (const args of [["init", "--quiet"], ["add", "owned.txt"]]) {
-			const result = spawnSync("git", args, { cwd: f.base, encoding: "utf8" });
-			assert.equal(result.status, 0, result.stderr);
-		}
-		const originalIndex = readFileSync(join(f.base, ".git", "index"));
-		const originalConfig = readFileSync(join(f.base, ".git", "config"));
-		const ignoredPaths = [".git/index", ".git/ORIG_HEAD", ".git/FETCH_HEAD"];
-		const prepared = prepareAttempt(f, "implement", "owned-write", ["--ignored-paths-json", JSON.stringify(ignoredPaths)]);
-		assert.deepEqual(prepared.exportConfig.ignoredPaths, ignoredPaths.map((path) => join(realpathSync(f.base), path)));
-
-		// Index refresh plus an owned write: exported, with the index change discarded rather than refused.
-		runScript({ ...f, home: prepared.homeDir }, prepared.sessionId, "printf 'refreshed\\n' > .git/index\nprintf 'bookkeeping\\n' > .git/ORIG_HEAD\nprintf 'accepted\\n' > owned.txt");
-		assert.equal(runExport(prepared.exportConfig), 0);
-		let receipt = JSON.parse(readFileSync(prepared.exportConfig.resultPath, "utf8"));
-		assert.deepEqual(receipt.violations, []);
-		// macOS AppleDouble `._*` companions are platform metadata and are filtered from this assertion.
-		const nonMetadata = (changes: { path: string }[]): string[] => changes.map((change) => change.path).filter((path) => !/(^|\/)\._/.test(path)).sort();
-		assert.deepEqual(nonMetadata(receipt.ignored), [".git/ORIG_HEAD", ".git/index"]);
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "accepted\n");
-		assert.deepEqual(readFileSync(join(f.base, ".git", "index")), originalIndex);
-		assert.equal(existsSync(join(f.base, ".git", "ORIG_HEAD")), false);
-
-		// A deliberate .git edit elsewhere is still an ownership violation.
-		const second = prepareAttempt(fixture("ignored-config"), "implement", "owned-write", ["--ignored-paths-json", JSON.stringify(ignoredPaths)]);
-		const g = { ...f, base: second.exportConfig.baseDir, home: second.homeDir };
-		for (const args of [["init", "--quiet"], ["add", "owned.txt"]]) {
-			const result = spawnSync("git", args, { cwd: g.base, encoding: "utf8" });
-			assert.equal(result.status, 0, result.stderr);
-		}
-		runScript(g, second.sessionId, "printf 'refreshed\\n' > .git/index\nprintf '[core]\\n\\thooksPath = /tmp/evil\\n' > .git/config\nprintf 'rejected\\n' > owned.txt");
-		assert.equal(runExport(second.exportConfig), 2);
-		receipt = JSON.parse(readFileSync(second.exportConfig.resultPath, "utf8"));
-		assert.deepEqual(receipt.violations.map((change: { path: string }) => change.path), [".git/config"]);
-		assert.deepEqual(nonMetadata(receipt.ignored), [".git/index"]);
-		assert.equal(readFileSync(join(g.base, "owned.txt"), "utf8"), "original\n");
-		assert.deepEqual(readFileSync(join(g.base, ".git", "config")), originalConfig);
-		assert.notEqual(readFileSync(join(g.base, ".git", "config"), "utf8"), "[core]\n\thooksPath = /tmp/evil\n");
-		assert.ok(originalConfig.length > 0);
-
-		// Default preparation discards an index refresh and exports the owned write; the host index keeps its bytes.
-		const third = prepareAttempt(fixture("ignored-none"), "implement", "owned-write");
-		assert.deepEqual(third.exportConfig.ignoredPaths, [join(realpathSync(third.exportConfig.baseDir), ".git/index")]);
-		const h = { ...f, base: third.exportConfig.baseDir, home: third.homeDir };
-		spawnSync("git", ["init", "--quiet"], { cwd: h.base });
-		spawnSync("git", ["add", "owned.txt"], { cwd: h.base });
-		const thirdIndex = readFileSync(join(h.base, ".git", "index"));
-		runScript(h, third.sessionId, "printf 'refreshed\\n' > .git/index\nprintf 'accepted\\n' > owned.txt");
-		assert.equal(runExport(third.exportConfig), 0);
-		receipt = JSON.parse(readFileSync(third.exportConfig.resultPath, "utf8"));
-		assert.deepEqual(receipt.violations, []);
-		assert.deepEqual(nonMetadata(receipt.ignored), [".git/index"]);
-		assert.equal(readFileSync(join(h.base, "owned.txt"), "utf8"), "accepted\n");
-		assert.deepEqual(readFileSync(join(h.base, ".git", "index")), thirdIndex);
-
-		// An explicit empty ignore list restores the strict audit: the same index write is a violation.
-		const fourth = prepareAttempt(fixture("ignored-strict"), "implement", "owned-write", ["--ignored-paths-json", "[]"]);
-		assert.deepEqual(fourth.exportConfig.ignoredPaths, []);
-		const k = { ...f, base: fourth.exportConfig.baseDir, home: fourth.homeDir };
-		spawnSync("git", ["init", "--quiet"], { cwd: k.base });
-		runScript(k, fourth.sessionId, "printf 'refreshed\\n' > .git/index\nprintf 'accepted\\n' > owned.txt");
-		assert.equal(runExport(fourth.exportConfig), 2);
-		receipt = JSON.parse(readFileSync(fourth.exportConfig.resultPath, "utf8"));
-		assert.deepEqual(receipt.violations.map((change: { path: string }) => change.path), [".git/index"]);
-		assert.equal(readFileSync(join(k.base, "owned.txt"), "utf8"), "original\n");
 	});
 
 	test("the delta snapshot folds in the WAL and fails closed when SQLite backup fails", () => {

@@ -8,6 +8,7 @@
 # Use this by default. A test that needs the operator's real ~/.pi/agent or a real provider login cannot
 # pass here; run that file on its own, on purpose, outside this script.
 set -eu
+unset PI_WAVE_VM_GENERATION PI_WAVE_VM_GENERATIONS
 
 PACKAGE=$(cd "$(dirname "$0")/.." && pwd)
 # PI_TEST_SCRATCH moves the throwaway directory. The AgentFS sandbox passes writes through to /tmp, so a

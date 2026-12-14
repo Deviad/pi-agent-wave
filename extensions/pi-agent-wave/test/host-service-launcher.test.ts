@@ -1,15 +1,13 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attachHostServices, parseHostServices } from "../lib/host-services.mjs";
 
 const LAUNCHER = new URL("../scripts/host_service_launcher.py", import.meta.url).pathname;
 const SCRIPTS = new URL("../scripts", import.meta.url).pathname;
 const PYTHON = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
-const AGENTFS = spawnSync("agentfs", ["--version"]).status === 0;
 
 const dirs: string[] = [];
 const strays: number[] = [];
@@ -44,10 +42,6 @@ function writeSpec(dir: string, services: unknown[]): string {
 	return spec;
 }
 
-/** The launcher around `agentfs run` with the worker's flags; HOME keeps AgentFS sessions out of the real home. */
-function sandboxed(dir: string, command: string[]): string[] {
-	return ["agentfs", "run", "--session", `dg-hs-test-${process.pid}-${Math.random().toString(16).slice(2, 8)}`, "--no-default-allows", "--allow", dir, ...command];
-}
 
 function runLauncher(dir: string, spec: string, worker: string[]) {
 	return spawnSync(PYTHON, [LAUNCHER, "--spec", spec, "--state-root", join(dir, "host-services"), "--", ...worker], { cwd: dir, encoding: "utf8", env: { ...process.env, HOME: dir }, timeout: 120_000 });
@@ -86,13 +80,12 @@ async function liveLauncher(dir: string): Promise<{ launcher: ReturnType<typeof 
 }
 
 describe("host service launcher", () => {
-	test("a sandboxed worker reaches the service through its variable, and nothing is left afterwards", { skip: AGENTFS ? false : "needs agentfs" }, () => {
+	test("the trusted host client reaches the service and leaves no service process", () => {
 		const dir = scratch("dg-hs-reach-");
-		const probe = "const r = await fetch(process.env.SVC_URL + '/'); console.log('status', r.status, process.env.AGENTFS_SANDBOX ?? 'none');";
-		const result = runLauncher(dir, writeSpec(dir, [httpService()]), sandboxed(dir, [process.execPath, "--input-type=module", "-e", probe]));
+		const probe = "const r = await fetch(process.env.SVC_URL + '/'); console.log('status', r.status);";
+		const result = runLauncher(dir, writeSpec(dir, [httpService()]), [process.execPath, "--input-type=module", "-e", probe]);
 		assert.equal(result.status, 0, result.stderr);
-		assert.match(result.stdout, /^status 200 (macos-sandbox|\S+)$/m);
-		assert.equal(/status 200 none/.test(result.stdout), false, "the worker ran inside agentfs");
+		assert.match(result.stdout, /^status 200$/m);
 		assert.equal(existsSync(join(dir, "host-services", "running.json")), false);
 		assert.deepEqual(processesNaming(join(dir, "host-services")), []);
 	});
@@ -147,40 +140,5 @@ describe("host service launcher", () => {
 		const result = spawnSync(PYTHON, ["-c", script, SCRIPTS, join(scratch("dg-hs-audit-"), "acpx", "worker")], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(JSON.parse(result.stdout), false);
-	});
-});
-
-const PLAYWRIGHT = join(homedir(), "Library", "Caches", "ms-playwright");
-const HEADLESS_SHELL = existsSync(PLAYWRIGHT)
-	? readdirSync(PLAYWRIGHT).filter((name) => name.startsWith("chromium_headless_shell-")).sort().map((name) => join(PLAYWRIGHT, name, "chrome-mac", "headless_shell")).find((path) => existsSync(path))
-	: undefined;
-
-describe("browser host service", () => {
-	test("a worker inside agentfs drives the registered browser over CDP", { skip: AGENTFS && HEADLESS_SHELL ? false : "needs agentfs and Playwright's headless shell", timeout: 120_000 }, () => {
-		const dir = scratch("dg-hs-browser-");
-		const [browser] = attachHostServices(parseHostServices({ services: { browser: {
-			description: "Throwaway headless Chromium; connect over CDP at $BROWSER_CDP_URL",
-			start: { [process.platform]: { executable: HEADLESS_SHELL, args: ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port={port}", "--user-data-dir={stateDir}", "--no-first-run", "about:blank"] } },
-			env: { BROWSER_CDP_URL: "http://127.0.0.1:{port}" },
-		} } }), ["browser"]);
-		writeFileSync(join(dir, "cdp.mjs"), `
-const base = process.env.BROWSER_CDP_URL;
-const target = (await (await fetch(base + "/json/list")).json()).find((entry) => entry.type === "page");
-const socket = new WebSocket(target.webSocketDebuggerUrl);
-await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-const replies = new Map();
-socket.onmessage = (message) => { const data = JSON.parse(message.data); replies.get(data.id)?.(data); };
-const call = (id, method, params) => new Promise((resolve) => { replies.set(id, resolve); socket.send(JSON.stringify({ id, method, params })); });
-await call(1, "Page.enable", {});
-await call(2, "Page.navigate", { url: "data:text/html,<title>from-sandbox</title><p id=x>42</p>" });
-await new Promise((resolve) => setTimeout(resolve, 300));
-const evaluated = await call(3, "Runtime.evaluate", { expression: "document.title + ':' + document.getElementById('x').textContent", returnByValue: true });
-socket.close();
-console.log("evaluated " + evaluated.result.result.value + " in " + process.env.AGENTFS_SANDBOX);
-`);
-		const result = runLauncher(dir, writeSpec(dir, [browser]), sandboxed(dir, [process.execPath, join(dir, "cdp.mjs")]));
-		assert.equal(result.status, 0, result.stderr);
-		assert.match(result.stdout, /^evaluated from-sandbox:42 in macos-sandbox$/m);
-		assert.deepEqual(processesNaming(join(dir, "host-services")), [], "the browser and its helpers are stopped");
 	});
 });

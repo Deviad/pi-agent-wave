@@ -1,5 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
+import { draftLines } from './lib/vm-draft.ts';
+import { activeProgress, renderProgress } from './lib/vm-progress.ts';
 import { LIVE_VIEW_PENDING, liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
 import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
@@ -184,8 +186,10 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry): AgentDe
 	const state = store.getState(entry.runId);
 	const agent = attempt.agentId ? store.agents(entry.runId).find((row) => row.id === attempt.agentId) : undefined;
 	const live = liveViewForAgent(agent, entry.attemptKey, LIVE_OUTPUT_LINES);
-	const liveOutput = live.lines;
-	const liveOutputNote = live.note;
+	const milestone = activeProgress(agent, attempt);
+	const draft = milestone && agent?.run_directory ? draftLines(agent.run_directory, agent.name, entry.attemptKey, milestone, process.stdout.columns || 80) : [];
+	const liveOutput = draft.length ? [draft[0], ...draft.slice(1).slice(-LIVE_OUTPUT_LINES)] : live.lines;
+	const liveOutputNote = milestone ? renderProgress(milestone) : live.note;
 	let answer: string | null = null;
 	let answerNote: string | null = null;
 	const retained = attempt.candidate?.answer ?? null;
@@ -226,7 +230,8 @@ export function listRows(store: GraphStore): AgentListRow[] {
 			const attempt = store.runtimeAttempt(entry.attemptKey);
 			const agent = attempt.agentId ? store.agents(entry.runId).find((row) => row.id === attempt.agentId) : undefined;
 			const live = liveViewForAgent(agent, entry.attemptKey, 1);
-			const activity = live.lines.at(-1) ?? live.note ?? "(no output yet)";
+			const milestone = activeProgress(agent, attempt);
+			const activity = milestone ? renderProgress(milestone) : live.lines.at(-1) ?? live.note ?? "(no output yet)";
 			return { number: entry.number, agentName: agent?.name ?? entry.operationId, node: store.getOperation(entry.operationId).node, state: processLabel(attempt, agent?.acpx_cancel_script), model: shortModel(agent?.selected_model ?? null), activity, running: attempt.processState === "running" && !attempt.supersededAt };
 		} catch (error) {
 			return { number: entry.number, agentName: entry.operationId, node: "?", state: `unavailable (${error instanceof Error ? error.message : String(error)})`, model: "?", activity: "", running: false };
@@ -280,8 +285,8 @@ export function renderAgentDetail(detail: AgentDetail, confirmation: CancelConfi
 		`task: ${detail.task}`,
 		"live output:",
 	];
-	if (detail.liveOutput.length) for (const line of detail.liveOutput) lines.push(`  ${line}`);
 	if (detail.liveOutputNote) lines.push(`  ${detail.liveOutputNote}`);
+	if (detail.liveOutput.length) for (const line of detail.liveOutput) lines.push(`  ${line}`);
 	lines.push("retained answer:");
 	if (detail.answer !== null) for (const line of detail.answer.split("\n")) lines.push(`  ${line}`);
 	if (detail.answerNote) lines.push(`  ${detail.answerNote}`);

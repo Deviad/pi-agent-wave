@@ -30,7 +30,7 @@ core.ACTIVE_TRANSPORT = "headless"
 root = Path(tempfile.mkdtemp(prefix="failure-bundle-driver-"))
 home = root / "home"
 (home / ".codex").mkdir(parents=True)
-(home / ".codex" / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "offline-fixture-not-a-credential"}))
+(home / ".codex" / "auth.json").write_text(json.dumps({'tokens': {'access_token': 'offline-fixture-not-a-credential'}}))
 os.environ["HOME"] = str(home)
 os.environ["CODEX_HOME"] = str(home / ".codex")
 os.environ.pop("PI_CLAUDE_OAUTH_TOKEN_FILE", None)
@@ -42,6 +42,8 @@ base.mkdir()
 private = root / "runs" / "delegate-graph-herdr-failure-bundle-fixture"
 private.mkdir(mode=0o700, parents=True)
 os.chdir(base)
+import lifecycle_fixture
+lifecycle_fixture.prepare(base)
 
 model = "openai-codex/gpt-5.6-sol"
 task = private / "task.md"
@@ -125,14 +127,16 @@ supervisor_exited = result_path.exists()
 
 # The settle steps that need a real ACPX session (presentation identity, session close, provider links,
 # cleanup absence) cannot succeed for a fixture worker that never made one, so the clean variant stands in
-# for exactly those and nothing else - the same substitution the runtime lifecycle test makes. The
-# `--with-post-settlement-failure` variant patches none of them, which is how the abort path's effect on
-# the candidate-less bundle becomes observable.
-if "--with-post-settlement-failure" not in sys.argv:
-    core.observe_presentation_identity = lambda r: {"presentationVerified": True, "identityMatches": True, "transport": "headless", "herdrVisible": False}
+# for exactly those. Inject a deterministic close failure instead of contacting a nonexistent session.
+core.observe_presentation_identity = lambda r: {"presentationVerified": True, "identityMatches": True, "transport": "headless", "herdrVisible": False}
+core.abort_acpx_attempt = lambda *a, **k: []  # No ACPX session exists to cancel.
+if "--with-post-settlement-failure" in sys.argv:
+    def failed_close(resource):
+        raise core.DelegateError('fixture close failure')
+    core.close_acpx_attempt = failed_close
+else:
     core.close_acpx_attempt = lambda r: {"closed": True, "noSession": True}
     core.verify_provider_links = lambda *a, **k: True
-    core.abort_acpx_attempt = lambda *a, **k: []
     core.verify_cleanup_absence = lambda run_dir, r, **k: (run_dir / "cleanup-fixture-worker.json")
 
 audit: dict[str, object] = {}

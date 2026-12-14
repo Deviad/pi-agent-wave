@@ -1,6 +1,12 @@
 # pi-agent-wave
 
+Failed VM work can leave [private debugging evidence](extensions/pi-agent-wave/README.md#failed-vm-debugging-evidence) for the supervisor. Inspect the retained failure bundle before retrying. Never run its contents on the host or apply them as a candidate.
+
+During a VM run, `/graph status`, `/graph watch`, `/graph agents` and dedicated worker tabs report the last confirmed broker step. A waiting phase describes the last request, not proof of a stalled worker. No separate monitor is needed. Worker tabs and inline agent detail also show a separate untrusted live draft when native providers emit eligible public lines. Tool-only calls may have none. In a tab, use ↑/↓ to scroll and G to resume following.
+
 VM workers use typed proposals for snapshot reads, checks, service requests and final results. Claude Code, Codex and configured OpenAI Chat Completions models (including Alibaba) receive native tools; the Pi CLI uses the same schemas through JSON. Neither path gives a model host shell access.
+
+Each new repository build integrates into one temporary detached Git worktree shared by the run, not by the VMs. Workers still receive isolated snapshots. Your files stay untouched until review, tests and audit pass. Wave then applies only accepted changes as uncommitted edits, without stashing, committing or merging. Attach local tests as named inputs. If HEAD moves or local work conflicts, check `/graph status` for the separate publication result and retry instructions.
 
 ### Review a specific change
 
@@ -206,6 +212,8 @@ ACPX, `pi-acp`, and Herdr are external runtimes. pi-agent-wave bundles none of t
 
 ## 1. Install ACPX and configure VM images
 
+To avoid rebuilding the Python/Node core per worker, optionally [compose offline toolchain profiles](extensions/pi-agent-wave/README.md#common-core-and-optional-toolchain-profiles) after you [prepare a generation](extensions/pi-agent-wave/README.md#experimental-offline-image-preparation) and set `PI_WAVE_VM_GENERATION` to its trusted digest before initializing new runs. Alternatively, [automatically select approved images](extensions/pi-agent-wave/README.md#automatic-selection-from-approved-generations) with `PI_WAVE_VM_GENERATIONS` and committed file markers. Existing runs keep their original selection. Prepared allocations automatically reclaim marked, unlocked private clones on the next allocation. The source checkout includes profile builders for TypeScript, Go, uv, Node utilities, Java/Kotlin, C/C++, Rust and general CLI tools. Compose large stacks separately. The package does not bundle these SDKs.
+
 ```bash
 npm install -g acpx@0.13.2
 acpx --version
@@ -326,7 +334,7 @@ Worker execution is **ACPX-only** through one transport-neutral lifecycle:
 - Headless and Herdr adapters share planning, launch, audit, cancellation, settlement, and cleanup. Cleanup is audited resource by resource, and any remaining resource is a failure.
 - A retry-exhausted run parks with an in-session notification only. No modal dialog or sound is raised.
 
-For release verification, run `node --experimental-strip-types extensions/pi-agent-wave/scripts/production-audit.ts` outside AgentFS. A reviewer consumes its hash-indexed evidence through ACPX `--no-terminal` without re-running package or AgentFS commands.
+Release verification includes a **paid VM matrix**. Set `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_CODEX` and `PI_WAVE_MATRIX_CLAUDE` to exact provider/model IDs. From `extensions/pi-agent-wave`, run `npm run test:acpx -- --dry-run` for the plan or `npm run test:acpx -- --preflight` for local checks. Only with explicit authorization, run `node --experimental-strip-types extensions/pi-agent-wave/scripts/production-audit.ts --execute` from the repository root. It runs the matrix and binds its reports to the production sources. An evidence-only reviewer can inspect the resulting bundle with `--no-terminal` without repeating the live calls.
 
 ## Uninstall
 

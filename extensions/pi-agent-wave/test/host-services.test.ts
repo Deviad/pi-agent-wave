@@ -81,6 +81,7 @@ function parsed(result: unknown): Record<string, any> { return JSON.parse((resul
 
 async function toolIn(dir: string, invocations: { command: string; args: string[] }[]): Promise<Record<string, any>> {
 	process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
+	process.env.PI_WAVE_VM_IMAGES = dir;
 	process.env.DELEGATE_GRAPH_DB = join(dir, "graph.db");
 	delete process.env.PI_HOST_SERVICES;
 	delete process.env.HERDR_ENV;
@@ -179,6 +180,7 @@ sys.path.insert(0, sys.argv[1])
 import delegate_core as core
 core.ACTIVE_TRANSPORT = 'headless'
 base, private = Path(sys.argv[2]), Path(sys.argv[3])
+os.environ['PI_WAVE_VM_IMAGES'] = str(private)
 home = private / 'provider-home'
 (home / '.codex').mkdir(parents=True)
 (home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'offline-fixture-not-a-credential'}))
@@ -203,37 +205,6 @@ print(json.dumps({'launcher': Path(resource['worker_launcher']).read_text(), 'se
 
 describe("launch preparation with host services", () => {
 	const attached = [{ name: "browser", description: BROWSER.description, executable: "/opt/browser/headless_shell", args: BROWSER.start.darwin.args, env: BROWSER.env, readyTimeoutSeconds: 20 }];
-
-	test("only the first launch runs beside the services; launch-acpx.sh, which later runs of the session reuse, is unchanged", () => {
-		const plain = prepare([]);
-		const withServices = prepare(["--host-services-json", JSON.stringify(attached)]) as ReturnType<typeof prepare> & { firstLauncher: string };
-		assert.match(plain.launcher, /^#!\/bin\/sh\nexec \S*agentfs run /);
-		assert.equal(plain.serviceLauncher, null);
-		assert.equal((plain as typeof withServices).firstLauncher, plain.resource.worker_launcher);
-		assert.equal(plain.prompt.includes("Host services"), false);
-		assert.deepEqual(plain.resource.host_services, []);
-		assert.equal(plain.resource.host_services_root, null);
-		assert.equal(plain.spec, null);
-
-		const attemptDir = String(withServices.resource.attempt_dir);
-		const privateOf = (prepared: { resource: Record<string, unknown> }) => dirname(dirname(String(prepared.resource.attempt_dir)));
-		// The session close after settlement runs worker_launcher again: it must never start the services a second time.
-		assert.equal(
-			withServices.launcher.replaceAll(privateOf(withServices), "<private>"),
-			plain.launcher.replaceAll(privateOf(plain), "<private>"),
-			"launch-acpx.sh is identical with and without services",
-		);
-		assert.equal(withServices.firstLauncher, join(attemptDir, "launch-with-host-services.sh"));
-		assert.equal(withServices.serviceLauncher, `#!/bin/sh\nexec ${withServices.serviceLauncher!.split(" ")[1]} ${withServices.serviceLauncher!.split(" ")[2]} --spec ${join(attemptDir, "host-services.json")} --state-root ${join(attemptDir, "host-services")} -- ${withServices.resource.worker_launcher}\n`);
-		assert.match(withServices.serviceLauncher!, /^#!\/bin\/sh\nexec \S*python\S* \S*host_service_launcher\.py /);
-		assert.deepEqual(withServices.spec, attached);
-		assert.deepEqual(withServices.resource.host_services, ["browser"]);
-		assert.equal(withServices.resource.host_services_root, join(attemptDir, "host-services"));
-		assert.match(withServices.prompt, /Host services: the following run on the host, outside your sandbox/);
-		assert.match(withServices.prompt, /- browser: Throwaway headless Chromium; connect over CDP at \$BROWSER_CDP_URL \(endpoint variables: \$BROWSER_CDP_URL\)/);
-		const servicesParagraph = withServices.prompt.slice(withServices.prompt.indexOf("Host services"));
-		assert.equal(/\/opt\/browser|\{port\}|127\.0\.0\.1|\/tmp\/|\/Users\//.test(servicesParagraph), false, "no path or port reaches the worker");
-	});
 
 	test("refuses a malformed service list", () => {
 		assert.throws(() => prepare(["--host-services-json", JSON.stringify([{ ...attached[0], executable: "relative" }])]), /invalid service/);

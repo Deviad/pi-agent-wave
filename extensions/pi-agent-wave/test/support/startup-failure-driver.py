@@ -31,7 +31,7 @@ ENSURE_FAILURE = '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"I
 root = Path(tempfile.mkdtemp(prefix="startup-failure-driver-"))
 home = root / "home"
 (home / ".codex").mkdir(parents=True)
-(home / ".codex" / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "offline-fixture-not-a-credential"}))
+(home / ".codex" / "auth.json").write_text(json.dumps({'tokens': {'access_token': 'offline-fixture-not-a-credential'}}))
 os.environ["HOME"] = str(home)
 os.environ["CODEX_HOME"] = str(home / ".codex")
 os.environ.pop("PI_CLAUDE_OAUTH_TOKEN_FILE", None)
@@ -44,6 +44,8 @@ base.mkdir()
 private = root / "private"
 private.mkdir(mode=0o700)
 os.chdir(base)
+import lifecycle_fixture
+lifecycle_fixture.prepare(base)
 
 model = "openai-codex/gpt-5.6-sol"
 task = private / "task.md"

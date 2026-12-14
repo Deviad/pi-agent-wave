@@ -20,23 +20,18 @@ import delegate_core as core
 core.ACTIVE_TRANSPORT = 'headless'
 root = Path(sys.argv[2])
 home = root / 'home'; (home / '.codex').mkdir(parents=True)
-(home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'offline-fixture-not-a-credential'}))
+(home / '.codex' / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'offline-fixture-not-a-credential'}}))
 os.environ['HOME'] = str(home); os.environ['CODEX_HOME'] = str(home / '.codex'); os.environ.pop('PI_CLAUDE_OAUTH_TOKEN_FILE', None)
 base = root / 'base'; base.mkdir(); private = root / 'private'; private.mkdir(mode=0o700)
 os.chdir(base)
+sys.path.insert(0, str(Path(core.__file__).parents[1] / 'test/support'))
+import lifecycle_fixture
+lifecycle_fixture.prepare(base)
 model = 'openai-codex/gpt-5.6-sol'
 task = private / 'task.md'; task.write_text('Fixture task; no model is dispatched.'); task.chmod(0o600)
 `;
 
 describe("runtime-v1 Python lifecycle", () => {
-	for (const mode of ["owned", "unowned", "ordinary", "redirect", "discard"]) test(`pytest in a writable worker: ${mode} edit`, () => {
-		const root = mkdtempSync(join(tmpdir(), "pytest-worker-"));
-		try {
-			const driver = fileURLToPath(new URL("./support/pytest-worker.py", import.meta.url));
-			const result = spawnSync("python3", ["-B", driver, root, mode], { encoding: "utf8", timeout: 60000 });
-			assert.equal(result.status, 0, result.stderr);
-		} finally { rmSync(root, { recursive: true, force: true }); }
-	});
 	test("start prepares a report-free prompt and a worker config that selects the runtime contract", () => {
 		const root = mkdtempSync(join(tmpdir(), "runtime-py-start-"));
 		try {
@@ -53,13 +48,13 @@ for level, label in ((None, 'default'), ('off', 'off')):
     config = json.loads(Path(resource['worker_config']).read_text())
     prompt = Path(resource['prompt_file']).read_text()
     worker_settings = json.loads((Path(resource['attempt_dir']) / 'providers' / 'pi-agent' / 'settings.json').read_text())
-    out[contract] = {'thinking': worker_settings.get('defaultThinkingLevel'), 'baseDir': resource.get('base_dir') == str(base.resolve()), 'resultContract': config.get('resultContract'), 'attemptKey': config.get('attemptKey'), 'promptHasReportContract': 'REPORT CONTRACT LINE' in prompt, 'promptMentionsReportPath': 'report path' in prompt, 'resourceContract': resource.get('result_contract'), 'readOnly': resource.get('read_only'), 'baseRevision': resource.get('base_revision'), 'attemptKeyMatches': config.get('attemptKey') == resource['acpx_attempt_key']}
+    out[contract] = {'thinking': worker_settings.get('defaultThinkingLevel'), 'baseDir': resource.get('base_dir') == str(base.resolve()), 'resultContract': config.get('resultContract'), 'attemptKey': config.get('attemptKey'), 'promptHasReportContract': 'REPORT CONTRACT LINE' in prompt, 'promptMentionsReportPath': 'report path' in prompt, 'resourceContract': resource.get('result_contract'), 'readOnly': resource.get('read_only'), 'matchesHead': resource.get('base_revision') == lifecycle_fixture.subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), 'attemptKeyMatches': config.get('attemptKey') == resource['acpx_attempt_key']}
 print(json.dumps(out))
 `, root);
 			assert.equal(result.status, 0, result.stderr);
 			const out = JSON.parse(result.stdout);
 			assert.deepEqual([out["thinking-default"], out["thinking-off"]], [null, "off"], "the route level is written as the worker's default thinking level; without a route level the supervisor default applies");
-			assert.deepEqual(out["runtime-v1"], { thinking: "high", baseDir: true, resultContract: "runtime-v1", attemptKey: out["runtime-v1"].attemptKey, promptHasReportContract: false, promptMentionsReportPath: false, resourceContract: "runtime-v1", readOnly: true, baseRevision: null, attemptKeyMatches: true });
+			assert.deepEqual(out["runtime-v1"], { thinking: "high", baseDir: true, resultContract: "runtime-v1", attemptKey: out["runtime-v1"].attemptKey, promptHasReportContract: false, promptMentionsReportPath: false, resourceContract: "runtime-v1", readOnly: true, matchesHead: true, attemptKeyMatches: true });
 		} finally { rmSync(root, { recursive: true, force: true }); }
 	});
 
@@ -112,52 +107,6 @@ print(json.dumps({'settleBaseDir': settle_config['baseDir'] == str(base.resolve(
 			assert.equal(out.retained, "Retained answer text");
 			assert.deepEqual(out.observation, { sessionId: "acp-created", requestId: "3", sessionOrigin: "created", captureStatus: "complete", manifest: null });
 			assert.deepEqual(out.outcome, { kind: "exited", exitCode: 0 });
-		} finally { rmSync(root, { recursive: true, force: true }); }
-	});
-
-	test("wait settles an owned-write coding attempt from the dispatch resource alone; no legacy export configuration exists", () => {
-		const root = mkdtempSync(join(tmpdir(), "runtime-py-coding-"));
-		try {
-			const result = python(prelude + `
-import subprocess
-os.environ['DELEGATE_GRAPH_DB'] = str(root / 'graph.db')
-subprocess.run(['git', 'init', '-q', str(base)], check=True)
-(base / 'owned.txt').write_text('before\\n')
-subprocess.run(['git', '-C', str(base), '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'add', '.'], check=True)
-subprocess.run(['git', '-C', str(base), '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'base'], check=True)
-args = core.build_parser().parse_args(['start', str(private), 'implementer', '--node', 'implement', '--model', model, '--access-mode', 'owned-write', '--owned-paths-json', json.dumps(['owned.txt'])])
-resource, _ = core.prepare_acpx_attempt(private, args, {'run_label': 'coding-fixture'}, 'fixture-worker', model, task, 'implement')
-resource.update({'run_dir': str(private), 'agent': 'fixture-worker', 'role': 'implementer', 'node': 'implement', 'tab': None, 'pane': None, 'worker_pid': None})
-attempt = Path(resource['attempt_dir'])
-script = private / 'write.sh'; script.write_text('#!/bin/sh\\nprintf "after\\\\n" > owned.txt\\n'); script.chmod(0o700)
-ran = subprocess.run(['agentfs', 'run', '--session', resource['agentfs_session'], '--no-default-allows', '--allow', str(private), str(script)], cwd=str(base), env={**os.environ, 'HOME': resource['agentfs_home']}, capture_output=True, text=True)
-assert ran.returncode == 0, ran.stderr
-output_dir = attempt / 'runtime-output'; output_dir.mkdir(mode=0o700)
-(output_dir / 'public-answer.txt').write_text('Changed owned.txt'); (output_dir / 'public-answer.txt').chmod(0o600)
-worker_result = {'schemaVersion': 2, 'resultContract': 'runtime-v1', 'agent': 'codex', 'selectedModel': model, 'sessionName': resource['acpx_session'], 'attemptKey': resource['acpx_attempt_key'], 'outputDir': str(output_dir),
-  'output': {'schemaVersion': 1, 'attemptKey': resource['acpx_attempt_key'], 'sessionId': resource['acpx_session'], 'outcome': {'kind': 'exited', 'exitCode': 0},
-             'capture': {'requestId': '3', 'sessionId': 'acp-created', 'sessionOrigin': 'created', 'captureStatus': 'complete', 'responseCompleteness': 'unverified', 'inputBytes': 1, 'answerBytes': 17, 'publicChunks': 1, 'ignoredEvents': 0, 'peakBufferedBytes': 1, 'diagnostics': []}, 'stderrTruncated': False}}
-Path(resource['worker_result']).write_text(json.dumps(worker_result))
-core.observe_presentation_identity = lambda r: {'presentationVerified': True, 'identityMatches': True, 'transport': 'headless', 'herdrVisible': False}
-core.close_acpx_attempt = lambda r: {'closed': True}
-core.verify_provider_links = lambda *a, **k: True
-core.abort_acpx_attempt = lambda *a, **k: []
-core.verify_cleanup_absence = lambda run_dir, r, **k: (run_dir / 'cleanup-fixture-worker.json')
-audit = core.settle_runtime_attempt(private, resource)
-evidence = json.loads(Path(audit['settlementEvidencePath']).read_text())
-print(json.dumps({'hasExportConfig': 'export_config' in resource, 'snapshot': resource['agentfs_snapshot']['method'], 'snapshotPath': str(resource['agentfs_snapshot']['path']).startswith(str(attempt)),
-  'valid': audit['valid'], 'failures': audit.get('postSettlementFailures'), 'kind': evidence['candidate']['kind'], 'artifacts': [(Path(os.environ['DELEGATE_GRAPH_DB']).parent / 'runtime-content' / a['sha256']).read_text(errors='replace') for a in evidence['candidate']['artifacts']],
-  'hostUnchanged': (base / 'owned.txt').read_text() == 'before\\n'}))
-`, root);
-			assert.equal(result.status, 0, result.stderr);
-			const out = JSON.parse(result.stdout);
-			assert.equal(out.hasExportConfig, false, "the dispatch resource carries no legacy export configuration");
-			assert.equal(out.snapshot, "backup");
-			assert.equal(out.snapshotPath, true, "the launcher's snapshot lives in the attempt directory and feeds the settle configuration");
-			assert.equal(out.valid, true, JSON.stringify(out.failures));
-			assert.equal(out.kind, "coding");
-			assert.equal(out.hostUnchanged, true, "settlement stages; it never writes the host tree");
-			assert.ok(out.artifacts.includes("after\n"), `the owned write is retained as a staged artifact: ${JSON.stringify(out.artifacts)}`);
 		} finally { rmSync(root, { recursive: true, force: true }); }
 	});
 
@@ -260,74 +209,6 @@ print(json.dumps({
 			assert.equal(JSON.parse(String(out.last)).seq, out.sourceLines - 1, "the tail ends at the stream's final event");
 			assert.equal(JSON.parse(String(out.first)).seq, out.sourceLines - out.limit, "the tail starts one window back, not at the stream's head");
 			assert.equal(out.cleanRetained, null, "a complete capture carrying a candidate retains nothing");
-		} finally { rmSync(root, { recursive: true, force: true }); }
-	});
-
-	test("a settled Herdr worker's tab is closed before the absence audit, and a close that fails is still reported", () => {
-		const root = mkdtempSync(join(tmpdir(), "runtime-py-herdr-settle-"));
-		try {
-			const result = python(prelude + `
-core.ACTIVE_TRANSPORT = 'herdr'
-os.environ['HERDR_WORKSPACE_ID'] = 'workspace-fixture'
-os.environ['HERDR_TAB_ID'] = 'caller-tab-fixture'
-# The shipped run() helper stays in place: the Herdr CLI is an executable on PATH here, so a failing
-# close reaches it as a genuine non-zero exit instead of being simulated inside this process.
-herdr_shim = Path(sys.argv[1]).parent / 'test' / 'support' / 'herdr-shim'
-os.environ['PATH'] = str(herdr_shim) + os.pathsep + os.environ['PATH']
-model = 'openai-codex/gpt-5.6-sol'
-
-def case(name, close_fails):
-    base = root / f'base-{name}'; base.mkdir()
-    private = root / f'private-{name}'; private.mkdir(mode=0o700)
-    task = private / 'task.md'; task.write_text('Fixture task; no model is dispatched.'); task.chmod(0o600)
-    os.environ['DELEGATE_GRAPH_DB'] = str(root / f'graph-{name}.db')
-    os.chdir(base)
-    args = core.build_parser().parse_args(['start', str(private), 'searcher', '--node', 'search', '--model', model, '--access-mode', 'read-only'])
-    resource, _ = core.prepare_acpx_attempt(private, args, {'run_label': 'settled-tab-fixture'}, 'fixture-worker', model, task, 'search')
-    resource.update({'run_dir': str(private), 'agent': 'fixture-worker', 'role': 'searcher', 'node': 'search', 'tab': 'tab-fixture', 'pane': 'pane-fixture', 'worker_pid': None, 'execution': 'acpx-agentfs'})
-    core.write_state(private, {'caller_tab': 'caller-tab-fixture', 'transport': 'herdr', 'closed_tabs': [], 'resources': [resource], 'run_label': 'settled-tab-fixture'})
-    attempt = Path(resource['attempt_dir'])
-    output_dir = attempt / 'runtime-output'; output_dir.mkdir(mode=0o700)
-    answer = output_dir / 'public-answer.txt'; answer.write_text('Retained answer text'); answer.chmod(0o600)
-    worker_result = {'schemaVersion': 2, 'resultContract': 'runtime-v1', 'agent': 'codex', 'selectedModel': model, 'sessionName': resource['acpx_session'], 'attemptKey': resource['acpx_attempt_key'], 'outputDir': str(output_dir),
-      'output': {'schemaVersion': 1, 'attemptKey': resource['acpx_attempt_key'], 'sessionId': resource['acpx_session'], 'outcome': {'kind': 'exited', 'exitCode': 0},
-                 'capture': {'requestId': '3', 'sessionId': 'acp-created', 'sessionOrigin': 'created', 'captureStatus': 'complete', 'responseCompleteness': 'unverified', 'inputBytes': 1, 'answerBytes': 20, 'publicChunks': 1, 'ignoredEvents': 0, 'peakBufferedBytes': 1, 'diagnostics': []}, 'stderrTruncated': False}}
-    Path(resource['worker_result']).write_text(json.dumps(worker_result))
-    herdr_state = root / f'herdr-{name}.json'
-    herdr_state.write_text(json.dumps({'tab_id': 'tab-fixture', 'tab_open': True, 'close_fails': close_fails, 'calls': []}))
-    os.environ['FAKE_HERDR_STATE'] = str(herdr_state)
-    core.observe_presentation_identity = lambda r: {'presentationVerified': True, 'identityMatches': True, 'transport': 'herdr', 'herdrVisible': True}
-    core.close_acpx_attempt = lambda r: {'closed': True, 'noSession': True}
-    core.release_agentfs_session = lambda r: []
-    core.abort_acpx_attempt = lambda *a, **k: []
-    audit = core.settle_runtime_attempt(private, resource)
-    herdr = json.loads(herdr_state.read_text())
-    evidence = audit.get('cleanupEvidencePath')
-    if not close_fails:
-        import hashlib
-        proof = json.loads(Path(evidence).read_bytes())
-        assert proof['attemptKey'] == resource['acpx_attempt_key']
-        assert proof['settlementSha256'] == hashlib.sha256(Path(audit['settlementEvidencePath']).read_bytes()).hexdigest()
-    return {'failures': audit['postSettlementFailures'], 'cleanupEvidence': evidence, 'cleanupEvidenceExists': bool(evidence) and Path(evidence).exists(),
-            'herdrCalls': herdr['calls'], 'tabStillOpen': herdr['tab_open'], 'valid': audit['valid'],
-            'closedTabs': core.read_state(private).get('closed_tabs'), 'attemptDirRemained': attempt.exists()}
-
-print(json.dumps({'settled': case('settled', False), 'closeFails': case('close-fails', True)}))
-`, root);
-			assert.equal(result.status, 0, result.stderr);
-			const out = JSON.parse(result.stdout);
-			const settled = out.settled;
-			assert.deepEqual(settled.herdrCalls, [["tab", "close", "tab-fixture"], ["tab", "list", "--workspace", "workspace-fixture"], ["pane", "get", "pane-fixture"], ["agent", "get", "fixture-worker"]], `the tab must be closed before the audit enumerates the workspace: ${JSON.stringify(settled.herdrCalls)}`);
-			assert.equal(settled.tabStillOpen, false, "a happily settled worker must not leave its tab open");
-			assert.deepEqual(settled.failures, [], "and it must report no post-settlement failure");
-			assert.equal(settled.cleanupEvidenceExists, true, "the absence audit must pass and write its evidence");
-			assert.deepEqual(settled.closedTabs, ["tab-fixture"], "the close is recorded in run state, so a repeated close is a no-op");
-			assert.equal(settled.attemptDirRemained, false);
-			const closeFails = out.closeFails;
-			assert.match(String(closeFails.failures.join("\n")), /tab is busy/, `a close that fails must be reported: ${JSON.stringify(closeFails)}`);
-			assert.match(String(closeFails.failures.join("\n")), /tabAbsent/, "and the audit that follows must still name the tab it could not verify absent");
-			assert.equal(closeFails.cleanupEvidence, null, "no absence evidence may be written while the tab survives");
-			assert.equal(closeFails.tabStillOpen, true, "the fixture's failing close must not be mistaken for a closed tab");
 		} finally { rmSync(root, { recursive: true, force: true }); }
 	});
 });

@@ -13,6 +13,7 @@ export interface RuntimeStagingManifest {
 	readonly workspace: string;
 	readonly baseRevision: string;
 	readonly snapshotDigest: string;
+	readonly vmRepository?: true;
 	readonly ownedPaths: readonly string[];
 	readonly changes: readonly { readonly path: string; readonly after: RuntimeContent | null; readonly mode: number }[];
 	readonly readOnly: boolean;
@@ -29,7 +30,7 @@ export function parseRuntimeStagingManifest(value: unknown): RuntimeStagingManif
 		return { path: text(change.path), after: change.after === null ? null : parseRuntimeContent(change.after), mode: change.mode };
 	});
 	if (value.readOnly && changes.length) throw new Error("read-only staging cannot contain changes");
-	return { version: 1, attemptKey: text(value.attemptKey), workspace: text(value.workspace), baseRevision: text(value.baseRevision), snapshotDigest: value.snapshotDigest, ownedPaths: value.ownedPaths.map(text), changes, readOnly: value.readOnly };
+	return { version: 1, ...(value.vmRepository === true ? { vmRepository: true } : {}), attemptKey: text(value.attemptKey), workspace: text(value.workspace), baseRevision: text(value.baseRevision), snapshotDigest: value.snapshotDigest, ownedPaths: value.ownedPaths.map(text), changes, readOnly: value.readOnly };
 }
 
 type VmBase = Pick<RuntimeStagingInput, "baseDir" | "baseRevision" | "attemptKey" | "ownedPaths">;
@@ -66,7 +67,8 @@ export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeCont
 	const changes = validated.map(({ path, bytes }) => ({ path, after: content.retain(bytes), mode: 0o644 }));
 	const snapshotDigest = createHash("sha256").update(canonical(delta)).digest("hex");
 	const manifest = content.retain(Buffer.from(canonical({ version: 1, workspace, attemptKey: input.attemptKey,
-		baseRevision: input.baseRevision, ownedPaths: roots.relative, snapshotDigest, changes, readOnly: false })));
+		baseRevision: input.baseRevision, ownedPaths: roots.relative, snapshotDigest, changes, readOnly: false,
+		...(input.baseRevision === "vm-create-only" ? {} : { vmRepository: true }) })));
 	return { manifest, files: changes.map(change => change.after), changes };
 }
 

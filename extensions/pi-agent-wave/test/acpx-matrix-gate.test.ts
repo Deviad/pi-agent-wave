@@ -1,90 +1,48 @@
-import { afterEach, describe, test } from "node:test";
-import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
-import { packageRoot } from "./support/repoRoot.ts";
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { packageRoot } from './support/repoRoot.ts';
+import { matrixRoutes, verifyRun, runRoutes } from './support/acpx-matrix-gate.mjs';
 
-// The matrix gate exists to stop "nothing ran" from looking like "it passed", so what gets pinned
-// here is the exit code, not the prose. An earlier draft returned the code from main() without
-// assigning it, which made every run green, including one whose child had failed.
-const GATE = join(packageRoot, "test/support/acpx-matrix-gate.mjs");
-const directories: string[] = [];
+const env = { PI_WAVE_MATRIX_PI: 'example/model', PI_WAVE_MATRIX_CODEX: 'openai-codex/model', PI_WAVE_MATRIX_CLAUDE: 'claude-code/model' };
+const routes = matrixRoutes(env);
+const gate = join(packageRoot, 'test/support/acpx-matrix-gate.mjs');
 
-afterEach(() => {
-	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+test('no inherited switch, token file or target override can authorize spending', () => {
+	for (const args of [[], ['--execute', '--dry-run'], ['--unknown']]) {
+		const result = spawnSync(process.execPath, ['--experimental-strip-types', gate, ...args], { encoding: 'utf8', env: { ...env, RUN_REAL_ACPX_MATRIX: '1', ACPX_MATRIX_FILE: '/invalid' } });
+		assert.notEqual(result.status, 0);
+		assert.match(result.stderr, /usage/i);
+	}
 });
-
-function scratch(): string {
-	const directory = mkdtempSync(join(tmpdir(), "acpx-gate-"));
-	directories.push(directory);
-	return directory;
-}
-
-// The gate requires an existing token file before it will start anything, so the runner cases need a
-// real file to point at. Its content is never read: a configured-but-unreachable matrix simply fails
-// at the driver, which is the outcome these two cases distinguish.
-function configuredEnv(): Record<string, string> {
-	const directory = scratch();
-	const token = join(directory, "token.txt");
-	writeFileSync(token, "placeholder-not-a-real-token");
-	return { PI_CLAUDE_OAUTH_TOKEN_FILE: token, MATRIX_EVIDENCE_DIR: join(directory, "evidence") };
-}
-
-function runGate(env: Record<string, string | undefined>, args: string[] = []) {
-	const clean = { ...process.env } as Record<string, string | undefined>;
-	delete clean.PI_CLAUDE_OAUTH_TOKEN_FILE;
-	delete clean.ACPX_MATRIX_FILE;
-	delete clean.MATRIX_EVIDENCE_DIR;
-	// This file runs inside `node --test`, so the child would otherwise inherit test-worker context and
-	// report success with its output hidden. The gate strips it too; both sides are cleaned so neither
-	// relies on the other.
-	delete clean.NODE_TEST_CONTEXT;
-	return spawnSync(process.execPath, ["--experimental-strip-types", GATE, ...args], {
-		cwd: packageRoot,
-		encoding: "utf8",
-		env: { ...clean, ...env },
-	});
-}
-
-describe("real matrix gate", () => {
-	test("refuses an unconfigured run without reporting test results", () => {
-		const run = runGate({});
-		assert.equal(run.status, 1, run.stdout);
-		for (const name of ["RUN_REAL_ACPX_MATRIX", "PI_CLAUDE_OAUTH_TOKEN_FILE", "MATRIX_EVIDENCE_DIR"]) {
-			assert.match(run.stdout, new RegExp(name), `the refusal has to name ${name}`);
-		}
-		assert.ok(!/# (pass|fail)/.test(run.stdout), "a refusal must not carry test counts");
-	});
-
-	test("refuses a token path that does not exist, naming it", () => {
-		const run = runGate({ PI_CLAUDE_OAUTH_TOKEN_FILE: join(scratch(), "absent-token.txt") });
-		assert.equal(run.status, 1, run.stdout);
-		assert.match(run.stdout, /does not exist/, run.stdout);
-	});
-
-	test("a failing runner fails the gate and a passing one does not", () => {
-		const failing = join(scratch(), "failing.test.ts");
-		const passing = join(scratch(), "passing.test.ts");
-		writeFileSync(failing, 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("deliberate failure", () => assert.equal(1, 2));\n');
-		writeFileSync(passing, 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("deliberate pass", () => assert.equal(1, 1));\n');
-
-		const failed = runGate({ ...configuredEnv(), ACPX_MATRIX_FILE: failing });
-		assert.equal(failed.status, 1, `a child that failed must not report success: ${failed.stdout}`);
-		assert.match(failed.stdout, /deliberate failure/, "the child's output has to stay visible");
-
-		const passed = runGate({ ...configuredEnv(), ACPX_MATRIX_FILE: passing });
-		assert.equal(passed.status, 0, passed.stdout);
-	});
-
-	test("a dry run starts nothing, including no evidence directory", () => {
-		const env = configuredEnv();
-		const run = runGate(env, ["--dry-run"]);
-		assert.equal(run.status, 0, run.stdout);
-		assert.match(run.stdout, /^would run: /m, "a dry run prints the command it would use");
-		assert.match(run.stdout, /acpx-real-matrix\.test\.ts/, "and prints the real matrix as its target");
-		const evidence = String(env.MATRIX_EVIDENCE_DIR);
-		assert.equal(existsSync(evidence), false, "a dry run must not create the evidence directory");
-	});
+test('dry run needs no credentials, images or route defaults', () => {
+	const result = spawnSync(process.execPath, ['--experimental-strip-types', gate, '--dry-run'], { encoding: 'utf8', env: {} });
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /headless/);
+	assert.match(result.stdout, /PI_WAVE_MATRIX_CLAUDE/);
+});
+test('requires exact routes on the specified adapters before probing', () => {
+	assert.deepEqual(routes.map(({ adapter }) => adapter), ['pi', 'codex', 'claude']);
+	for (const model of ['', 'bad', 'openai-codex/model', '--arg/model', 'a/b\nsecret']) {
+		assert.throws(() => matrixRoutes({ ...env, PI_WAVE_MATRIX_PI: model }), /PI_WAVE_MATRIX_PI/);
+	}
+});
+test('a blocked preflight starts no workers; a failed execution stops the matrix', () => {
+	const calls: string[] = [];
+	assert.throws(() => runRoutes(routes, true, (route, mode) => {
+		calls.push(mode);
+		if (route.adapter === 'claude') throw new Error('blocked');
+	}), /blocked/);
+	assert.deepEqual(calls, ['preflight', 'preflight', 'preflight']);
+	assert.throws(() => runRoutes(routes, true, (_, mode) => { if (mode === 'execute') throw new Error('failed'); }), /failed/);
+});
+test('requires durable cancellation and a complete exact-model run with clean settlement', () => {
+	const operations = ['thinker_split','search','search','thinker_synthesize'].map((node, id) => ({ node, id: `op_${id}`, selectedModel: env.PI_WAVE_MATRIX_PI, status: 'completed' }));
+	const record = { contract: 'runtime-v1', runId: 'run_research', cancelledRunId: 'run_cancel', terminal: true, finalStatus: 'terminal', error: null, parked: false, failures: [], postSettlementFailures: [], retries: 0, modelFallbacks: 0, dispatches: 4, collects: 4, completions: 4, operations };
+	verifyRun(record, routes[0]);
+	for (const change of [{ cancelledRunId: null }, { cancelledRunId: record.runId }, { terminal: false }, { retries: 1 }, { postSettlementFailures: ['cleanup'] }, { failures: ['capture'] }, { collects: 3 }, { operations: operations.map(() => operations[0]) }]) {
+		assert.throws(() => verifyRun({ ...record, ...change }, routes[0]));
+	}
+	assert.throws(() => verifyRun(record, routes[1]));
 });

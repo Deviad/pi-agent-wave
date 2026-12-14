@@ -11,6 +11,7 @@ import { createHeadlessAcpxAttemptIdentity } from "../../lib/acpx-types.ts";
 import { BUILD_GRAPH, RESEARCH_GRAPH, OPERATIONS_GRAPH } from "../../graph-core.ts";
 
 const [mode, root] = process.argv.slice(2);
+process.env.PI_WAVE_VM_IMAGES = root;
 const workspace = join(root, "workspace");
 mkdirSync(workspace, { recursive: true });
 const elsewhere = join(root, "elsewhere"); mkdirSync(elsewhere);
@@ -36,21 +37,17 @@ const sourceDir = join(root, "unique-source-provenance"); mkdirSync(sourceDir);
 const source = join(sourceDir, "archive"); writeFileSync(source, "frozen archive bytes");
 const scripts = realpathSync(new URL("../../scripts", import.meta.url).pathname);
 
-/** Calls real prompt assembly; only paid provider execution is replaced. */
+/** Inspect the frozen VM transport, not a host pathname in the prompt. */
 function observePrompt(args, cwd) {
 	const offset = args.indexOf("start"); const runDir = args[offset + 1];
-	const preparation = `import os,sys,json\nfrom pathlib import Path\nsys.path.insert(0,${JSON.stringify(scripts)})\nimport delegate_core as core\ncore.ACTIVE_TRANSPORT='headless'\nargs=core.build_parser().parse_args(${JSON.stringify(args.slice(offset))})\nrun_dir=Path(args.run_dir)\nhome=run_dir/'fixture-provider-home'\n(home/'.codex').mkdir(parents=True)\n(home/'.codex'/'auth.json').write_text(json.dumps({'OPENAI_API_KEY':'offline-not-a-credential'}))\nos.environ['HOME']=str(home)\nos.environ['CODEX_HOME']=str(home/'.codex')\nos.environ.pop('PI_CLAUDE_OAUTH_TOKEN_FILE',None)\nos.chdir(${JSON.stringify(cwd)})\nresource,_=core.prepare_acpx_attempt(run_dir,args,{'run_label':'fixture'},'fixture-worker',args.model,Path(args.task_file_option),args.node)\nprint(Path(resource['prompt_file']).read_text())\n`;
-	const result = spawnSync("python3", ["-c", preparation], { encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
-	assert.equal(result.status, 0, result.stderr);
+	const manifest = JSON.parse(readFileSync(join(runDir, "vm-inputs.json"), "utf8"));
 	const input = readFileSync(join(runDir, "runtime-evidence", "inputs", "archive"), "utf8");
 	const ledger = readFileSync(join(runDir, "runtime-evidence", "ledger.json"), "utf8");
 	const task = readFileSync(join(runDir, "task.md"), "utf8");
 	assert.equal(input, "frozen archive bytes");
 	assert.deepEqual(JSON.parse(ledger).inputs, [{ name: "archive", sha256: createHash("sha256").update(input).digest("hex"), bytes: Buffer.byteLength(input) }]);
-	for (const text of [result.stdout, ledger, task]) assert.ok(!text.includes(sourceDir), "source provenance leaked to worker evidence");
-	assert.ok(result.stdout.includes(join(runDir, "runtime-evidence", "inputs", "archive")));
-	assert.ok(result.stdout.includes("Work from the working directory, the run evidence and the declared input paths listed above."));
-	assert.ok(result.stdout.includes("do not replace it with a filesystem-wide search"));
+	assert.deepEqual(manifest, { archive: Buffer.from(input).toString("base64") });
+	for (const text of [ledger, task]) assert.ok(!text.includes(sourceDir) && !text.includes(runDir), "host path leaked to worker evidence");
 	prompts.push({ node: args[args.indexOf("--node") + 1], cwd, runDir, services: args.includes("--host-services-json") });
 }
 
@@ -158,7 +155,10 @@ try {
 					let operation = store.next(init.state.runId).operations[0]; assert.equal(operation.node, node.name);
 					const dispatched = await call({ op: "dispatch", runId: init.state.runId, operationId: operation.id, transport: "headless", hostServices: ["browser"] }, { ...context, cwd: elsewhere });
 					assert.equal(dispatched.blocked, "preflight", JSON.stringify(dispatched));
-					assert.equal(prompts.at(-1).cwd, node.name === "source_search" ? commandCwd : workspace);
+					const build = join(dirname(store.dbPath), 'build-worktrees', init.state.runId);
+					const target = graph.name === 'build' ? build : node.name === 'source_search' ? commandCwd : workspace;
+					assert.equal(prompts.at(-1).cwd, target);
+					if (graph.name === 'build') assert.equal(spawnSync('git', ['rev-parse', 'HEAD'], { cwd: target, encoding: 'utf8' }).stdout.trim(), head);
 					assert.equal(prompts.at(-1).services, true);
 					if (node.name === "thinker_split") {
 						const db = new Database(store.dbPath); db.query("UPDATE operations SET retry_not_before=NULL WHERE id=?").run(operation.id); db.close();
@@ -172,7 +172,7 @@ try {
 					const content = new RuntimeContentStore(store.dbPath); const answer = content.retain(Buffer.from("offline provider answer"));
 					let candidate = { kind: "research", answer, sources: [] }; let manifest = null;
 					if (!node.readOnly) {
-						manifest = content.retain(Buffer.from(JSON.stringify({ version: 1, attemptKey: identity.attemptKey, workspace: node.name === "source_search" ? commandCwd : workspace, baseRevision: head, snapshotDigest: "0".repeat(64), ownedPaths: ["owned.txt"], changes: [], readOnly: false })));
+						manifest = content.retain(Buffer.from(JSON.stringify({ version: 1, attemptKey: identity.attemptKey, workspace: target, baseRevision: head, snapshotDigest: "0".repeat(64), ownedPaths: ["owned.txt"], changes: [], readOnly: false })));
 						candidate = { kind: node.name === "source_search" ? "operational" : "coding", answer, artifacts: [manifest], baseRevision: head, ...(node.name === "source_search" ? { checkpoint: null } : {}) };
 					}
 					store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate, observation: { sessionId: "offline-session", requestId: "fixture", sessionOrigin: "created", captureStatus: "complete", manifest } });

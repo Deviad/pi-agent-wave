@@ -17,11 +17,16 @@ afterEach(() => {
 });
 
 function runner(failing?: string): Runner {
-	return (command, args) => {
-		const name = args.some((arg) => arg.includes("production-token-cleanup")) ? "token-cleanup" : args.some((arg) => arg.includes("production-secret-scan")) ? "secret-scan" : args.some((arg) => arg.includes("production-cleanup-scan")) ? "cleanup-scan" : args.some((arg) => arg.endsWith("ledger.ts")) ? "ledger" : command === "node" && args.includes("--test") && args.filter((arg) => arg.endsWith(".test.ts")).length > 2 ? "full-node" : command === "bun" ? "bun-package" : args.includes("pack") ? "pack" : args.includes("publish") ? "publish" : args.some((arg) => arg.includes("package-install-rehearsal")) ? "install-rehearsal" : args.some((arg) => arg.includes("acpx-headless-real-matrix")) ? "real-headless-matrix" : args.some((arg) => arg.includes("acpx-real-matrix")) ? "real-lifecycle-matrix" : args.some((arg) => arg.includes("acpx-production-matrix")) ? "real-production-matrix" : command === "git" ? "diff-check" : command === "npm" ? "typecheck" : "full-node";
+	return (command, args, options) => {
+		if (args.some(arg => arg.endsWith('acpx-matrix-gate.mjs'))) {
+			const directory = join(options.cwd, 'agent-output/production-acpx-worker-backend/vm-matrix-abc123');
+			const stdout = JSON.stringify({ ...EXPECTED_AUDIT_SUMMARIES['vm-live-matrix'], directory });
+			return { pid: 1, output: [null, stdout, ''], stdout, stderr: '', status: failing === 'vm-live-matrix' ? 1 : 0, signal: null };
+		}
+		const name = args.some((arg) => arg.includes("production-secret-scan")) ? "secret-scan" : args.some((arg) => arg.includes("production-cleanup-scan")) ? "cleanup-scan" : args.some((arg) => arg.endsWith("ledger.ts")) ? "ledger" : command === "node" && args.includes("--test") && args.filter((arg) => arg.endsWith(".test.ts")).length > 2 ? "full-node" : command === "bun" ? "bun-package" : args.includes("pack") ? "pack" : args.includes("publish") ? "publish" : args.some((arg) => arg.includes("package-install-rehearsal")) ? "install-rehearsal" : command === "git" ? "diff-check" : command === "npm" ? "typecheck" : "full-node";
 		const status = name === failing ? 1 : 0;
 		const expected = EXPECTED_AUDIT_SUMMARIES[name] ?? {};
-		const stdout = name === "full-node" || name === "install-rehearsal" || name === "real-lifecycle-matrix" || name === "real-production-matrix" || name === "real-headless-matrix" ? `# tests ${expected.tests}\n# pass ${expected.pass}\n# fail ${expected.fail}\n# skipped ${expected.skipped}\n` : name === "token-cleanup" ? JSON.stringify({ deleted: true, pathClass: "private-tmp-mode-600" }) : name === "secret-scan" ? JSON.stringify({ files: 30, findings: 0 }) : name === "cleanup-scan" ? JSON.stringify({ leakedTabs: [], agentFsProcesses: 0, temporaryDirectories: [], tokenFilePresent: false }) : name === "bun-package" ? `${expected.pass} pass\n${expected.fail} fail\n` : name === "pack" || name === "publish" ? JSON.stringify([{ files: Array.from({ length: Number(expected.files) }, (_, index) => ({ path: `file-${index}` })) }]) : name === "ledger" ? JSON.stringify({ valid: true, files: expected.files, findings: [] }) : "ok\n";
+		const stdout = name === "full-node" || name === "install-rehearsal" ? `# tests ${expected.tests}\n# pass ${expected.pass}\n# fail ${expected.fail}\n# skipped ${expected.skipped}\n` : name === "secret-scan" ? JSON.stringify({ files: 30, findings: 0 }) : name === "cleanup-scan" ? JSON.stringify({ leakedTabs: [], agentFsProcesses: 0, temporaryDirectories: [], tokenFilePresent: false }) : name === "bun-package" ? `${expected.pass} pass\n${expected.fail} fail\n` : name === "pack" || name === "publish" ? JSON.stringify([{ files: Array.from({ length: Number(expected.files) }, (_, index) => ({ path: `file-${index}` })) }]) : name === "ledger" ? JSON.stringify({ valid: true, files: expected.files, findings: [] }) : "ok\n";
 		return { pid: 1, output: [null, stdout, ""], stdout, stderr: "", status, signal: null };
 	};
 }
@@ -29,13 +34,15 @@ function runner(failing?: string): Runner {
 describe("production host audit bundle", () => {
 	test("defines direct argv commands and parses stable summaries", () => {
 		const commands = auditCommands(repoRoot);
+		assert.deepEqual(commands.filter(c => c.name.includes('matrix')).map(c => c.args.slice(-2)), [['extensions/pi-agent-wave/test/support/acpx-matrix-gate.mjs', '--execute']]);
+		assert.ok(!commands.some(c => c.name === 'token-cleanup'));
 		assert.ok(commands.every((command) => command.executable && Array.isArray(command.args) && command.cwd));
 		assert.deepEqual(summarizeAuditOutput("full-node", "# tests 10\n# pass 9\n# fail 0\n# skipped 1\n"), { tests: 10, pass: 9, fail: 0, skipped: 1 });
 		assert.deepEqual(summarizeAuditOutput("bun-package", "34 pass\n0 fail\n"), { pass: 34, fail: 0 });
 	});
 
 	test("rejects every unexpected expected-count or boolean baseline", () => {
-		const unpinned: Record<string, Record<string, unknown>> = { "token-cleanup": { deleted: true }, "secret-scan": { findings: 0 }, "cleanup-scan": { leakedTabs: [], agentFsProcesses: 0, temporaryDirectories: [], tokenFilePresent: false }, typecheck: {}, "diff-check": {} };
+		const unpinned: Record<string, Record<string, unknown>> = { "secret-scan": { findings: 0 }, "cleanup-scan": { leakedTabs: [], agentFsProcesses: 0, temporaryDirectories: [], tokenFilePresent: false }, typecheck: {}, "diff-check": {} };
 		const records = EXPECTED_AUDIT_COMMANDS.map((name) => ({ name, executable: "test", args: [], cwd: process.cwd(), environmentKeys: [], startedAt: "now", durationMs: 0, exitCode: 0, signal: null, outputSha256: "0".repeat(64), summary: { ...(EXPECTED_AUDIT_SUMMARIES[name] ?? unpinned[name]) } })) as AuditCommandRecord[];
 		assert.equal(summariesValid(records), true);
 		assert.equal(summariesValid(records.slice(1)), false, "missing expected command");
@@ -72,25 +79,23 @@ describe("production host audit bundle", () => {
 			mkdirSync(join(root, dirname(plan)), { recursive: true });
 			copyFileSync(join(repoRoot, plan), join(root, plan));
 		}
+		const beforeVm = productionSourceDigest(root);
+		mkdirSync(join(root, 'extensions/pi-agent-wave/lib/vm'));
+		writeFileSync(join(root, 'extensions/pi-agent-wave/lib/vm/guest.py'), '# guest');
 		const digest = productionSourceDigest(root);
-		const sourceBound = [
-			"agent-output/production-acpx-worker-backend/lifecycle-hardening-report.json",
-			...["pi", "codex", "claude"].flatMap((agent) => [`agent-output/production-acpx-worker-backend/final-matrix/${agent}.json`, `agent-output/production-acpx-worker-backend/final-matrix/${agent}-production.json`]),
-			...["pi", "codex", "claude"].map((agent) => `agent-output/air-headless-orchestration/final-matrix/${agent}-headless.json`),
-		];
-		const plain = [
-			...["real-matrix-status.json", "real-matrix-report.json", "real-matrix-pi-report.json", "real-matrix-codex-report.json", "real-matrix-claude-report.json", "implementation-report.json"].map((name) => `agent-output/production-acpx-worker-backend/${name}`),
-			"agent-output/air-headless-orchestration/implementation-report.json",
-		];
-		for (const relative of [...sourceBound, ...plain]) {
-			const path = join(root, relative);
+		assert.notEqual(beforeVm, digest);
+		assert.equal(productionSourceDigest(`${root}/`), digest);
+		for (const adapter of ['pi', 'codex', 'claude']) {
+			const path = join(root, `agent-output/production-acpx-worker-backend/vm-matrix-abc123/${adapter}.json`);
 			mkdirSync(dirname(path), { recursive: true });
-			writeFileSync(path, `${JSON.stringify(sourceBound.includes(relative) ? { productionSourceSha256: digest } : { recorded: true })}\n`, { mode: 0o600 });
+			writeFileSync(path, `${JSON.stringify({ adapter, productionSourceSha256: digest })}\n`, { mode: 0o600 });
 		}
 		const output = join(directory, "audit.json");
 		const bundle = runProductionAudit(root, output, runner(), () => ({ ...cleanMachine }));
 		assert.equal(bundle.ok, true, JSON.stringify({ stale: bundle.artifacts.filter((artifact) => !artifact.sourceCurrent).map((artifact) => [artifact.path, artifact.productionSourceSha256]), cleanup: bundle.cleanup, secret: bundle.secretScan, changed: bundle.sourceChangedDuringAudit }));
-		assert.equal(bundle.commands.length, 13);
+		assert.equal(bundle.commands.length, EXPECTED_AUDIT_COMMANDS.length);
+		assert.equal(bundle.artifacts.length, 3);
+		assert.equal(artifactsCurrent([]), false);
 		assert.ok(bundle.commands.every((command) => command.outputSha256.length === 64));
 		assert.ok(bundle.artifacts.every((artifact) => artifact.sha256.length === 64 && artifact.mode === "600"));
 		assert.ok(bundle.artifacts.every((artifact) => artifact.sourceCurrent));

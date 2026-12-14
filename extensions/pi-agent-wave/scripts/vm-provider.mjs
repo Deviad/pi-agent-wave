@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -84,8 +84,21 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 	};
 	const events = stream(binding.model, context, options);
 	const fragments = new Map();
+	const fd = Number(process.env.WAVE_DRAFT_FD), call = Number(process.env.WAVE_DRAFT_CALL);
+	let preview = Number.isInteger(fd) && fd >= 3 && Number.isInteger(call) && call > 0;
+	let remaining = 32768;
 	if (tools.length) {
 		for await (const event of events) {
+			if (preview && event.type === 'text_delta') {
+				// At most PIPE_BUF per frame. Never wait for a reader or join fragments across loss.
+				try {
+					for (const part of event.delta.matchAll(/[\s\S]{1,64}/gu)) {
+						const frame = Buffer.from(JSON.stringify([call, 'text', part[0]]) + '\n');
+						remaining -= frame.length;
+						if (remaining < 0 || writeSync(fd, frame) !== frame.length) { preview = false; break; }
+					}
+				} catch { preview = false; }
+			}
 			if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);
 		}
 	}

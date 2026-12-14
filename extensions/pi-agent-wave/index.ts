@@ -7,6 +7,7 @@ import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservatio
 import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { activeProgress, renderProgress, type VmProgress } from './lib/vm-progress.ts';
 import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
 import { openWorkerViewer } from "./lib/worker-view.ts";
 import { paneLines } from "./lib/pane-read.ts";
@@ -16,7 +17,7 @@ import { projectReview, vmReviewEvidence } from "./lib/review-revision.ts";
 import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
 import { resourcePreparationContract, supervisorContract } from "./contract.ts";
@@ -307,6 +308,31 @@ export function retainedDiagnosticFromOutcome(graphStore: GraphStore, attempt: R
 	return existsSync(resolved) ? resolved : null;
 }
 
+/** Only the dedicated sanitized projection, never raw worker results or retry input. */
+export function retainedDebugEvidence(store: GraphStore, runId: string, operationId: string, attemptKey: string, path: unknown): unknown {
+	if (path !== join(dirname(store.dbPath), "evidence", runId, `failure-${operationId}.json`) || typeof path !== "string") return undefined;
+	try {
+		const bundle: unknown = JSON.parse(readPublishedRecord(path).toString("utf8"));
+		if (!isRecord(bundle) || bundle.runId !== runId || bundle.operationId !== operationId || bundle.attemptKey !== attemptKey) return undefined;
+		const debug = bundle.untrustedDebugEvidence;
+		if (!isRecord(debug) || debug.binding !== createHash("sha256").update(attemptKey).digest("hex")) return undefined;
+		if (!Array.isArray(debug.checks) || debug.checks.length > 3) return undefined;
+		for (const item of [...debug.checks, ...(debug.execution === undefined ? [] : [debug.execution])]) {
+			if (!isRecord(item) || !Number.isInteger(item.status) || Object.keys(item).length !== 4) return undefined;
+			for (const key of ["output", "program", "patch"]) {
+				const text = item[key];
+				if (typeof text !== "string" || text.length > 131100) return undefined;
+			}
+		}
+		const { settlement, broker } = debug;
+		for (const trace of [settlement, broker]) {
+			if (trace !== undefined && (typeof trace !== "string" || trace.length > 8192)) return undefined;
+		}
+		return { binding: debug.binding, checks: debug.checks, execution: debug.execution,
+			...(broker ? { broker } : {}), ...(settlement ? { settlement } : {}) };
+	} catch { return undefined; }
+}
+
 /** Newest retained failure diagnostic bundle in one private run directory, if the launcher kept one. */
 function retainedFailureDiagnostics(privateRunDir: string, graphStore: GraphStore, runId: string): string | undefined {
 	let entries: string[];
@@ -440,6 +466,7 @@ export interface WatchedAgent {
 	/** The terminal the live view reads; null when the worker's transport has no terminal. */
 	readonly paneId: string | null;
 	readonly lastActivity: string | null;
+	readonly vmProgress?: VmProgress;
 	readonly recent: readonly string[];
 }
 
@@ -477,7 +504,9 @@ export function watchRun(graphStore: GraphStore, runId: string): WatchView {
 		const rendered = paneId ? paneLines(paneId, WATCH_PANE_LINES) : liveViewFor(attempt?.attemptKey ?? "")?.lines ?? null;
 		const live = liveness.get(operation.id);
 		const processState = live?.state === "orphaned" ? `orphaned (${live.reason})` : attempt ? processLabel(attempt, agent?.acpx_cancel_script) : null;
-		rows.push({ operationId: operation.id, node: operation.node, agentName: agent?.name ?? null, transport: agent?.transport ?? null, processState, acceptance: attempt?.acceptance ?? null, paneId, lastActivity: rendered?.at(-1) ?? null, recent: rendered ?? [] });
+		const vmProgress = activeProgress(agent, attempt);
+		const lastActivity = vmProgress ? renderProgress(vmProgress) : rendered?.at(-1) ?? null;
+		rows.push({ operationId: operation.id, node: operation.node, agentName: agent?.name ?? null, transport: agent?.transport ?? null, processState, acceptance: attempt?.acceptance ?? null, paneId, lastActivity, recent: rendered ?? [], ...(vmProgress ? { vmProgress } : {}) });
 	}
 	return { runId, status: state.status, node: state.currentNode, agents: rows };
 }
@@ -511,15 +540,23 @@ export async function cancelRunWorkers(graphStore: GraphStore, pi: ExtensionAPI,
 			diagnostics[operation.id] = retainUnlaunchedDiagnostic(graphStore, runId, operation);
 			continue;
 		}
-		if (graphStore.runtimeAttemptByOperation(operation.id)?.outcome) continue;
-		try {
-			await cancelRegisteredAgent([agent], agent.name, executor(pi));
-		} catch (error) {
-			if (agent.acpx_state !== "no-session") { failed.push({ agentName: agent.name, error: error instanceof Error ? error.message : String(error) }); continue; }
-		}
 		const attempt = graphStore.runtimeAttemptByOperation(operation.id);
-		if (attempt && !attempt.outcome) graphStore.settleRuntimeAttempt({ attemptKey: attempt.attemptKey, outcome: { kind: "cancelled", signal: null } });
-		cancelled.push(agent.name);
+		if (attempt?.outcome) continue;
+		try {
+			const unlock = await waitForCollectionLock(graphStore.dbPath, attempt?.attemptKey ?? operation.id, MANUAL_COLLECT_LOCK_WAIT_MS);
+			try {
+				if (attempt && graphStore.runtimeAttempt(attempt.attemptKey).outcome) continue;
+				try {
+					await cancelRegisteredAgent([agent], agent.name, executor(pi));
+				} catch (error) {
+					if (agent.acpx_state !== "no-session") throw error;
+				}
+				if (attempt) graphStore.settleRuntimeAttempt({ attemptKey: attempt.attemptKey, outcome: { kind: "cancelled", signal: null } });
+				cancelled.push(agent.name);
+			} finally { unlock(); }
+		} catch (error) {
+			failed.push({ agentName: agent.name, error: error instanceof Error ? error.message : String(error) });
+		}
 	}
 	const result = graphStore.cancelRunningOperations(runId, failed.length ? `${reason}; ${failed.map(item => item.agentName).join(", ")} could not be confirmed stopped` : reason);
 	return { runId, cancelled, failed, diagnostics, ...result, status: result.state.status, ...(await closeEndedRunTabs(graphStore, pi, runId)) };
@@ -1323,8 +1360,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const hostServices: AttachedHostService[] = params.hostServices
 						? attachHostServices(loadHostServices(resolveHostServicesPath(resolveAgentDir())), params.hostServices)
 						: [];
-					const vmImages = resolveVmImages();
-					if (process.env.PI_WAVE_VM_IMAGES === undefined && !["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(vmImages, name), { throwIfNoEntry: false })?.isFile())) {
+					const generation = graphStore.vmGeneration(runId);
+					const vmImages = generation?.images ?? resolveVmImages();
+					if (!generation && process.env.PI_WAVE_VM_IMAGES === undefined && !["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(vmImages, name), { throwIfNoEntry: false })?.isFile())) {
 						throw new Error(`[dispatch_precondition] Install the pinned kernel and root archive in ${vmImages} or set PI_WAVE_VM_IMAGES; host execution is disabled`);
 					}
 					if (!vmImages || !isAbsolute(vmImages)) throw new Error("[dispatch_precondition] PI_WAVE_VM_IMAGES must identify an absolute VM image directory; host execution is disabled");
@@ -1338,7 +1376,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const network = review ? "offline" : process.env.PI_WAVE_VM_NETWORK ?? "offline";
 					if (!["offline", "nat"].includes(network)) throw new Error("Invalid PI_WAVE_VM_NETWORK: expected offline or nat");
 					const resolver = network === "nat" ? process.env.PI_WAVE_VM_DNS : undefined;
-					const binding = JSON.stringify(network === "offline" ? vmImages : { vmImages, network, resolver });
+					const binding = JSON.stringify(generation ? { ...generation, network, resolver } : network === "offline" ? vmImages : { vmImages, network, resolver });
 					const marker = join(dirname(graphStore.dbPath), "evidence", runId, "vm-images.json");
 					{
 						if (!existsSync(marker)) {
@@ -1349,18 +1387,17 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							throw new Error("VM mode requires the original PI_WAVE_VM_IMAGES directory, network settings and a headless run; evidence-only review cannot use services or external inputs");
 						}
 					}
+					const repositoryBuild = !review && !homeRoot && run.graph_name === 'build';
 					let dispatchCwd = homeRoot ?? run.dispatch_workspace_root ?? ctx.cwd;
 					if (operation.command_json) {
+						if (repositoryBuild) throw new Error('repository build cannot override the integration worktree');
 						const command: unknown = JSON.parse(operation.command_json);
 						if (isRecord(command) && typeof command.cwd === "string" && command.cwd) dispatchCwd = command.cwd;
 					}
-					const execute = executor(pi, dispatchCwd);
-					const declaredOwnership: unknown = operation.owned_paths_json ? JSON.parse(operation.owned_paths_json) : [];
+					let execute = executor(pi, dispatchCwd);
+					let declaredOwnership: unknown = operation.owned_paths_json ? JSON.parse(operation.owned_paths_json) : [];
 					if (Array.isArray(declaredOwnership) && declaredOwnership.length) {
-						// A worker writes only inside the copy-on-write overlay rooted at this directory, so a slice
-						// that owns anything outside it is unsatisfiable. Settlement would reject it as an
-						// `AgentFS audit error`, which retry.ts classifies transient: without this check one malformed
-						// slice spends three worker turns and reports a provider-shaped failure naming neither cause nor fix.
+						// Validate absolute ownership against the caller's root before translating it.
 						const baseDir = realpathSync(dispatchCwd ?? process.cwd());
 						const declared = declaredOwnership.map((entry) => resolve(baseDir, String(entry)));
 						const containment = ownedRelativePaths(baseDir, declared, "owned", false);
@@ -1370,18 +1407,21 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							progress("dispatch_refused_by_precondition", { runId, operationId, baseDir, status: refused.state.status });
 							return textResult({ runId, operationId, dispatched: false, blocked: "precondition", reason, baseDir, state: refused.state, operation: refused.operation });
 						}
+						if (repositoryBuild) declaredOwnership = containment.relative;
 					}
+					let pinnedHead: string | null = null;
 					if (operation.node === "implement" && !homeRoot) {
 						// Coding settlement diffs against the HEAD the launcher records in this directory; without one the
 						// worker's whole turn would be discarded at collect, so the refusal happens before anything exists.
 						const baseDir = realpathSync(dispatchCwd ?? process.cwd());
-						const head = await execute("git", ["-C", baseDir, "rev-parse", "--verify", "--quiet", "HEAD"]);
+						const head = await execute("git", ["-C", baseDir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
 						if (head.exitCode !== 0 || !head.stdout.trim()) {
 							const reason = `[dispatch_precondition] coding operation requires a Git working directory with a HEAD revision; base_dir ${baseDir} has none. Remedy: start the Pi session in the Git repository being edited, ${run.dispatch_workspace_root ? "then initialize a replacement run there; this run's recorded workspace cannot change by resuming elsewhere" : "then resolve this operation with retry, or abort the run"}.`;
 							const refused = graphStore.retryRuntimeAttempt({ runId, operationId, error: reason, launched: { modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts } });
 							progress("dispatch_refused_by_precondition", { runId, operationId, baseDir, status: refused.state.status });
 							return textResult({ runId, operationId, dispatched: false, blocked: "precondition", reason, baseDir, state: refused.state, operation: refused.operation });
 						}
+						pinnedHead = head.stdout.trim();
 						const journal = new RuntimeIntegration(graphStore.dbPath);
 						let paths: string[];
 						try { paths = journal.dirtyAppliedPaths(baseDir, Array.isArray(declaredOwnership) ? declaredOwnership.map(String) : []); }
@@ -1391,9 +1431,17 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							progress("dispatch_blocked_by_integration", { runId, operationId, workspace: baseDir, paths, reason });
 							return textResult({ runId, operationId, dispatched: false, blocked: "integration", reason, baseDir, paths });
 						}
+					} else if (repositoryBuild) {
+						pinnedHead = (await execute("git", ["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim();
 					}
 					{
 						if (info.claimed) throw new Error("attempt already claimed; reconcile the launch before dispatch");
+						const tree = repositoryBuild && graphStore.buildWorkspace(runId, pinnedHead ?? undefined);
+						if (tree) {
+							dispatchCwd = tree;
+							execute = executor(pi, tree);
+							pinnedHead = (await execute('git', ['rev-parse', '--verify', 'HEAD^{commit}'])).stdout.trim();
+						}
 						const delegate = join(EXTENSION_DIR, "scripts", "delegate.ts");
 						const initialized = await execute(process.execPath, ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "init", `${runId}-${operationId}`]);
 						if (initialized.exitCode !== 0) throw new Error(initialized.stderr || initialized.stdout || "headless init failed");
@@ -1409,7 +1457,13 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								const inputs = Object.fromEntries(evidence.inputs.map(({ name, path }) => [name, readFileSync(path, "base64")]));
 								writeFileSync(join(privateRunDir, "vm-inputs.json"), JSON.stringify(inputs), { mode: 0o600, flag: "wx" });
 							}
-							if (!review && !homeRoot && run.graph_name === "build" && operation.read_only === 1) {
+							if (repositoryBuild) {
+								if (!Array.isArray(declaredOwnership)) throw new Error("invalid build ownership");
+								const root = realpathSync(dispatchCwd);
+								const owned = declaredOwnership.map(path => relative(root, resolve(root, String(path))));
+								writeFileSync(join(privateRunDir, "vm-build.json"), JSON.stringify({ revision: pinnedHead, owned }), { mode: 0o600, flag: "wx" });
+							}
+							if (repositoryBuild && operation.read_only === 1) {
 								const journal = new RuntimeIntegration(graphStore.dbPath);
 								try {
 									const files = journal.acceptedVmFiles(runId, dispatchCwd);
@@ -1427,12 +1481,13 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						}
 						progress("runtime_evidence_materialized", { runId, operationId, ledgerPath: evidence.ledgerPath, answers: evidence.answers.length });
 						const role = roleForNode(operation.node);
-						const startArgs = ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "start", privateRunDir, role, "--policy", "auto", "--policy-digest", next.policy.digest, "--model", selectedModel, "--reason", "Air/headless extension-owned dispatch", "--thinking", operation.route.thinking, "--session", String(operation.route.session), "--node", operation.node, "--run-id", runId, "--operation-id", operationId, "--owned-paths-json", operation.owned_paths_json, "--ignored-paths-json", JSON.stringify(DEFAULT_IGNORED_PATHS), "--access-mode", operation.read_only === 1 ? "read-only" : "owned-write", "--workspace-mode", homeRoot ? "home" : "repository", "--model-attempt", String(operation.model_attempt), "--transient-attempt", String(operation.transient_attempts), "--task-file", taskFile];
+						const startArgs = ["--experimental-strip-types", delegate, "--transport", workerTransport, "--", "start", privateRunDir, role, "--policy", "auto", "--policy-digest", next.policy.digest, "--model", selectedModel, "--reason", "Air/headless extension-owned dispatch", "--thinking", operation.route.thinking, "--session", String(operation.route.session), "--node", operation.node, "--run-id", runId, "--operation-id", operationId, "--owned-paths-json", JSON.stringify(declaredOwnership), "--ignored-paths-json", JSON.stringify(DEFAULT_IGNORED_PATHS), "--access-mode", operation.read_only === 1 ? "read-only" : "owned-write", "--workspace-mode", homeRoot ? "home" : "repository", "--model-attempt", String(operation.model_attempt), "--transient-attempt", String(operation.transient_attempts), "--task-file", taskFile];
 						if (review) {
 							dispatchCwd = required(evidence.reviewRoot, "review projection");
 							startArgs.push("--no-terminal", "--vm-review-revision", review.revision);
 						}
 						startArgs.push("--vm-images", vmImages);
+						if (generation) startArgs.push("--vm-generation", generation.pin);
 						if (network === "nat") startArgs.push("--vm-nat");
 						if (resolver) startArgs.push("--vm-dns", resolver);
 						if (run.graph_name === "operations") startArgs.push("--vm-operations");
@@ -1503,7 +1558,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							} catch (error) {
 								ctx.ui.notify(`agent list unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
 							}
-							return textResult({ state: graphStore.getState(runId), operation: graphStore.getOperation(operationId), attempt, agentId, agentName, transport: workerTransport, launch, hostServices: hostServices.map((service) => service.name), preparation: null });
+							return textResult({ state: graphStore.getState(runId), operation: graphStore.getOperation(operationId), attempt, agentId, agentName, transport: workerTransport, launch, ...(repositoryBuild ? { snapshot: "Pinned Git source; unrelated local edits excluded" } : {}), hostServices: hostServices.map((service) => service.name), preparation: null });
 						}
 					}
 				}
@@ -1523,6 +1578,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							const privateRunDir = runDirectoryOfAgent(graphStore.dbPath, agent);
 							const capture = await collectRuntimeAttempt(graphStore, pi, runId, operationId, agent, privateRunDir, progress);
 							finalizeRunDirectory(graphStore, runId, privateRunDir, capture);
+							if (attemptKey && capture.candidate === null) {
+								const debug = retainedDebugEvidence(graphStore, runId, operationId, attemptKey, capture.diagnosticsPath);
+								if (debug) capture.untrustedDebugEvidence = debug;
+							}
 							return capture;
 						} catch (error) {
 							// Automatic collection had already given up on this attempt and pointed here. When the manual
@@ -1544,6 +1603,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const operationId = required(params.operationId, "operationId");
 					const attempt = graphStore.runtimeAttemptByOperation(operationId);
 					if (!attempt) throw new Error(`operation ${operationId} has no registered runtime attempt`);
+					if (attempt.runId !== runId) throw new Error('operation belongs to another run');
+					if (graphStore.getOperation(operationId).node === 'audit' && attempt.decision?.verdict === 'PASS' && !params.decision) {
+						const publication = graphStore.publishBuild(runId);
+						if (publication) return textResult({ runId, operationId, publication });
+					}
 					const manifest = attempt.observation?.manifest ?? null;
 					if (!manifest) throw new Error("integration requires a settled coding candidate with an observed staging manifest");
 					const direction = params.decision === "rejected" ? "rollback" : "apply";
@@ -1559,12 +1623,20 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const attempt = graphStore.runtimeAttemptByOperation(operationId);
 					if (!attempt) throw new Error(`operation ${operationId} has no registered runtime attempt`);
 					if (params.decision === "retry" || params.decision === "defer" || params.decision === "abort" || params.decision === "escalate") throw new Error(`op=decide takes accepted or rejected with a reason; ${params.decision} is an op=resolve choice for a parked run`);
+					if (attempt.runId !== runId) throw new Error('operation belongs to another run');
 					const decision = parseRuntimeDecisionKind(params.decision);
 					const dispatchSession = params.autoDispatch ? required(ctx.sessionManager?.getSessionId?.(), "supervisor session") : undefined;
 					const decided = graphStore.decideRuntimeCandidate({ attemptKey: attempt.attemptKey, decision, reason: required(params.reason, "reason"), verdict: params.verdict, payload: params.payload, dispatchSession });
 					if (dispatchSession) await advance(runId, ctx);
 					progress("runtime_candidate_decided", { runId, operationId, decision, status: decided.state.status, node: decided.state.currentNode });
-					return textResult({ runId, operationId, ...decided, next: decided.state.status === "active" ? graphStore.next(runId) : null, ...(await closeEndedRunTabs(graphStore, pi, runId)) });
+					let publication;
+					if (decided.operation.node === 'audit' && decided.state.status === 'terminal' && decision === 'accepted') {
+						try { publication = graphStore.publishBuild(runId) ?? undefined; }
+						catch (error) {
+							publication = { state: 'blocked', reason: String(error), retry: { op: 'integrate', runId, operationId } };
+						}
+					}
+					return textResult({ runId, operationId, ...decided, publication, next: decided.state.status === "active" ? graphStore.next(runId) : null, ...(await closeEndedRunTabs(graphStore, pi, runId)) });
 				}
 				if (params.op === "correct") {
 					const operationId = required(params.operationId, "operationId");

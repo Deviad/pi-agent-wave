@@ -11,19 +11,10 @@ import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { materializeRuntimeEvidence } from "../index.ts";
 import { renderStatus } from "../commands.ts";
 import { Database } from "../sqlite.ts";
-import { isOutsideTmpScratch, outsideTmpScratch, outsideTmpScratchUnavailable, removeOutsideTmpScratch } from "./support/outside-tmp-scratch.ts";
 
 const roots: string[] = [];
 afterEach(() => {
-	const mounts = spawnSync("mount", [], { encoding: "utf8" }).stdout ?? "";
-	for (const root of roots.splice(0)) {
-		for (const line of mounts.split("\n")) {
-			const point = line.split(" on ")[1]?.replace(/ \(.*$/, "");
-			if (point?.startsWith(`${root}/`)) spawnSync("umount", ["-f", point]);
-		}
-		if (isOutsideTmpScratch(root)) removeOutsideTmpScratch(root);
-		else rmSync(root, { recursive: true, force: true });
-	}
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function scratch(): string {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "run-inputs-")));
@@ -109,23 +100,19 @@ test("legacy runs still dispatch in the session workspace", () => {
 	assert.match(driver("run-input-driver.mjs", ["legacy", scratch()]), /legacy runs still dispatch/);
 });
 
-test("agentfs reads the materialized input", (t) => {
-	if (spawnSync("agentfs", ["--version"]).error) { t.skip("AgentFS is not installed"); return; }
-	const unavailable = outsideTmpScratchUnavailable();
-	if (unavailable) { t.skip(unavailable); return; }
-	const root = outsideTmpScratch("run-input-sandbox-"); roots.push(root);
-	const workspace = join(root, "workspace"); const runDir = join(root, "attempt"); const home = join(runDir, "agentfs-home");
-	mkdirSync(workspace); mkdirSync(home, { recursive: true });
-	const source = join(root, "source"); writeFileSync(source, "snapshot inside AgentFS");
+test("attempt inputs can be rematerialized after source removal", () => {
+	const root = scratch();
+	const runDir = join(root, "attempt");
+	mkdirSync(runDir);
+	const source = join(root, "source"); writeFileSync(source, "frozen bytes");
 	const store = new GraphStore({ dbPath: join(root, "graph", "graph.db") });
 	try {
 		const content = new RuntimeContentStore(store.dbPath);
 		const inputs = captureRunInputs([{ name: "archive", path: source }]).map((input) => ({ name: input.name, sourcePath: input.sourcePath, ...content.retain(input.content) }));
 		const run = store.initRun("sandbox", "research", "Read archive", undefined, undefined, { inputs });
-		materializeRuntimeEvidence(store, run.runId, runDir);
 		rmSync(source);
-		const result = spawnSync("agentfs", ["run", "--session", `dg-input-${process.pid}`, "--no-default-allows", "--allow", runDir, "cat", join(runDir, "runtime-evidence", "inputs", "archive")], { cwd: workspace, env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 120_000, maxBuffer: 1024 * 1024 });
-		assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout, "snapshot inside AgentFS");
+		materializeRuntimeEvidence(store, run.runId, runDir);
+		assert.equal(readFileSync(join(runDir, "runtime-evidence", "inputs", "archive"), "utf8"), "frozen bytes");
 	} finally { store.close(); }
 });
 

@@ -50,10 +50,76 @@ def matches_checkout(repo: Path, name: str, expected: bytes, executable: bool) -
         os.close(parent)
 
 
-def snapshot(repo: Path, revision: str, *, clean: bool = False,
+def validate_build(repo, roots, source, executables, index, stages):
+    """Only compare checkout bytes inside ownership. Never follow a local alias."""
+    if any(row.split(b'\t', 1)[0].split()[-1] != b'0' for row in stages.split(b'\0') if row):
+        raise ValueError('resolve the unmerged index before VM dispatch')
+    directories = parents(set(source))
+    ancestors = parents(roots)
+    check_paths(set(source) | directories | roots | ancestors)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def conflict(name):
+        raise ValueError(f'VM local conflict at {name}: preserve local work or choose disjoint ownership')
+
+    def visit(fd, prefix, include_all):
+        expected = {p[len(prefix):].split('/', 1)[0] for p in source if p.startswith(prefix)}
+        targets = expected if include_all else {p[len(prefix):].split('/', 1)[0] for p in roots if p.startswith(prefix)}
+        actual = set(os.listdir(fd))
+        if include_all and expected != actual:
+            conflict(prefix.rstrip('/'))
+        for leaf in targets:
+            name = prefix + leaf
+            if leaf not in actual:
+                if leaf in expected or any(entry.casefold() == leaf.casefold() for entry in actual):
+                    conflict(name)
+                continue
+            if name in source:
+                if name in ancestors or not matches_checkout(repo, name, source_bytes(source[name]), name in executables):
+                    conflict(name)
+                continue
+            if name not in directories and (name in roots or include_all):
+                conflict(name)
+            try:
+                child = os.open(leaf, flags, dir_fd=fd)
+            except OSError:
+                conflict(name)
+            try:
+                if '.git' in os.listdir(child):
+                    conflict(name)
+                visit(child, name + '/', include_all or name in roots)
+            finally:
+                os.close(child)
+
+    baseline = set(b''.join(index).split(b'\0'))
+    for row in baseline.symmetric_difference(stages.split(b'\0')):
+        name = os.fsdecode(row.split(b'\t', 1)[1]).casefold()
+        for root in roots:
+            key = root.casefold()
+            if key == name or name.startswith(key + '/') or key.startswith(name + '/'):
+                conflict(root)
+    if roots:
+        fd = os.open(repo, flags)
+        try:
+            visit(fd, '', False)
+        finally:
+            os.close(fd)
+
+
+def linked_build(repo: Path) -> bool:
+    link = repo / '.git'
+    if not link.is_file() or link.stat().st_size > 4096 or repo.parent.name != 'build-worktrees':
+        return False
+    admin = Path(link.read_text().strip().removeprefix('gitdir: '))
+    return (admin.is_absolute() and admin.resolve() == admin and admin.parent.name == 'worktrees'
+            and admin.parent.parent.name == '.git' and (admin / 'commondir').read_text().strip() == '../..'
+            and (admin / 'gitdir').read_text().strip() == str(link))
+
+
+def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: list[str] | None = None,
              applied: list[dict[str, str]] | None = None, protected: list[str] | None = None) -> dict[str, str]:
     metadata = repo / '.git'
-    if metadata.is_symlink() or not metadata.is_dir() or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', revision):
+    if metadata.is_symlink() or not (metadata.is_dir() or linked_build(repo)) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', revision):
         raise ValueError('expected a local repository and full revision')
 
     def check_head() -> None:
@@ -63,7 +129,7 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False,
     check_head()
     listing = git(repo, MAX_LISTING, 'ls-tree', '-rltz', revision)
     entries = listing.split(b'\0')
-    if entries.pop() or not 0 < len(entries) <= 4096:
+    if entries.pop() or len(entries) > 4096 or (not entries and not linked_build(repo)):
         raise ValueError('invalid snapshot inventory')
     source: dict[str, str] = {}
     directories: set[str] = set()
@@ -120,7 +186,13 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False,
         if names & dirs or len(names | dirs) > 4096 or len(json.dumps(source)) > MAX_SOURCE:
             raise ValueError('unsupported projected snapshot')
         additions = {name.encode() for name in names - tracked}
-    if clean and (git(repo, MAX_LISTING, 'ls-files', '--stage', '-z') != b''.join(index)
+    if build_owned is not None:
+        if not clean or not isinstance(build_owned, list):
+            raise ValueError('invalid build admission')
+        projected = {item['path'] for item in applied or [] if item['revision'] == revision}
+        validate_build(repo, set(build_owned) | projected, source, executables, index,
+                       git(repo, MAX_LISTING, 'ls-files', '--stage', '-z'))
+    elif clean and (git(repo, MAX_LISTING, 'ls-files', '--stage', '-z') != b''.join(index)
                   or set(git(repo, MAX_LISTING, 'ls-files', '--others', '--exclude-standard', '-z').split(b'\0')) - additions - {b''}
                   or not all(matches_checkout(repo, name, source_bytes(text), name in executables) for name, text in source.items())):
         raise ValueError('VM requires a clean repository')
@@ -131,4 +203,18 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False,
 
 
 if __name__ == '__main__':
-    print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=sys.argv[2:] == ['--clean'])))
+    if sys.argv[2:] == ['--materialize-build']:
+        root = Path.cwd()
+        if not linked_build(root) or set(root.iterdir()) != {root / '.git'}:
+            raise ValueError('expected empty linked build worktree')
+        protected_files: list[str] = []
+        for path, encoded in snapshot(root, sys.argv[1], protected=protected_files).items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('xb') as output:
+                output.write(source_bytes(encoded))
+                os.fchmod(output.fileno(), 0o755 if path in protected_files else 0o644)
+    elif sys.argv[2:] == ['--owned']:
+        print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=True, build_owned=json.load(sys.stdin), protected=[])))
+    else:
+        print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=sys.argv[2:] == ['--clean'])))

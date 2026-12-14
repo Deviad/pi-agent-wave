@@ -41,10 +41,10 @@ def inventory(folder, tree, remaining):
     return remaining
 
 
-def drain(stream, output):
+def drain(stream, output, limit):
     with stream:
         while chunk := stream.read(8192):
-            output.extend(chunk[:4096 - len(output)])
+            output.extend(chunk[:limit - len(output)])
 
 
 def install_wheels(inputs, destination):
@@ -114,15 +114,16 @@ def execute(request):
             from ipaddress import IPv4Address
             Path('/etc/resolv.conf').write_text(f"nameserver {IPv4Address(request['resolver'])}\n")
     checking = request['kind'] == 'check'
-    capture = subprocess.PIPE if checking else subprocess.DEVNULL
+    debugging = not checking and request.get('diagnostics') is True
+    capture = subprocess.PIPE if checking or debugging else subprocess.DEVNULL
     child = subprocess.Popen([sys.executable, '-B', '-S', '-c', request['command']], cwd=ROOT,
-                             env={'HOME': '/scratch', 'PATH': '/usr/bin:/bin', 'PYTHONPATH': '/dependencies:/pip.whl',
+                             env={'HOME': '/scratch', 'PATH': '/usr/bin:/bin:/opt/wave/bin', 'PYTHONPATH': '/dependencies:/pip.whl',
                                   'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt', 'PYTHONDONTWRITEBYTECODE': '1'}, user=65534, group=65534, extra_groups=[],
                              stdin=subprocess.DEVNULL, stdout=capture, stderr=subprocess.STDOUT,
                              start_new_session=True, close_fds=True)
     output = bytearray()
-    if checking:
-        reader = threading.Thread(target=drain, args=(child.stdout, output), daemon=True)
+    if checking or debugging:
+        reader = threading.Thread(target=drain, args=(child.stdout, output, 4096 if checking else 65537), daemon=True)
         reader.start()
     try:
         status = child.wait(timeout=120 if online else 20)
@@ -135,16 +136,20 @@ def execute(request):
             for pid in children:
                 os.kill(int(pid), signal.SIGKILL)
                 os.waitpid(int(pid), 0)
-    if status and not checking:
-        diagnostic = Path('/scratch/diagnostic')
-        if diagnostic.is_file() and not diagnostic.is_symlink():
-            with diagnostic.open('rb') as stream:
-                print('WAVE_DIAGNOSTIC:' + base64.b64encode(stream.read(800)).decode(), flush=True)
+    if status and not (checking or debugging):
         raise ValueError('child failed')
     tree = {}
-    inventory(ROOT, tree, 20 * 1024 * 1024)
-    if checking:
+    if checking or debugging:
         reader.join()
+    try:
+        inventory(ROOT, tree, 20 * 1024 * 1024)
+    except (ValueError, OSError):
+        if not debugging or not status:
+            raise
+        tree = {}
+    if debugging:
+        return [status, output.decode(errors='replace'), tree]
+    if checking:
         return {'tree': tree, 'status': status, 'output': output.decode(errors='replace')}
     return tree
 

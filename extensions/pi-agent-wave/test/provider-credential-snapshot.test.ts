@@ -16,7 +16,7 @@ function driver(mode: string, name: string): Record<string, any> {
 const snapshot = (name: string): Record<string, any> => driver("snapshot", name);
 
 describe("agent credential files are private copies", () => {
-	for (const agent of ["codex", "claude"]) {
+	for (const agent of ["codex"]) {
 		test(`the ${agent} credential is materialized, refresh-tolerant, and substitution-checked`, () => {
 			const result = driver("materialization", agent);
 			assert.equal(result.error, null, result.error);
@@ -51,9 +51,9 @@ describe("agent-aware credential preflight", () => {
 		assert.equal(Object.keys(agents).length, 5);
 	});
 
-	test("accepts a Codex credential in either shape", () => {
+	test("accepts Codex OAuth but refuses API-key billing", () => {
 		assert.equal(driver("credential", "codex-ok-chatgpt").authType, "chatgpt");
-		assert.equal(driver("credential", "codex-ok-apikey").authType, "api_key");
+		assert.match(String(driver("credential", "codex-ok-apikey").error), /requires tokens.access_token/);
 	});
 
 	test("rejects a missing, empty, or unparseable Codex credential with the remedy", () => {

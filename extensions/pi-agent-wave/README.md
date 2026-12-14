@@ -2,6 +2,18 @@
 
 pi-agent-wave gives Pi a durable, evidence-gated delegation graph. New dispatch is VM-only. This development build requires headless dispatch on Apple silicon. See [Restricted VM dispatch](#restricted-vm-dispatch) before use. Legacy AgentFS, Herdr, Claude and Codex instructions below are historical, not fallback options.
 
+## Failed VM debugging evidence
+
+Inspect `untrustedDebugEvidence` in the private `failure-<operation>.json` named by the supervisor. Manual `op=collect` can also return this field for a candidate-less capture with a matching private bundle. Inspect the retained file first; do not retry just to view it. Automatic notices and progress do not stream code. `broker` shows where execution failed, while `settlement` records later collection errors. For example, `snapshot.unknown-key` means an indexed request named no available text entry; `snapshot.invalid-offset` means the position was outside that entry. An invalid key or offset rejects the entire read batch and charges its requested reads. If the single proposal correction remains, the worker gets the failing item number and guidance to use exact inventory entries or proceed without the read. No host paths are searched. A missing `.execution` is not proof a guest program ran. Only a recognized terminal broker error can supersede missing execution or an ambiguous launch, never a failed integrity check. Unknown host exceptions omit arbitrary arguments. `checks` and `execution` can contain the proposed Python program, exit status, combined guest output (including tracebacks), and a unified diff of available owned text against the frozen source. A failed program's tree cannot enter staging. A zero exit status alone is not a candidate.
+
+Evidence is best effort. Checks capture up to 4096 bytes; final programs up to 65536 bytes. Output at the capture boundary may be omitted to avoid partial secrets. Text fields are capped at 65536 characters plus an omission marker. Binary, oversized or unavailable changes, missing authenticated returns and failed diagnostic writes can leave incomplete evidence. No retroactive recovery. Diagnostic records mask known attempt credentials, common encodings, credential patterns and common host paths before retention. This does not sanitize private execution inputs or the journal, guarantee detection of arbitrary secrets, or make the bundle safe to publish. Treat all output as untrusted data. Review and minimize any excerpt before attaching it as a frozen input; never execute it on the host.
+
+`VM settlement refused` includes a safe validation code. For example, `inventory.missing-owned-edit` means the stopped tree contained no eligible owned change, `inventory.unowned-change` means a change fell outside ownership, and `journal.tree-digest` means the stored tree failed integrity validation. `validation.unknown` is deliberately nonspecific. A response alone does not establish any of these causes or authorize a retry.
+
+Worker tabs and inline agent detail show the current call’s **Live draft** separately from progress. Only complete public prose lines from native streams are eligible. The CLI JSON route is final-only. Private reasoning, tool arguments and proposal JSON are not preview sources. Ambiguous or sensitive lines stop the preview for that call; overload may drop text. Drafts are untrusted, not results. The tab supports ↑/↓ or j/k to scroll, g for the beginning and G to resume tailing. Reopening reads the current private snapshot, not previous calls.
+
+VM progress is available in status, watch, the agent list and worker tabs. `vmProgress` on a watch row is an optional attempt-local snapshot; `at` is milliseconds since epoch, not a heartbeat. The clock advances locally. Calls count provider requests, not graph attempts. Indexed reads include repeats; inline snapshots offer no reads. A correction consumes the existing proposal correction, not a graph retry. Submission is not acceptance. Missing telemetry means no progress reported; live output and terminal results remain separate. Reconnecting while the attempt is active reads its latest private snapshot.
+
 This document is the reference for installing, configuring, and operating the package. The repository root README covers the product overview and the Air journey.
 
 ## Independent review and dispatch
@@ -196,7 +208,7 @@ Writable workers start with `RUFF_NO_CACHE=true` and private, disposable `MYPY_C
 | `PI_MODEL_ROUTING`, `PI_MODEL_CATALOG` | resolver, doctor, picker | Explicit `model-routing.jsonc` and `models.json` paths |
 | `PI_HOST_SERVICES` | extension, doctor | Explicit `host-services.jsonc` path; default `<agent dir>/host-services.jsonc` (see **Host services**) |
 | `DELEGATE_GRAPH_DB` | extension, settlement | Graph database path; default `~/.local/share/delegate-graph/delegate-graph.db`. Tests and the measurement driver point it at a temporary file |
-| `PI_CLAUDE_OAUTH_TOKEN_FILE` | legacy matrix only | Ignored for VM dispatch; use Pi OAuth |
+| `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_CODEX`, `PI_WAVE_MATRIX_CLAUDE` | VM matrix | Exact provider/model IDs, with Pi-managed OAuth for Claude |
 | `CODEX_HOME` | launcher, doctor | Codex credential and configuration home; default `~/.codex` |
 | `HERDR_ENV`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID` | extension, launcher | Set by Herdr in a workspace shell; complete identity selects the Herdr transport under `auto` |
 | `PI_DELEGATE_WAIT_TIMEOUT_MS` | launcher | Bound on waiting for a worker to settle; default `3600000` |
@@ -433,6 +445,8 @@ A settled `source_search` attempt is an **operational candidate**: the worker's 
 Call `init`, then repeat `next -> dispatch -> [integrate] -> decide | retry` (`integrate` only for a candidate with staged changes) until the run is terminal or parked. Collection is not a step you call: the owning supervisor's extension captures the worker and delivers its outcome into that session, so a driver waits for the delivery instead of polling, and `collect` is the recovery path when the delivery reports a capture that failed.
 
 ## Worker lifecycle
+
+Cancellation during startup allows up to ten seconds for ACPX to accept the request if it explicitly reports nothing to cancel. A matching cancellation stops the private prompt process group, including an active provider call. Wave still requires structured cancellation, session closure and a final no-session check. An unconfirmed stop is reported as a failure, not a successful cancellation.
 
 ### One attempt, end to end
 
@@ -678,7 +692,77 @@ Once an attempt is captured, the supervisor is woken with a `pi.sendUserMessage`
 
 A collection that throws is retried, bounded by five attempts and `PI_AUTO_COLLECT_DEADLINE_MS` measured from the first completion signal, because a result file the launcher's own settlement evidence has not caught up with is a retry and not an error. Past either bound the collector gives up and says so: it records a collection failure with a diagnostic under `<graph home>/failures/<runId>/` naming the attempt, the last error and the recovery action, and the supervisor is told. The attempt itself is not settled and its run directory is kept, because the worker's result may still be on disk: `op=collect` on that operation captures it by hand, with no automatic bound. If that cannot capture it either, `op=collect` settles the attempt failed and `op=retry` replaces it. `op=status` shows such an attempt as `collect=<n> failed, op=collect to recover`. A failure is never reported as an empty success. A live but silent worker is untouched: an unreadable process table leaves it `unknown` rather than orphaned.
 
+### Experimental offline image preparation
+
+On Darwin arm64 with a clonefile-capable filesystem, run from the package directory with the pinned kernel, root archive, Linux Node, npm archive and pip wheel in the image directory. The Python/Node profile is opt-in. The graph database and image directory must share a volume for manifest leases.
+
+```sh
+python3 -IB lib/vm/prepared.py
+# Save the printed manifest digest independently. To verify and boot that same generation:
+python3 -IB lib/vm/prepared.py --reuse "$TRUSTED_DIGEST"
+# Set in the supervisor environment before initializing a new run:
+export PI_WAVE_VM_GENERATION="$TRUSTED_DIGEST"
+```
+
+#### Common core and optional toolchain profiles
+
+Prepare the bare core above first. Place independently approved, offline ZIPs under `profiles/<sha256>.zip` inside the image directory. Supply their expected SHA-256 values independently, not from a cache directory listing. Compose a complete profile set from a **bare** core; use the returned generation digest for new runs. Repeated `--profile` arguments can be given in any order.
+
+```sh
+python3 -IB lib/vm/prepared.py --compose "$CORE" --profile "$WEB" --profile "$OTHER"
+```
+
+From the source checkout, use these optional builders with the indicated upstream distributions. Both verify pinned SHA-256 values before unpacking. Set `PI_WAVE_VM_IMAGES` explicitly to the absolute image directory for these examples. Each prints the profile digest; compare it to the expected value below before composing. Existing archives are not overwritten.
+
+```sh
+python3 -IB test/support/vm/go_profile.py go1.27.5.linux-arm64.tar.gz "$PI_WAVE_VM_IMAGES/profiles"
+# ab98bf8283e102402df7a960f704ba862062331a08445da2608e97edd3ffbebe
+python3 -IB test/support/vm/uv_profile.py uv-0.13.15-py3-none-manylinux_2_28_aarch64.whl "$PI_WAVE_VM_IMAGES/profiles"
+# 06dbfa1b8690fdfe480c00e84abdd3f61c988c39e5ce461e91ad22cf225811da
+```
+
+For additional profiles, create a private source directory and run the builder from the source checkout. `--fetch` downloads missing pinned archives during preparation only; omit it for already populated offline sources. `language-sources.json` and `general-sources.json` beside the builder record upstream URLs and SHA-256 values. Compare the printed **profile** digest before composing. Use the resulting **generation** digest for selection. Build each large stack from the bare core, not from another stack.
+
+```sh
+python3 -IB test/support/vm/language_profiles.py general "$SOURCE_DIR" "$PI_WAVE_VM_IMAGES/profiles" --fetch
+```
+
+| Profile | Guest smoke coverage | Verified profile SHA-256 |
+| --- | --- | --- |
+| `general` | Git hash, Bash, local curl, jq, ripgrep | `2ea605cd1e9986df4cd1c47d2ed47b3d7586b9b94036e48ef28e0926b74f8a02` |
+| `native` | GCC, G++, Clang, Clang++, Make and CMake | `698f5f1c0f89b1d6b53bcc3baa6772340e79e4f5a28f59f63833ac56b7fb2fa9` |
+| `jvm` | Java and Kotlin compilation and execution, Maven and Gradle versions | `a3ddfe40f694d57c3e59802b478f7edd6131c42cb8c9fe7854ee3f9cf55f9dbe` |
+| `node-tools` | nvm selection of bundled Node, pnpm version and tsx execution | `478a94da69c4a9e4ef3be7cb04c03eb5849dcf2a8768541019a07c340b329101` |
+| `rust` | Cargo offline build, test and run | `40188eacba6ec0cbe8e080c87380cbb449a7fb36c858c60684904835552f8899` |
+
+These are offline tool checks, not project dependency installations. The `nvm` command selects the bundled version in its own shell; it does not change a parent process. The general pack is for local commands, not Git remote helpers.
+
+The Go wrapper sets `GOTOOLCHAIN=local`, `GOPROXY=off` and `CGO_ENABLED=0`. Its smoke test checks the version and builds, runs and tests a dependency-free module. The uv pack checks its version and creates an offline environment using the core interpreter. Put executables and virtual environments in `/scratch` inside the guest, not in the audited workspace.
+
+Each ZIP contains regular files only, no directory entries or links. Include `profile.json` (for example `{"name":"typescript","version":"5.9.3"}`), `smoke.py` and the tools. Use distinct lowercase profile names and unique `bin/<command>` entries. Commands are executable under `/opt/wave/bin`, after core commands on PATH; other files are under `/opt/wave/<name>/`. Use Linux ARM64 executables compatible with the guest libraries or scripts with a guest interpreter. No host installer runs. Preparation admits up to eight profiles with a combined 512 MiB expanded size and 16,384 files. These are limits, not guarantees that a compiler fits in guest memory.
+
+Before publication and on `--reuse`, Wave runs the core smoke check and then each profile's Python smoke script as an unprivileged user in a separate offline VM. Scripts must return zero, verify versions and exercise actual commands. The check is only as good as the supplied test. The source checkout includes an offline example: `python3 -IB test/support/vm/typescript_profile.py typescript-5.9.3.tgz "$PI_WAVE_VM_IMAGES/profiles"` (set the absolute image directory explicitly for this example). It verifies the tarball, then builds a pack whose smoke script compiles and runs a TypeScript program. No SDKs are bundled with Wave. Reprepare older experimental generations after this format change. Reap abandoned marked clones on the next allocation or with `python3 -IB lib/vm/prepared.py --reap`. A live allocator or launcher holds a shared lock. The sweep skips locked, unmarked and unfamiliar layouts and never releases graph pins. It does not clean abandoned build staging or old-format allocations.
+
+A fresh build stages a task-free archive under `generations/` and publishes it only after an offline guest check. Use `--reuse` to avoid rebuilding; never take a digest from an untrusted cache listing. A changed package, host or artifact requires explicit preparation. Each allocation verifies private clones before appending its own bootstrap. No shared writable guest or warm pool.
+
+#### Automatic selection from approved generations
+
+Instead of pinning one image globally, set `PI_WAVE_VM_GENERATIONS` to a JSON array. For example, with independently verified core and TypeScript generation digests in `CORE` and `WEB`:
+
+```sh
+unset PI_WAVE_VM_GENERATION
+export PI_WAVE_VM_GENERATIONS="$(printf '[{"markers":[],"pin":"%s"},{"markers":["tsconfig.json"],"pin":"%s"}]' "$CORE" "$WEB")"
+```
+
+Wave compares the set of configured marker names found as regular files anywhere in Git HEAD. It ignores uncommitted changes. A repository with multiple configured markers needs a rule containing that exact combination. Only names mentioned in the configuration participate. The empty set covers no matches, home, operations and absent workspaces. No exact rule or duplicate rules block initialization. An explicit `PI_WAVE_VM_GENERATION` overrides automatic selection. Neither mode downloads or composes an image at dispatch.
+
+New runs pin the selected digest and image directory. Retries and resumed runs ignore later selections. Switch to an earlier compatible digest for new runs or unset both selection variables to return new runs to ordinary preparation. Missing or incompatible pinned images block dispatch. Keep old images until their runs are pruned. `python3 -IB lib/vm/prepared.py --retire "$OLD_DIGEST"` refuses a leased manifest. Do not remove lease files manually.
+
 ### Restricted VM dispatch
+
+New repository builds pin HEAD at initialization and use one detached Git worktree under `<graph home>/build-worktrees/<runId>` outside the repository. `op=integrate` on an implementation places changes there, not in your checkout. Workers still run in independent VMs; read-only successors see accepted journaled postimages. Attach a local test by name at initialization. Independent review, research, home, operations and existing runs retain their own placement rules.
+
+After an accepted audit PASS, the supervisor publishes the combined accepted files to the original checkout through the integration journal. This leaves uncommitted changes, not a branch or merge. Check `publication` in the decision response or `/graph status`: terminal graph status alone is not proof of placement. Local changes under owned roots, unmerged entries and a changed HEAD can block publication. Preserve your edits; Wave never auto-stashes. Once safe, retry `op=integrate` with the run ID and the successful **audit** operation ID, without a decision. A replay does not reapply completed edits. Pending publication survives prune; successful publication removes the temporary worktree. Pruning discarded runs cleans up their private worktrees. A passing guest check does not verify unrelated local edits.
 
 Wave offers Claude Code, Codex and catalog OpenAI Chat Completions models native proposal tools. Other Pi CLI workers use a single JSON object with `name` and `arguments` instead. Both paths use the same strict TypeBox schemas. The broker advertises only available actions (`read_files`, `run_check`, `call_service`) and one final tool (`submit_plan`, `submit_changes`, `submit_review` or `submit_answer`). Only snapshot reads can batch. Each requested slice counts toward the eight-read limit. Repeating a path and offset reuses the supplied slice and prompts the model to use it; distinct offsets may overlap. At the limit Wave stops offering reads but still accepts a final submission. Plans retain structured slices; Wave appends the validated verdict to review findings. The broker independently enforces VM permissions and budgets. No host tool is executed by the provider. Markdown and `WAVE_FINAL` are not protocols. Malformed proposals can trigger **one additional model request** per loop within the same deadline, without replaying completed actions. The correction includes a fixed hint and the current tool definitions, never the rejected reply. `VM provider invalid proposal (syntax then schema-policy)` means malformed JSON followed by a schema or policy rejection; successful actions may separate the failures. Other categories are `duplicate-key`, `envelope`, `blocks`, `argument-integrity`, `stop` and `validator-failure`. Incomplete turns and validator faults stop immediately. Older `object then object` reports describe response shapes only.
 
@@ -788,25 +872,26 @@ Generic and quota-shaped 429s are both recoverable and stay distinct in diagnost
 
 ### Host audit
 
-Run the deterministic audit outside AgentFS before a final review:
+The release audit includes paid provider calls. Configure the routes below and obtain explicit authorization before running from the repository root:
 
 ```bash
-node --experimental-strip-types scripts/production-audit.ts
+node --experimental-strip-types extensions/pi-agent-wave/scripts/production-audit.ts --execute
 ```
 
 It writes `agent-output/production-acpx-worker-backend/final-audit.json` with direct argv records, expected and observed counts, source and artifact hashes, cleanup inventory, and secret-scan results; unexpected counts or stale source bindings fail closed. A reviewer consumes this bundle through ACPX `--no-terminal`, so nested AgentFS, package-manager, build, test, and Git-write commands are unavailable; embed the required source and evidence text in the task.
 
 ### Live ACPX matrix
 
-`test/acpx-real-matrix.test.ts` drives live sessions against Pi, Codex, and Claude and skips unless configured. `npm run test:acpx` refuses rather than reporting skips as passes:
+Set `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_CODEX` and `PI_WAVE_MATRIX_CLAUDE` to exact `provider/model` IDs for the corresponding adapters. Use the same credentials and VM images as ordinary dispatch. No raw Claude token file or model fallback. From the source checkout:
 
 ```bash
 cd extensions/pi-agent-wave
-PI_CLAUDE_OAUTH_TOKEN_FILE=~/.config/pi/acpx-claude-token.txt npm run test:acpx
-npm run test:acpx -- --dry-run
+npm run test:acpx -- --dry-run    # plan only, no credential probes
+npm run test:acpx -- --preflight  # local prerequisites, no dispatch
+npm run test:acpx -- --execute    # paid; explicit authorization only
 ```
 
-`RUN_REAL_ACPX_MATRIX=1` is set by the script; set it yourself only when calling `node --test` directly. `PI_CLAUDE_OAUTH_TOKEN_FILE` must name an existing mode-600 raw token file. `MATRIX_EVIDENCE_DIR` defaults to `agent-output/production-acpx-worker-backend/final-matrix`. Use `node --test`, never `bun test`, because the matrix imports `node:sqlite`. The run spends provider credits and is bounded by a fifteen-minute timeout. `test/` is not in the published package.
+All routes must pass local checks before any worker starts. Each adapter cancels a real headless worker, reopens its temporary graph to verify cancellation, then completes a fresh research graph. Retries, fallback, missing candidates or cleanup failures fail the gate. The audit uses only the current invocation’s private reports under `agent-output/production-acpx-worker-backend/vm-matrix-*`. Ordinary test discovery never launches the matrix. `test/` is not in the published package.
 
 ### Matched live measurement
 

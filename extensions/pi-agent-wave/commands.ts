@@ -1,3 +1,4 @@
+import { activeProgress, renderProgress } from './lib/vm-progress.ts';
 import { createHash } from "node:crypto";
 import type { GraphStore } from "./store.ts";
 import { modelPolicyLabel } from "./herdr.ts";
@@ -86,6 +87,11 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		`run ${runId} | graph=${state.graph} | node=${state.currentNode} | status=${state.status} | round=${state.round} | fix=${state.fixIteration} | policy=${policy} | digest=${frozen.digest}${workspace ? ` | workspace=home:${workspace}` : ""}`,
 		"agent | node | transport | policy | tier | model | attempt | status | current task | last activity",
 	];
+	const publication = state.status === 'terminal' && state.graph === 'build' ? store.buildPublication(runId) : null;
+	if (publication) {
+		const retry = ['applied', 'no-changes'].includes(publication.state) ? '' : ` | retry op=integrate runId=${runId} operationId=${publication.operationId}`;
+		lines.splice(1, 0, `checkout publication=${publication.state}${retry}`);
+	}
 	const review = store.reviewStatus(runId);
 	if (review) lines.splice(1, 0, `independent review ${review.revision} | ${review.current ? "current" : "historical, not approval"} | verdict=${review.verdict ?? "pending"}${review.blocker ? ` | ${review.blocker}` : ""}`);
 	{
@@ -97,6 +103,10 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 			}
 			if (attempt) {
 				const collection = store.collectionState(attempt.attemptKey);
+				const worker = agents.find(agent => agent.id === attempt.agentId);
+				if (worker?.run_directory && attempt.processState === 'running' && !collection.failedAt) {
+					lines.push(`${operation.id} | ${renderProgress(activeProgress(worker, attempt))}`);
+				}
 				lines.push(`${operation.id} | process=${attempt.processState} | acceptance=${attempt.acceptance} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts}${collection.failedAt && !attempt.outcome ? " failed, op=collect to recover" : ""} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision ? `${attempt.decision.decision}: ${attempt.decision.reason}` : "-"}`);
 			}
 		}

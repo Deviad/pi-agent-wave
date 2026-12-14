@@ -1,6 +1,6 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -172,14 +172,19 @@ describe("dispatch requires owned paths inside the working directory", () => {
 	test("contained owned paths, relative or absolute, still reach the launcher", async () => {
 		const workspace = gitWorkspace("owned-contained-");
 		const saved = { agentDir: process.env.PI_CODING_AGENT_DIR, db: process.env.DELEGATE_GRAPH_DB };
-		for (const owned of [["src/a.ts"], [join(workspace, "src", "a.ts")], ["src/a.ts", join(workspace, "src", "b.ts")]]) {
+		const alias = join(dirname(workspace), 'alias');
+		symlinkSync(workspace, alias, 'dir');
+		for (const owned of [["src/a.ts"], [join(alias, 'src', 'a.ts')], [join(workspace, "src", "a.ts")], ["src/a.ts", join(workspace, "src", "b.ts")]]) {
 			const dir = mkdtempSync(join(tmpdir(), "owned-contained-home-"));
 			dirs.push(dir);
 			try {
 				const invocations: { command: string; args: string[] }[] = [];
 				const { result } = await dispatchWith(owned, workspace, invocations, dir);
 				assert.equal(result.blocked, "preflight", `expected the credential preflight, not the precondition, for ${JSON.stringify(owned)}: ${JSON.stringify(result)}`);
-				assert.ok(invocations.some((call) => call.args.includes("start")), "the launcher must be invoked");
+				const start = invocations.find(call => call.args.includes('start'));
+				assert.ok(start, 'the launcher must be invoked');
+				assert.deepEqual(JSON.parse(start.args[start.args.indexOf('--owned-paths-json') + 1]!),
+					['src/a.ts', 'src/b.ts'].slice(0, owned.length));
 			} finally {
 				Object.assign(process.env, { PI_CODING_AGENT_DIR: saved.agentDir, DELEGATE_GRAPH_DB: saved.db });
 			}

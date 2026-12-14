@@ -104,7 +104,7 @@ describe("candidate-less failure bundle, live", () => {
 
 	test("a post-settlement failure preserves the candidate-less reason and capture evidence", () => {
 		const report = exercise(["--with-post-settlement-failure"]);
-		assert.ok(report.postSettlementFailures.length > 0, "the unpatched settle steps report their failures");
+		assert.match(JSON.stringify(report.postSettlementFailures), /fixture close failure/);
 		assert.equal(report.bundleReason, "attempt settled without a candidate");
 		assert.equal(report.bundleCaptureStatus, "empty", "and the candidate-less evidence is still inside it");
 		assert.equal(report.bundleRecentEventCount, 20, "with the worker's recent events intact");

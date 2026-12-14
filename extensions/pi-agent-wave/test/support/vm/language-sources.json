@@ -1,0 +1,442 @@
+{
+  "annotations.jar": [
+    "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar"
+  ],
+  "binutils-aarch64-linux-gnu.deb": [
+    "fa154fed9b3bb5e11c4c152c3faaa5b56dce9ea39fed68156c3d656c97b4a11e",
+    "https://deb.debian.org/debian/pool/main/b/binutils/binutils-aarch64-linux-gnu_2.40-2_arm64.deb"
+  ],
+  "cargo.deb": [
+    "c3045eee7c172f0e4b5409f1b42523cbe90d90b8adfde473240572cd3dfc38d3",
+    "https://deb.debian.org/debian/pool/main/c/cargo/cargo_0.66.0+ds1-1_arm64.deb"
+  ],
+  "clang-14.deb": [
+    "775189163aa9c75316533e32ff998cf590bd2dd5e95c0e0325300afe44bd1e3a",
+    "https://deb.debian.org/debian/pool/main/l/llvm-toolchain-14/clang-14_14.0.6-12_arm64.deb"
+  ],
+  "cmake-data.deb": [
+    "8371f9694da94fd551a3ea653e2e25d99747471ca0b48cc029bf5c792ea590a3",
+    "https://deb.debian.org/debian/pool/main/c/cmake/cmake-data_3.25.1-1_all.deb"
+  ],
+  "cmake.deb": [
+    "457c1e246b50bbfc2cd6f0f0d1da09889c8bc24677b9acb8946c4c778eaa74e5",
+    "https://deb.debian.org/debian/pool/main/c/cmake/cmake_3.25.1-1_arm64.deb"
+  ],
+  "coreutils.deb": [
+    "ec8f090a14c684879dce251254d8d9ed0876d4480f750d5807ef04e5435e1c4d",
+    "https://deb.debian.org/debian/pool/main/c/coreutils/coreutils_9.1-1_arm64.deb"
+  ],
+  "cpp-12.deb": [
+    "f95ae5b0f967bf9de96c952e12b865b133756f3f07f904a64a1fec5fcf3d20e7",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/cpp-12_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "esbuild.tgz": [
+    "227584145829e5c4782734b3fb7b91b49c6aa12876d6cf070e6a3d9d4de543f9",
+    "https://registry.npmjs.org/esbuild/-/esbuild-0.25.12.tgz"
+  ],
+  "g++-12.deb": [
+    "cb6c11930cf7ad0e9baa5561b1f5fd033bed829e4acfc4472335bef99ca4cd71",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/g++-12_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "gawk.deb": [
+    "38f1cfc73847954dd2a0a94e414472a0d6ea0d1bb0c399d1f6e1948e15ff5880",
+    "https://deb.debian.org/debian/pool/main/g/gawk/gawk_5.2.1-2_arm64.deb"
+  ],
+  "gcc-12.deb": [
+    "d4f6bc31cefeb188eddc7e0f738f51c12f863cd03502935c388a9f305f558996",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/gcc-12_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "get-tsconfig.tgz": [
+    "37433ef4c3cb1776e9092b45336ee978f97561c3d6856fc71c48fd62046c3851",
+    "https://registry.npmjs.org/get-tsconfig/-/get-tsconfig-4.14.7.tgz"
+  ],
+  "gradle.zip": [
+    "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531",
+    "https://downloads.gradle.org/distributions/gradle-8.14.3-bin.zip"
+  ],
+  "grep.deb": [
+    "2caf08393ef6ea18a52e7e4609a7bd13811ff53733b4e45d2c7b0957e8d592cf",
+    "https://deb.debian.org/debian/pool/main/g/grep/grep_3.8-5_arm64.deb"
+  ],
+  "kotlin-compiler.jar": [
+    "b32dc66a870bbb682c712b062b7020c22cb8ed6c17412051602c114d5615a529",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-compiler/2.1.21/kotlin-compiler-2.1.21.jar"
+  ],
+  "kotlin-reflect.jar": [
+    "3277ac102ae17aad10a55abec75ff5696c8d109790396434b496e75087854203",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-reflect/1.6.10/kotlin-reflect-1.6.10.jar"
+  ],
+  "kotlin-script-runtime.jar": [
+    "d8221f445854f30ac92c248d543609e0ecb5d85bb5ba34c043684b013cb5b897",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-script-runtime/2.1.21/kotlin-script-runtime-2.1.21.jar"
+  ],
+  "kotlin-stdlib-jdk7.jar": [
+    "966846172e1052cb5b34d7b34647a64799b33f6da816509f7825c56f55895234",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk7/2.1.21/kotlin-stdlib-jdk7-2.1.21.jar"
+  ],
+  "kotlin-stdlib-jdk8.jar": [
+    "87b4f956de27401446227e474ac7a31acff0d0a8087160c54288c1e6f46a67e6",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/2.1.21/kotlin-stdlib-jdk8-2.1.21.jar"
+  ],
+  "kotlin-stdlib.jar": [
+    "263bdc679e1f62012db7b091796279b6d71cf36f4797a98ff1ace05835f201c8",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.1.21/kotlin-stdlib-2.1.21.jar"
+  ],
+  "kotlinx-coroutines-core-jvm.jar": [
+    "9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.8.0/kotlinx-coroutines-core-jvm-1.8.0.jar"
+  ],
+  "libacl1.deb": [
+    "2b0eef11a2e271e7355adaf1f6cbf8d2e83835ae1b6cf15165d59b8289c08342",
+    "https://deb.debian.org/debian/pool/main/a/acl/libacl1_2.3.1-3_arm64.deb"
+  ],
+  "libarchive13.deb": [
+    "04fa92e0fac6c44d41259802692d1ca065b65fb7909b9419a2f0e496de442fdb",
+    "https://deb.debian.org/debian/pool/main/liba/libarchive/libarchive13_3.6.2-1+deb12u4_arm64.deb"
+  ],
+  "libasan8.deb": [
+    "e458ed0f5a845d0f247de5985aa2478e78619e3bf054de7a2a02ec5e200e34f4",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libasan8_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libatomic1.deb": [
+    "1693aa13ce2b30d061a519fc28b77b9bab8c8e45804ced5969d99821e1bc2159",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libatomic1_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libbinutils.deb": [
+    "1987db5a2ca550be3153dce8b23d6b2e038079c4de0b26b349e5b742e293ad23",
+    "https://deb.debian.org/debian/pool/main/b/binutils/libbinutils_2.40-2_arm64.deb"
+  ],
+  "libbrotli1.deb": [
+    "3137de7f71952e710ee9f0df05026b3c6f463be9369a502d57c7696732f1ed22",
+    "https://deb.debian.org/debian/pool/main/b/brotli/libbrotli1_1.0.9-2+b6_arm64.deb"
+  ],
+  "libbsd0.deb": [
+    "ef00f132ddd268ee67d756998723ee18543db27ab34930c0a9f1cff75cf55382",
+    "https://deb.debian.org/debian/pool/main/libb/libbsd/libbsd0_0.11.7-2_arm64.deb"
+  ],
+  "libc6-dev.deb": [
+    "8bc395bf2ee9939f1a6ae395f974cffdcf541d98f99adfe89ce7e4bef36d159e",
+    "https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.36-9+deb12u14_arm64.deb"
+  ],
+  "libc6.deb": [
+    "01f4330719fd4f65580e16ea5a0527f372fca750e8f588d26deaf09f2d3b1cf4",
+    "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.36-9+deb12u14_arm64.deb"
+  ],
+  "libclang-common-14-dev.deb": [
+    "838781bfc798bcbdca68516db6546cf83677078efa57851bb957c19e265de7c6",
+    "https://deb.debian.org/debian/pool/main/l/llvm-toolchain-14/libclang-common-14-dev_14.0.6-12_all.deb"
+  ],
+  "libclang-cpp14.deb": [
+    "dc983fc6aa0c1f7ef3f51aa3a2734ea6285ad5e7a283fe32d3239c85f718872d",
+    "https://deb.debian.org/debian/pool/main/l/llvm-toolchain-14/libclang-cpp14_14.0.6-12_arm64.deb"
+  ],
+  "libcom-err2.deb": [
+    "36c15f933a965b50f4c9558d792d9556934c84e532703935d8ae7e69dd3fa863",
+    "https://deb.debian.org/debian/pool/main/e/e2fsprogs/libcom-err2_1.47.0-2+b2_arm64.deb"
+  ],
+  "libctf-nobfd0.deb": [
+    "27a232cba9b33bd8495e7ccc8ffbe24c729574a8073df0851decba037fb12a63",
+    "https://deb.debian.org/debian/pool/main/b/binutils/libctf-nobfd0_2.40-2_arm64.deb"
+  ],
+  "libctf0.deb": [
+    "539036b9ecf8af5e803962ffcf0639332dcb3a027a7ab10b174f8f92272f5b21",
+    "https://deb.debian.org/debian/pool/main/b/binutils/libctf0_2.40-2_arm64.deb"
+  ],
+  "libcurl3-gnutls.deb": [
+    "053f0518249c0be7f476b73b28d9c9922ea5597d744e86736f89ced17e4a1ec1",
+    "https://deb.debian.org/debian/pool/main/c/curl/libcurl3-gnutls_7.88.1-10+deb12u15_arm64.deb"
+  ],
+  "libcurl4.deb": [
+    "e54bdd269c960b643ded903c3dbde36fe5d4d5f5b6389b47a0344d4a711cf70a",
+    "https://deb.debian.org/debian/pool/main/c/curl/libcurl4_7.88.1-10+deb12u15_arm64.deb"
+  ],
+  "libedit2.deb": [
+    "6ca1e355586ebfcfe8122b4d317fcaad4a9a10ca455c6a9bbd36f55bf4be85d3",
+    "https://deb.debian.org/debian/pool/main/libe/libedit/libedit2_3.1-20221030-2_arm64.deb"
+  ],
+  "libffi8.deb": [
+    "80b5c36177dc0e29d531c7eddbed3cc7355cb490e49f8cfa5959572d161f27b3",
+    "https://deb.debian.org/debian/pool/main/libf/libffi/libffi8_3.4.4-1_arm64.deb"
+  ],
+  "libgcc-12-dev.deb": [
+    "c83d28b7c3397c25f15ae17783fce78716a3d7cd415940940cc2af8dc4db8d6d",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libgcc-12-dev_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libgcc-s1.deb": [
+    "576926b283613db80168ddf76380a3bd877602778cf0d226caa7bfbfa71eacf3",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libgit2-1.5.deb": [
+    "6b3636af042994d387355d0b1adec6b9da5d3309a0cae7223d723c796ced6978",
+    "https://deb.debian.org/debian/pool/main/libg/libgit2/libgit2-1.5_1.5.1+ds-1+deb12u1_arm64.deb"
+  ],
+  "libgmp10.deb": [
+    "9906387c1dd806518c915bd8616d072c741061d7fa26b222e52763456060b31a",
+    "https://deb.debian.org/debian/pool/main/g/gmp/libgmp10_6.2.1+dfsg1-1.1_arm64.deb"
+  ],
+  "libgnutls30.deb": [
+    "84f7f70084c9179d6670f4a6ebdf32adc36c6e4741a3a118104377e18cfa977f",
+    "https://deb.debian.org/debian/pool/main/g/gnutls28/libgnutls30_3.7.9-2+deb12u7_arm64.deb"
+  ],
+  "libgomp1.deb": [
+    "a48b70dd1a95585466b40bd94564bce56ebcb2566e49ccdb6441e996aaab2098",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libgomp1_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libgssapi-krb5-2.deb": [
+    "a00678963f692a929312968f19b77a61a8fc0011690d7dc909a8a2c4810fc7b3",
+    "https://deb.debian.org/debian/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-2+deb12u5_arm64.deb"
+  ],
+  "libhogweed6.deb": [
+    "e653a1a7e5a44be0f7b6443dc6ac865d2504e49149660fc253655245965e157f",
+    "https://deb.debian.org/debian/pool/main/n/nettle/libhogweed6_3.8.1-2_arm64.deb"
+  ],
+  "libhttp-parser2.9.deb": [
+    "e183efe6e70dea8c0401a88550c7e6efebeca3d4cac9e61c6f2a6b2363313d45",
+    "https://deb.debian.org/debian/pool/main/h/http-parser/libhttp-parser2.9_2.9.4-5_arm64.deb"
+  ],
+  "libhwasan0.deb": [
+    "48085824a1a42c0a85bbe37381b49eeee3e43305827ac193e184d0d9a5306481",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libhwasan0_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libicu72.deb": [
+    "4f5d892fd81110435e45ed0a5f1b12899d7ff989d51db283cbc043f5631646d8",
+    "https://deb.debian.org/debian/pool/main/i/icu/libicu72_72.1-3+deb12u1_arm64.deb"
+  ],
+  "libidn2-0.deb": [
+    "12a3efc056671bf1c1bed4c3444c2559c8d5e0c158a13316fc728f263b83ddc4",
+    "https://deb.debian.org/debian/pool/main/libi/libidn2/libidn2-0_2.3.3-1+b1_arm64.deb"
+  ],
+  "libisl23.deb": [
+    "e7232e299714254a9473d7eacdf6879eedf02b950c87da145f5d605800710c6c",
+    "https://deb.debian.org/debian/pool/main/i/isl/libisl23_0.25-1.1_arm64.deb"
+  ],
+  "libitm1.deb": [
+    "bec6094592fe01ac103ef45d7f16ffa3ada2e98e26769bd1ed43283703bb08bd",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libitm1_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libjansson4.deb": [
+    "49fda2bcfdf6b78098a5cdc9eaee23ef1f3b331559f02f1e32bc26f1fb6b4aec",
+    "https://deb.debian.org/debian/pool/main/j/jansson/libjansson4_2.14-2_arm64.deb"
+  ],
+  "libjsoncpp25.deb": [
+    "6d2f5cbc0b8ae2c263262fc1f3d891ebc46f9dcc73d0c4013eddb20e20079a91",
+    "https://deb.debian.org/debian/pool/main/libj/libjsoncpp/libjsoncpp25_1.9.5-4_arm64.deb"
+  ],
+  "libk5crypto3.deb": [
+    "8ae2c31cde0b3e6f80c573a495b0f90bf6d9efb4455d900728278bb54d9092e5",
+    "https://deb.debian.org/debian/pool/main/k/krb5/libk5crypto3_1.20.1-2+deb12u5_arm64.deb"
+  ],
+  "libkeyutils1.deb": [
+    "aac46cb6faec4e737502b3c2290b7b02f8ba04e8accd5af7fd07934df0c867b1",
+    "https://deb.debian.org/debian/pool/main/k/keyutils/libkeyutils1_1.6.3-2_arm64.deb"
+  ],
+  "libkrb5-3.deb": [
+    "c3c7227f5db903a7a8b8936d47d1d79643edcda36365c4c992e1a96bcc2d4c7e",
+    "https://deb.debian.org/debian/pool/main/k/krb5/libkrb5-3_1.20.1-2+deb12u5_arm64.deb"
+  ],
+  "libkrb5support0.deb": [
+    "3043fd4a54b945a1b503170749527f825dcfc7add2f8bf5abb4a329deeb48f4a",
+    "https://deb.debian.org/debian/pool/main/k/krb5/libkrb5support0_1.20.1-2+deb12u5_arm64.deb"
+  ],
+  "libldap-2.5-0.deb": [
+    "71e6ae4291a20db999c62cd0a4f30a92a799c46b99205d5e787d4acd7c343b91",
+    "https://deb.debian.org/debian/pool/main/o/openldap/libldap-2.5-0_2.5.13+dfsg-5_arm64.deb"
+  ],
+  "libllvm14.deb": [
+    "f22c3e843b12de66d642dceddc1db0de02934a4028dd60aecc4722f8bf04e6d6",
+    "https://deb.debian.org/debian/pool/main/l/llvm-toolchain-14/libllvm14_14.0.6-12_arm64.deb"
+  ],
+  "liblsan0.deb": [
+    "1422f9aafe1ef8adfe8568e34040409db374f06696990cd3a7a16de3f490dd58",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/liblsan0_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "liblz4-1.deb": [
+    "f061216ce11aabba8f032dfd6c75c181e782fef7493033b9621a8c3b2953b87e",
+    "https://deb.debian.org/debian/pool/main/l/lz4/liblz4-1_1.9.4-1_arm64.deb"
+  ],
+  "liblzma5.deb": [
+    "647ce9d81e41c30071ce6ac0d3324579216a33aaa1d28971d6952315f6a95a75",
+    "https://deb.debian.org/debian/pool/main/x/xz-utils/liblzma5_5.4.1-1+deb12u1_arm64.deb"
+  ],
+  "libmbedcrypto7.deb": [
+    "018c421355f3fbbf11a5132a2d5e3b2c2f6b057ead517002da5547be2817a731",
+    "https://deb.debian.org/debian/pool/main/m/mbedtls/libmbedcrypto7_2.28.3-1_arm64.deb"
+  ],
+  "libmbedtls14.deb": [
+    "fa2022f6bcdc42cc5390bb61f7bcbd9a4c659bb6c67f0ca0d194f80caebb7f84",
+    "https://deb.debian.org/debian/pool/main/m/mbedtls/libmbedtls14_2.28.3-1_arm64.deb"
+  ],
+  "libmbedx509-1.deb": [
+    "6e89f2a261dfb9a99724bbbe5ae5246c265e39999bf965d9215865bd6965f5ad",
+    "https://deb.debian.org/debian/pool/main/m/mbedtls/libmbedx509-1_2.28.3-1_arm64.deb"
+  ],
+  "libmd0.deb": [
+    "99a8c7dd591fae9fb37d8bf8dfdffa850e207fa405b3198c5b24711a5f972381",
+    "https://deb.debian.org/debian/pool/main/libm/libmd/libmd0_1.0.4-2_arm64.deb"
+  ],
+  "libmpc3.deb": [
+    "19fd1712d02a9ee3eeff5b6678a8766a12f2858c3384258c7abc15edd891739f",
+    "https://deb.debian.org/debian/pool/main/m/mpclib3/libmpc3_1.3.1-1_arm64.deb"
+  ],
+  "libmpfr6.deb": [
+    "d818fbfb555561bff56694cc628dc9939f393a07026aefd237e9c818b9f2cb77",
+    "https://deb.debian.org/debian/pool/main/m/mpfr4/libmpfr6_4.2.0-1_arm64.deb"
+  ],
+  "libnettle8.deb": [
+    "c945ff210df69cf7b95e935b8fa936e81c1c1f475355e3d5db83510b174f0cd6",
+    "https://deb.debian.org/debian/pool/main/n/nettle/libnettle8_3.8.1-2_arm64.deb"
+  ],
+  "libnghttp2-14.deb": [
+    "7767833033739adb2e2e374f2c4b36134d9f36fcdfe8e2aab7029bf850146da9",
+    "https://deb.debian.org/debian/pool/main/n/nghttp2/libnghttp2-14_1.52.0-1+deb12u3_arm64.deb"
+  ],
+  "libp11-kit0.deb": [
+    "d1f1f55023e9fc085b9ebfc9c4113d2d2dab2dc6b81a337f274b75c95ad8dc0a",
+    "https://deb.debian.org/debian/pool/main/p/p11-kit/libp11-kit0_0.24.1-2_arm64.deb"
+  ],
+  "libpcre2-8-0.deb": [
+    "b2448d0a8a3db7fbeac231e7ef93811346c1fb5f96ccf6f631701d8a4eb39206",
+    "https://deb.debian.org/debian/pool/main/p/pcre2/libpcre2-8-0_10.42-1_arm64.deb"
+  ],
+  "libpsl5.deb": [
+    "90a68e4a6d9eb95abee32595762dbf67974f13c158e4ce4a05c7c2b54440db73",
+    "https://deb.debian.org/debian/pool/main/libp/libpsl/libpsl5_0.21.2-1_arm64.deb"
+  ],
+  "libreadline8.deb": [
+    "f3b162b7c1e05430607e792ebdbfc417cbd1f1d32cf83664133ae63d811a72d2",
+    "https://deb.debian.org/debian/pool/main/r/readline/libreadline8_8.2-1.3_arm64.deb"
+  ],
+  "librhash0.deb": [
+    "9ec3a2819dd2b66837b11bb961347aca9f5c7fc215e0709f78ec7e5da4748a53",
+    "https://deb.debian.org/debian/pool/main/r/rhash/librhash0_1.4.3-3_arm64.deb"
+  ],
+  "librtmp1.deb": [
+    "a3a1a6e4b02bcd3254e932b1972ed744082fd7dd5cc1545eec3dd3d539ce6c93",
+    "https://deb.debian.org/debian/pool/main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-2+b2_arm64.deb"
+  ],
+  "libsasl2-2.deb": [
+    "61dcbb6560e2eb20bff256f1b445ac9af13aa61c6a6ae115ad8cb96c9c50ea38",
+    "https://deb.debian.org/debian/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg-10_arm64.deb"
+  ],
+  "libselinux1.deb": [
+    "29201edf23ebae40844d6c289afdb9bba52f927d55096ed1b1cd37e040135edc",
+    "https://deb.debian.org/debian/pool/main/libs/libselinux/libselinux1_3.4-1+b6_arm64.deb"
+  ],
+  "libsigsegv2.deb": [
+    "455bace82a319cda15e6b1f1bdc0c1ae6e0749bff9a93e09055bc3fd168a2df5",
+    "https://deb.debian.org/debian/pool/main/libs/libsigsegv/libsigsegv2_2.14-1_arm64.deb"
+  ],
+  "libssh2-1.deb": [
+    "390538001122ff03bdabe3689f5b13dafbf2012dd55e3e1e26bd7a6109717250",
+    "https://deb.debian.org/debian/pool/main/libs/libssh2/libssh2-1_1.10.0-3+b1_arm64.deb"
+  ],
+  "libssl3.deb": [
+    "a256e03cc3abd7243ac5c6ee91a9deb56478221ef0d3c2b0748551e13140c0bf",
+    "https://deb.debian.org/debian/pool/main/o/openssl/libssl3_3.0.20-1~deb12u2_arm64.deb"
+  ],
+  "libstd-rust-1.63.deb": [
+    "4d65fdfe1bdb9680af08a73e7be90a92d395ed66081c9b2e5f43655b3f1fc7af",
+    "https://deb.debian.org/debian/pool/main/r/rustc/libstd-rust-1.63_1.63.0+dfsg1-2_arm64.deb"
+  ],
+  "libstd-rust-dev.deb": [
+    "7208129550b09ab775161a133a90baa56dd8daf86a4c466c2c0194d50281a713",
+    "https://deb.debian.org/debian/pool/main/r/rustc/libstd-rust-dev_1.63.0+dfsg1-2_arm64.deb"
+  ],
+  "libstdc++-12-dev.deb": [
+    "b74b18927037498c10c8c5dd7a0abe132b4d90188ca5d6e899a4f777c6d52a74",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libstdc++-12-dev_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libstdc++6.deb": [
+    "26e138c677a985775331373828a6c286c551ff397cb735d00e2383cb273d1cb2",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libstdc++6_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libtasn1-6.deb": [
+    "7e80513007e8a71b5e737d3307dedbb06712f9cfed05ec2fad6fc00de460cc5f",
+    "https://deb.debian.org/debian/pool/main/libt/libtasn1-6/libtasn1-6_4.19.0-2+deb12u1_arm64.deb"
+  ],
+  "libtinfo6.deb": [
+    "baef0f6776f84c7eed4f1146d6e5774689567dad43216894d41da02e6608e4b3",
+    "https://deb.debian.org/debian/pool/main/n/ncurses/libtinfo6_6.4-4_arm64.deb"
+  ],
+  "libtsan2.deb": [
+    "c805db45db024c7c38bdf5b2ab8fd126a6c5572893bd8a458c541a555dae3334",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libtsan2_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libubsan1.deb": [
+    "3c658e6b8091f133bac398a4629383d74bef230215224cd2add6dab38ca4e4d8",
+    "https://deb.debian.org/debian/pool/main/g/gcc-12/libubsan1_12.2.0-14+deb12u1_arm64.deb"
+  ],
+  "libunistring2.deb": [
+    "05b0b7700bfe269ff7af61f45e92055d7ef4c532c9584e4e2a352cf0bd4de5b1",
+    "https://deb.debian.org/debian/pool/main/libu/libunistring/libunistring2_1.0-2_arm64.deb"
+  ],
+  "libuv1.deb": [
+    "96022663d045c9599cf664b98db45e254b05b0661860ad89f1501b7dbf0da258",
+    "https://deb.debian.org/debian/pool/main/libu/libuv1/libuv1_1.44.2-1+deb12u1_arm64.deb"
+  ],
+  "libxml2.deb": [
+    "0bc00975e459387535a4bbabe98a398f0e77c9ab82474face18d01ae8ed0dae4",
+    "https://deb.debian.org/debian/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3~deb12u6_arm64.deb"
+  ],
+  "libz3-4.deb": [
+    "115080b0aee2d75f316da4be24c8a5e88ed7c362c7b4a4cd13f3af9b9da130f2",
+    "https://deb.debian.org/debian/pool/main/z/z3/libz3-4_4.8.12-3.1_arm64.deb"
+  ],
+  "libzstd1.deb": [
+    "95e173c9538f96ede4fc275ec7863f395a97dd0ea62454be9bc914efa1b9be93",
+    "https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5_arm64.deb"
+  ],
+  "linux-arm64.tgz": [
+    "d5e01d210e026823d559e2b82554cdcdab6fd87c4a57b519b392ef183c1f87fd",
+    "https://registry.npmjs.org/@esbuild/linux-arm64/-/linux-arm64-0.25.12.tgz"
+  ],
+  "linux-libc-dev.deb": [
+    "eeca5ec13bed7206f8171fab9a48e84119dcc20cc79557f104628447a524ad10",
+    "https://deb.debian.org/debian/pool/main/l/linux/linux-libc-dev_6.1.176-1_arm64.deb"
+  ],
+  "make.deb": [
+    "7ef5f5c0e3f909c811f941598107119af0a0554641b5cc590f584cea6a55d204",
+    "https://deb.debian.org/debian/pool/main/m/make-dfsg/make_4.3-4.1_arm64.deb"
+  ],
+  "maven.zip": [
+    "4ec3f26fb1a692473aea0235c300bd20f0f9fe741947c82c1234cefd76ac3a3c",
+    "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip"
+  ],
+  "nvm.sh": [
+    "390260ab9eb1da20e8bc0ebea2ee90f528d53e5e9f6e13b16717db4af454df9d",
+    "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/nvm.sh"
+  ],
+  "openjdk-17-jdk-headless.deb": [
+    "ba8e4b4011aaaca30d8794125bc214a79835e853008aeb1a4909a02e449e0c26",
+    "https://deb.debian.org/debian/pool/main/o/openjdk-17/openjdk-17-jdk-headless_17.0.19+10-1~deb12u2_arm64.deb"
+  ],
+  "openjdk-17-jre-headless.deb": [
+    "42df046d16195dab1256c708bca6a04a3f4e3c393d8dc07fda0b6d35c91bf3e3",
+    "https://deb.debian.org/debian/pool/main/o/openjdk-17/openjdk-17-jre-headless_17.0.19+10-1~deb12u2_arm64.deb"
+  ],
+  "pnpm.tgz": [
+    "797d0059bc5fc3356d79c681615a137c7b35e4efc03a4449a8a1abfcbcc4bdc7",
+    "https://registry.npmjs.org/pnpm/-/pnpm-10.18.3.tgz"
+  ],
+  "resolve-pkg-maps.tgz": [
+    "4a7cbdb7054b1dd6e466067129be9577b495ff69d02064913e1723405db0df76",
+    "https://registry.npmjs.org/resolve-pkg-maps/-/resolve-pkg-maps-1.0.0.tgz"
+  ],
+  "rustc.deb": [
+    "d537702bf01f7e725acac5d6f964ef2de61d5961e2b5932d18c60ca7f4077c09",
+    "https://deb.debian.org/debian/pool/main/r/rustc/rustc_1.63.0+dfsg1-2_arm64.deb"
+  ],
+  "sed.deb": [
+    "a0ba2ac0e2f4fe2bfe9d74793b66061dbdf3a89a007e85c5277d6232e087e4e4",
+    "https://deb.debian.org/debian/pool/main/s/sed/sed_4.9-1+deb12u1_arm64.deb"
+  ],
+  "trove4j.jar": [
+    "c5fd725bffab51846bf3c77db1383c60aaaebfe1b7fe2f00d23fe1b7df0a439d",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar"
+  ],
+  "tsx.tgz": [
+    "cb87e2c90d3099a1e810f4b6923f66081d5d1fffb0a2814993209128653d17b4",
+    "https://registry.npmjs.org/tsx/-/tsx-4.20.6.tgz"
+  ]
+}

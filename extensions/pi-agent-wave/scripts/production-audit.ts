@@ -1,5 +1,5 @@
 #!/usr/bin/env -S node --experimental-strip-types
-import { chmodSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -45,17 +45,15 @@ export interface AuditExpectations {
 }
 
 export const EXPECTED_AUDIT_SUMMARIES: AuditExpectations = Object.freeze({
-	"full-node": Object.freeze({ tests: 405, pass: 394, fail: 0, skipped: 11 }),
-	"bun-package": Object.freeze({ pass: 45, fail: 0 }),
-	pack: Object.freeze({ files: 69, externalArtifacts: 0 }),
-	publish: Object.freeze({ files: 69, externalArtifacts: 0 }),
+	"full-node": Object.freeze({ tests: 848, pass: 846, fail: 0, skipped: 2 }),
+	"bun-package": Object.freeze({ pass: 50, fail: 0 }),
+	pack: Object.freeze({ files: 128, externalArtifacts: 0 }),
+	publish: Object.freeze({ files: 128, externalArtifacts: 0 }),
 	"install-rehearsal": Object.freeze({ tests: 1, pass: 1, fail: 0, skipped: 0 }),
-	"real-lifecycle-matrix": Object.freeze({ tests: 3, pass: 3, fail: 0, skipped: 0 }),
-	"real-production-matrix": Object.freeze({ tests: 3, pass: 3, fail: 0, skipped: 0 }),
-	"real-headless-matrix": Object.freeze({ tests: 3, pass: 3, fail: 0, skipped: 0 }),
+	"vm-live-matrix": Object.freeze({ tests: 3, pass: 3, fail: 0, skipped: 0 }),
 });
 
-export const EXPECTED_AUDIT_COMMANDS = Object.freeze(["full-node", "bun-package", "typecheck", "pack", "publish", "install-rehearsal", "real-lifecycle-matrix", "real-production-matrix", "real-headless-matrix", "token-cleanup", "secret-scan", "cleanup-scan", "diff-check"] as const);
+export const EXPECTED_AUDIT_COMMANDS = Object.freeze(["full-node", "bun-package", "typecheck", "pack", "publish", "install-rehearsal", "vm-live-matrix", "secret-scan", "cleanup-scan", "diff-check"] as const);
 
 export type Runner = (command: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; encoding: "utf8"; timeout: number; shell: false }) => SpawnSyncReturns<string>;
 
@@ -72,7 +70,7 @@ function testSummary(output: string): Record<string, unknown> {
 }
 
 export function summarizeAuditOutput(name: string, output: string): Record<string, unknown> {
-	if (["full-node", "install-rehearsal", "real-lifecycle-matrix", "real-production-matrix", "real-headless-matrix"].includes(name)) return testSummary(output);
+	if (["full-node", "install-rehearsal"].includes(name)) return testSummary(output);
 	if (name === "bun-package") {
 		const pass = output.match(/(\d+) pass/)?.[1];
 		const fail = output.match(/(\d+) fail/)?.[1];
@@ -86,7 +84,7 @@ export function summarizeAuditOutput(name: string, output: string): Record<strin
 			return { files: files.length, externalArtifacts: files.filter((path: string) => /node_modules|\.db$|agent-output|test\/|__pycache__|\.pyc$/.test(path)).length };
 		} catch { return { parseError: true }; }
 	}
-	if (name === "secret-scan" || name === "cleanup-scan" || name === "token-cleanup") {
+	if (name === "secret-scan" || name === "cleanup-scan" || name === "vm-live-matrix") {
 		try { return JSON.parse(output); } catch { return { parseError: true }; }
 	}
 	return { bytes: Buffer.byteLength(output) };
@@ -101,10 +99,7 @@ export function auditCommands(root: string): AuditCommand[] {
 		{ name: "pack", executable: "npm", args: ["pack", "--dry-run", "--json", "--ignore-scripts"], cwd: packageRoot },
 		{ name: "publish", executable: "npm", args: ["publish", "--dry-run", "--json", "--ignore-scripts"], cwd: packageRoot },
 		{ name: "install-rehearsal", executable: "node", args: ["--experimental-strip-types", "--test", "extensions/pi-agent-wave/test/package-install-rehearsal.test.ts"], cwd: root },
-		{ name: "real-lifecycle-matrix", executable: "node", args: ["--experimental-strip-types", "--test", "extensions/pi-agent-wave/test/acpx-real-matrix.test.ts"], cwd: root },
-		{ name: "real-production-matrix", executable: "node", args: ["--experimental-strip-types", "--test", "extensions/pi-agent-wave/test/acpx-production-matrix.test.ts"], cwd: root },
-		{ name: "real-headless-matrix", executable: "node", args: ["--experimental-strip-types", "--test", "extensions/pi-agent-wave/test/acpx-headless-real-matrix.test.ts"], cwd: root },
-		{ name: "token-cleanup", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/scripts/production-token-cleanup.ts"], cwd: root },
+		{ name: "vm-live-matrix", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/test/support/acpx-matrix-gate.mjs", "--execute"], cwd: root },
 		{ name: "secret-scan", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/scripts/production-secret-scan.ts", "agent-output/production-acpx-worker-backend"], cwd: root },
 		{ name: "cleanup-scan", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/scripts/production-cleanup-scan.ts"], cwd: root },
 			{ name: "diff-check", executable: "git", args: ["diff", "--check"], cwd: root },
@@ -121,17 +116,11 @@ function runCommand(command: AuditCommand, runner: Runner): AuditCommandRecord {
 	const started = Date.now();
 	const startedAt = new Date(started).toISOString();
 	const environment: NodeJS.ProcessEnv = { ...process.env, npm_config_fund: "false", npm_config_audit: "false" };
-	if (!["real-lifecycle-matrix", "real-production-matrix", "real-headless-matrix", "token-cleanup", "cleanup-scan"].includes(command.name)) delete environment.PI_CLAUDE_OAUTH_TOKEN_FILE;
-	if (command.name === "real-lifecycle-matrix" || command.name === "real-production-matrix" || command.name === "real-headless-matrix") {
-		environment.RUN_REAL_ACPX_MATRIX = "1";
-		environment.RUN_REAL_ACPX_PRODUCTION_MATRIX = "1";
-		environment.RUN_REAL_ACPX_HEADLESS_MATRIX = "1";
-		environment.MATRIX_EVIDENCE_DIR = join(command.cwd, command.name === "real-headless-matrix" ? "agent-output/air-headless-orchestration/final-matrix" : "agent-output/production-acpx-worker-backend/final-matrix");
-	}
+	delete environment.PI_CLAUDE_OAUTH_TOKEN_FILE;
 	const result = runner(command.executable, args, { cwd: command.cwd, env: environment, encoding: "utf8", timeout: 900_000, shell: false });
 	const finished = Date.now();
 	const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-	const summarySource = ["pack", "publish", "token-cleanup", "secret-scan", "cleanup-scan"].includes(command.name) ? result.stdout ?? "" : output;
+	const summarySource = ["pack", "publish", "vm-live-matrix", "secret-scan", "cleanup-scan"].includes(command.name) ? result.stdout ?? "" : output;
 	return { ...command, args, exitCode: result.status ?? 128, startedAt, finishedAt: new Date(finished).toISOString(), durationMs: finished - started, environmentKeys: ["PATH", "npm_config_audit", "npm_config_fund"], artifactPaths: commandArtifacts(command.name), outputSha256: hash(output), summary: summarizeAuditOutput(command.name, summarySource) };
 }
 
@@ -141,8 +130,8 @@ function productionSourceFiles(root: string): string[] {
 		.filter((entry) => entry.isFile() && (/\.ts$/.test(entry.name) || entry.name === "package.json"))
 		.map((entry) => join(packageRoot, entry.name));
 	for (const directory of [join(packageRoot, "lib"), join(packageRoot, "scripts")]) {
-		for (const entry of readdirSync(directory, { withFileTypes: true })) {
-			if (entry.isFile() && /\.(?:ts|py|mjs|sh)$/.test(entry.name)) files.push(join(directory, entry.name));
+		for (const entry of readdirSync(directory, { withFileTypes: true, recursive: true })) {
+			if (entry.isFile() && /\.(?:ts|py|mjs|sh|swift|json)$/.test(entry.name)) files.push(join(entry.parentPath, entry.name));
 		}
 	}
 	return files.sort();
@@ -150,25 +139,24 @@ function productionSourceFiles(root: string): string[] {
 
 export function productionSourceDigest(root: string): string {
 	const digest = createHash("sha256");
-	for (const path of productionSourceFiles(root)) digest.update(path.slice(root.length + 1)).update("\0").update(readFileSync(path)).update("\0");
+	for (const path of productionSourceFiles(root)) digest.update(path.slice(resolve(root).length + 1)).update("\0").update(readFileSync(path)).update("\0");
 	return digest.digest("hex");
 }
 
-function artifacts(root: string, sourceSha256: string): ProductionAuditBundle["artifacts"] {
-	const relativePaths = [
-		...['real-matrix-status.json', 'real-matrix-report.json', 'real-matrix-pi-report.json', 'real-matrix-codex-report.json', 'real-matrix-claude-report.json', 'implementation-report.json', 'lifecycle-hardening-report.json', 'final-matrix/pi.json', 'final-matrix/codex.json', 'final-matrix/claude.json', 'final-matrix/pi-production.json', 'final-matrix/codex-production.json', 'final-matrix/claude-production.json'].map((name) => `agent-output/production-acpx-worker-backend/${name}`),
-		'agent-output/air-headless-orchestration/implementation-report.json',
-		'agent-output/air-headless-orchestration/final-matrix/pi-headless.json',
-		'agent-output/air-headless-orchestration/final-matrix/codex-headless.json',
-		'agent-output/air-headless-orchestration/final-matrix/claude-headless.json',
-	];
-	const sourceBound = new Set(relativePaths.filter((path) => /lifecycle-hardening-report|final-matrix\//.test(path)));
+function artifacts(root: string, sourceSha256: string, directory: unknown): ProductionAuditBundle["artifacts"] {
+	const parent = 'agent-output/production-acpx-worker-backend';
+	if (typeof directory !== 'string' || directory !== join(root, parent, basename(directory)) || !/^vm-matrix-[a-zA-Z0-9]{6}$/.test(basename(directory)) || !lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return [];
+	const relativePaths = ['pi', 'codex', 'claude'].map(adapter => join(parent, basename(directory), `${adapter}.json`));
+	if (!relativePaths.every(path => lstatSync(join(root, path), { throwIfNoEntry: false })?.isFile())) return [];
 	return relativePaths.map((relativePath) => {
 		const path = join(root, relativePath);
 		const value = readFileSync(path);
 		let productionSourceSha256: string | undefined;
-		try { productionSourceSha256 = JSON.parse(value.toString("utf8")).productionSourceSha256; } catch { productionSourceSha256 = undefined; }
-		return { path: relativePath, bytes: value.length, sha256: hash(value), mode: (statSync(path).mode & 0o777).toString(8), productionSourceSha256, sourceCurrent: !sourceBound.has(relativePath) || productionSourceSha256 === sourceSha256 };
+		try {
+			const report = JSON.parse(value.toString("utf8"));
+			if (report.adapter === basename(path, '.json')) productionSourceSha256 = report.productionSourceSha256;
+		} catch { productionSourceSha256 = undefined; }
+		return { path: relativePath, bytes: value.length, sha256: hash(value), mode: (statSync(path).mode & 0o777).toString(8), productionSourceSha256, sourceCurrent: productionSourceSha256 === sourceSha256 };
 	});
 }
 
@@ -216,7 +204,7 @@ function evidenceFiles(directory: string): string[] {
 }
 
 export function artifactsCurrent(records: ProductionAuditBundle["artifacts"]): boolean {
-	return records.every((artifact) => artifact.sourceCurrent);
+	return records.length === 3 && records.every((artifact) => artifact.sourceCurrent && artifact.mode === '600');
 }
 
 export function summariesValid(commands: AuditCommandRecord[], expectations: AuditExpectations = EXPECTED_AUDIT_SUMMARIES): boolean {
@@ -225,10 +213,9 @@ export function summariesValid(commands: AuditCommandRecord[], expectations: Aud
 		const expected = expectations[command.name];
 		if (expected && Object.entries(expected).some(([key, value]) => command.summary[key] !== value)) return false;
 		if (command.exitCode !== 0) return false;
-		if (["full-node", "install-rehearsal", "real-lifecycle-matrix", "real-production-matrix", "real-headless-matrix"].includes(command.name) && (command.summary.fail !== 0 || (["real-lifecycle-matrix", "real-production-matrix", "real-headless-matrix"].includes(command.name) && command.summary.skipped !== 0))) return false;
+		if (["full-node", "install-rehearsal", "vm-live-matrix"].includes(command.name) && command.summary.fail !== 0) return false;
 		if (command.name === "bun-package" && command.summary.fail !== 0) return false;
 		if ((command.name === "pack" || command.name === "publish") && (command.summary.externalArtifacts !== 0 || command.summary.parseError === true)) return false;
-		if (command.name === "token-cleanup" && command.summary.deleted !== true) return false;
 		if (command.name === "secret-scan" && command.summary.findings !== 0) return false;
 		if (command.name === "cleanup-scan" && (Array.isArray(command.summary.leakedTabs) && command.summary.leakedTabs.length || command.summary.agentFsProcesses !== 0 || Array.isArray(command.summary.temporaryDirectories) && command.summary.temporaryDirectories.length || command.summary.tokenFilePresent !== false)) return false;
 		return true;
@@ -282,12 +269,12 @@ export function runProductionAudit(root: string, outputPath: string, runner: Run
 	const secretPattern = /\bsk-ant-[A-Za-z0-9_-]{20,}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/g;
 	let findings = 0;
 	for (const file of files) findings += [...readFileSync(file, "utf8").matchAll(secretPattern)].length;
-	const artifactRecords = artifacts(root, productionSourceSha256);
+	const artifactRecords = artifacts(root, productionSourceSha256, commands.find(command => command.name === 'vm-live-matrix' && command.exitCode === 0)?.summary.directory);
 	const bundle: ProductionAuditBundle = {
 		schemaVersion: 1,
 		observedAt: new Date().toISOString(),
 		ok: summariesValid(commands) && artifactsCurrent(artifactRecords) && findings === 0 && cleanup.agentFsProcesses === 0 && cleanup.temporaryDirectories.length === 0 && cleanup.leakedTabs.length === 0 && !cleanup.tokenFilePresent && sourceBefore === sourceAfter,
-		runtimes: { node: process.version, acpx: "0.13.2", agentfs: "0.6.4", herdr: "0.8.0" },
+		runtimes: { node: process.version, acpx: "0.13.2", transport: "headless", herdr: "0.8.0" },
 		commands,
 		artifacts: artifactRecords,
 		expectations: EXPECTED_AUDIT_SUMMARIES,
@@ -305,7 +292,8 @@ export function runProductionAudit(root: string, outputPath: string, runner: Run
 
 function main(): void {
 	const root = resolve(process.cwd());
-	const output = resolve(process.argv[2] ?? join(root, "agent-output/production-acpx-worker-backend/final-audit.json"));
+	if (process.argv[2] !== '--execute' || process.argv.length > 4) throw new Error('Live production audit requires --execute [output]');
+	const output = resolve(process.argv[3] ?? join(root, "agent-output/production-acpx-worker-backend/final-audit.json"));
 	const bundle = runProductionAudit(root, output);
 	console.log(JSON.stringify({ ok: bundle.ok, commands: bundle.commands.length, output: output.slice(root.length + 1) }));
 	if (!bundle.ok) process.exitCode = 1;

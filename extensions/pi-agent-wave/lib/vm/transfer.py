@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
@@ -141,20 +141,20 @@ def decode(stopped, stream, key, request):
     return json.loads(body)
 
 
-def boot(root, **request):
+def boot(root, *, prepared_base=False, **request):
     key = secrets.token_bytes(32)
     secret = root / 'ram/wave-key'
     with secret.open('xb') as fd:
         secret.chmod(0o600)
         fd.write(key)
     try:
-        return launch(root, key, request)
+        return launch(root, key, request, prepared_base=prepared_base)
     finally:
         secret.unlink()
         (root / 'ram.cpio').unlink(missing_ok=True)
 
 
-def launch(root, key, request):
+def launch(root, key, request, *, prepared_base=False):
     ram = root / 'ram'
     if request.get('network') is True and request.get('kind') in ('execute', 'check'):
         import time
@@ -166,14 +166,15 @@ def launch(root, key, request):
     fixture.write_bytes(encoded)
     fixture.chmod(0o600)
     paths = b''.join(str(p.relative_to(ram)).encode() + b'\0' for p in sorted(ram.rglob('*')))
-    with (root / 'ram.cpio').open('wb') as out:
-        subprocess.run(['cpio', '-0', '-o', '-H', 'newc', '-R', '0:0'], input=paths, cwd=ram, stdout=out, check=True)
+    with (root / 'ram.cpio').open('ab' if prepared_base else 'wb') as out:
+        subprocess.run(['/usr/bin/cpio', '-0', '-o', '-H', 'newc', '-R', '0:0'], input=paths, cwd=ram, stdout=out, check=True)
     online = request.get('network') is True and request.get('kind') in ('execute', 'check')
-    result = subprocess.run([root / 'boot', *(['--nat'] if online else [])], cwd=root,
-                            capture_output=True, timeout=160 if online else 40, check=True)
-    for line in result.stderr.splitlines():
-        if line.startswith(b'WAVE_DIAGNOSTIC:'):
-            raise ValueError(repr(base64.b64decode(line.split(b':', 1)[1])))
+    if prepared_base:
+        from .allocation import directory_fd
+    with directory_fd(root) if prepared_base else nullcontext() as lease:
+        inherited = () if lease is None else (lease,)
+        result = subprocess.run([root / 'boot', *(['--nat'] if online else [])], cwd=root,
+                                capture_output=True, timeout=160 if online else 40, check=True, pass_fds=inherited)
     if any(line.startswith(b'WAVE_ERROR:') for line in result.stderr.splitlines()):
         raise ValueError('guest supervisor rejected execution')
     return decode(result.stdout, result.stderr, key, encoded)

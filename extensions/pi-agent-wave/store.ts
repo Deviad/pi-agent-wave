@@ -1,4 +1,6 @@
 import { Database } from "./sqlite.ts";
+import { freezeBuildTree, openBuildTree, removeBuildTree, type BuildTree } from "./lib/build-worktree.ts";
+import { generationLease, reconcileGeneration, selectGeneration, type VmGeneration } from "./lib/vm-generation.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -371,6 +373,11 @@ export class GraphStore {
 		this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
 		this.migrate();
 		chmodSync(this.dbPath, 0o600);
+		if (existsSync(`${this.dbPath}.vm-link-pending`)) this.transaction(() => this.reconcileVmLink());
+	}
+
+	private reconcileVmLink(): void {
+		reconcileGeneration(this.dbPath, run => Boolean(this.db.query("SELECT id FROM runs WHERE id=?").get(run)));
 	}
 
 	private migrate(): void {
@@ -1253,11 +1260,16 @@ export class GraphStore {
 				dispatchRoot,
 				supervisorSessionId,
 			);
+			this.reconcileVmLink();
+			const generation = selectGeneration(this.dbPath, runId, root || graph === "operations" ? null : dispatchRoot);
+			const repository = graph === 'build' && !review && !root ? dispatchRoot : null;
+			const workspace = repository ? { buildTree: existsSync(join(repository, '.git')) ? freezeBuildTree(this.dbPath, runId, repository) : null } : {};
+			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace };
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
 				graph,
-				JSON.stringify(definition),
-				graphHash(definition),
+				JSON.stringify(frozen),
+				graphHash(frozen),
 			);
 			this.db.query("INSERT INTO state(run_id,current_node,round,fix_iteration,status,updated_at) VALUES (?,?,?,?,?,?)").run(
 				runId,
@@ -1275,6 +1287,69 @@ export class GraphStore {
 			}
 			return { runId, graph, currentNode: definition.initialNode, round: 1, fixIteration: 0, status: "active" };
 		});
+	}
+
+	private buildTree(runId: string): BuildTree | null {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
+		if (!row) throw new Error('Missing build graph definition');
+		const graph: { buildTree?: BuildTree | null } = JSON.parse(row.definition_json);
+		if (graphHash(graph) !== row.sha256) throw new Error('Conflicting build graph definition');
+		const tree = graph.buildTree;
+		if (tree && (tree.source !== this.getRun(runId).dispatch_workspace_root || tree.path !== join(realpathSync(dirname(this.dbPath)), 'build-worktrees', runId))) throw new Error('build workspace binding changed');
+		return tree ?? null;
+	}
+
+	buildWorkspace(runId: string, revision?: string): string | null {
+		const tree = this.buildTree(runId);
+		if (!tree) {
+			if (revision && this.unboundBuild(runId)) throw new Error('build was initialized without a Git root; initialize a new run');
+			return null;
+		}
+		if (this.getState(runId).status !== 'active') throw new Error('inactive build');
+		return openBuildTree(tree);
+	}
+
+	private unboundBuild(runId: string): boolean {
+		return Boolean(this.db.query("SELECT 1 FROM graphs WHERE run_id=? AND json_type(definition_json,'$.buildTree')='null'").get(runId));
+	}
+
+	buildPublication(runId: string) {
+		if (this.getState(runId).status !== 'terminal') return null;
+		const tree = this.buildTree(runId);
+		if (!tree) return null;
+		const audit = this.db.query<{ id: string }, [string]>(`SELECT o.id FROM operations o JOIN runtime_attempts a ON a.operation_id=o.id
+			JOIN runtime_decisions d ON d.attempt_key=a.attempt_key AND d.candidate_id=a.candidate_id
+			WHERE o.run_id=? AND o.node='audit' AND a.superseded_at IS NULL AND d.decision='accepted' AND d.verdict='PASS'
+			AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)`).get(runId);
+		if (!audit) return null;
+		const { total } = this.db.query<{ total: number }, [string]>(`SELECT count(*) AS total FROM runtime_attempts a
+			JOIN runtime_decisions d ON d.attempt_key=a.attempt_key WHERE a.run_id=? AND d.decision='accepted'
+			AND d.integration_id IS NOT NULL AND a.superseded_at IS NULL`).get(runId)!;
+		const status = this.integrationStatusFor(tree.source, `publication:${runId}`);
+		return { operationId: audit.id, total, state: status?.state ?? (total ? 'pending' : 'no-changes') };
+	}
+
+	publishBuild(runId: string) {
+		const tree = this.buildTree(runId);
+		if (!tree) return null;
+		const publication = this.buildPublication(runId);
+		if (!publication) throw new Error('publication requires terminal audit PASS');
+		if (!publication.total) { removeBuildTree(tree); return publication; }
+		if (realpathSync(tree.source) !== tree.source) throw new Error('build source identity changed');
+		const journal = new RuntimeIntegration(this.dbPath);
+		try {
+			const result = journal.publishAccepted(runId, tree.path, tree.source, tree.revision, publication.total);
+			if (result.state === 'applied') removeBuildTree(tree);
+			return result;
+		} finally { journal.close(); }
+	}
+
+	vmGeneration(runId: string): VmGeneration | null {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
+		if (!row) throw new Error("Missing VM graph definition");
+		const definition: { generation?: VmGeneration } = JSON.parse(row.definition_json);
+		if (graphHash(definition) !== row.sha256) throw new Error("Conflicting VM graph definition");
+		return definition.generation === undefined ? null : generationLease(this.dbPath, runId, definition.generation);
 	}
 
 	getRun(runId: string): RunRow {
@@ -1773,13 +1848,16 @@ export class GraphStore {
 		const content = new RuntimeContentStore(this.dbPath);
 		const manifest = parseRuntimeStagingManifest(JSON.parse(content.read(manifestReference, 16 * 1024 * 1024).toString("utf8")));
 		if (manifest.attemptKey !== attemptKey || manifest.baseRevision !== candidate.baseRevision || manifest.readOnly) throw new Error("staging manifest conflicts with candidate identity");
+		if (this.unboundBuild(attempt.runId)) throw new Error('no pinned Git root for build');
+		const tree = this.buildTree(attempt.runId);
+		if (tree && (!manifest.vmRepository || manifest.workspace !== tree.path || manifest.baseRevision !== tree.revision || openBuildTree(tree) !== tree.path)) throw new Error('build staging binding changed');
 		if (realpathSync(manifest.workspace) !== manifest.workspace) throw new Error("staging workspace identity changed");
 		for (const change of manifest.changes) {
 			if (change.after && !candidate.artifacts.some((item) => canonical(item) === canonical(change.after))) throw new Error("candidate does not retain staged file");
 		}
 		const journal = new RuntimeIntegration(this.dbPath);
 		try {
-			return journal.prepare({ workspace: manifest.workspace, baseRevision: manifest.baseRevision, candidateId: attempt.candidateId, ownedPaths: manifest.ownedPaths, changes: manifest.changes, gitChecks: candidate.kind === "coding" && this.getRun(attempt.runId).workspace_root === null, overrideReason: override ?? null }, () => {
+			return journal.prepare({ vmRepository: manifest.vmRepository, workspace: manifest.workspace, baseRevision: manifest.baseRevision, candidateId: attempt.candidateId, ownedPaths: manifest.ownedPaths, changes: manifest.changes, gitChecks: candidate.kind === "coding" && this.getRun(attempt.runId).workspace_root === null, overrideReason: override ?? null }, () => {
 				const run = this.getRun(attempt.runId);
 				const operation = this.getOperation(attempt.operationId);
 				if (run.status !== "active" || operation.status === "cancelled") throw new Error(`runtime integration unavailable: ${run.status === "active" ? operation.status : run.status}`);
@@ -2566,7 +2644,15 @@ export class GraphStore {
 		const cutoff = new Date(this.now().getTime() - days * 86_400_000).toISOString();
 		const rows = this.db
 			.query<{ id: string }, [string]>("SELECT id FROM runs WHERE status IN ('terminal','blocked','cancelled') AND updated_at < ?")
-			.all(cutoff);
+			.all(cutoff).filter(({ id }) => {
+				if (!this.db.query('SELECT 1 FROM graphs WHERE run_id=?').get(id)) return true;
+				const tree = this.buildTree(id);
+				if (!tree) return true;
+				const publication = this.buildPublication(id);
+				if (publication && !['applied', 'no-changes'].includes(publication.state)) return false;
+				removeBuildTree(tree);
+				return true;
+			});
 		const runDirectories = new Set<string>();
 		for (const row of rows) {
 			const workers = this.db.query<{ run_directory: string | null; acpx_cancel_script: string | null }, [string]>("SELECT run_directory,acpx_cancel_script FROM agents WHERE run_id=?").all(row.id);

@@ -25,6 +25,27 @@ function fixture() {
 	return { root, workspace, dbPath, content, journal };
 }
 
+test("VM apply rechecks all owned paths and preserves unrelated staged and local edits", () => {
+	for (const conflict of [true, false]) {
+		const { workspace, content, journal } = fixture();
+		const git = (...args: string[]) => execFileSync("git", ["-C", workspace, ...args], { encoding: "utf8" });
+		try {
+			writeFileSync(join(workspace, "b.txt"), "staged"); git("add", "b.txt");
+			writeFileSync(join(workspace, "b.txt"), "local");
+			const state = () => [git("ls-files", "--stage"), git("stash", "list"), readFileSync(join(workspace, "b.txt"), "utf8")];
+			const before = state();
+			const prepared = journal.prepare({ workspace, baseRevision: base(workspace), candidateId: "vm", vmRepository: true,
+				ownedPaths: ["a.txt", "ui"], changes: [{ path: "a.txt", after: content.retain(Buffer.from("after")), mode: 0o644 }] });
+			if (conflict) {
+				mkdirSync(join(workspace, "ui")); writeFileSync(join(workspace, "ui/local"), "later");
+				assert.throws(() => journal.advance(prepared.id, "apply"), /conflict/);
+			} else journal.advance(prepared.id, "apply");
+			assert.equal(readFileSync(join(workspace, "a.txt"), "utf8"), conflict ? "before-a" : "after");
+			assert.deepEqual(state(), before);
+		} finally { journal.close(); }
+	}
+});
+
 test("prepare retains preimages without writes and reserves the workspace across reopen", () => {
 	const { workspace, content, journal, dbPath } = fixture();
 	const changes = [{ path: "a.txt", after: content.retain(Buffer.from("after-a")), mode: 0o644 }];

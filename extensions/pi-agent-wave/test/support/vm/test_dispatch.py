@@ -1,5 +1,5 @@
 """Run with WAVE_TEST_IMAGE_DIR. Real ACPX, VM, collector; no live provider."""
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import json
 import os
 import subprocess
@@ -16,6 +16,193 @@ import delegate_core as core
 
 
 class MandatoryVM(unittest.TestCase):
+    def test_draft_is_lossy_private_and_line_gated(self):
+        import io
+        import vm_draft as draft
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'vm-draft.json'
+            auth = root / 'providers/pi-agent/auth.json'
+            auth.parent.mkdir(parents=True)
+            auth.write_text(json.dumps({'test': {'key': 'synthetic-canary'}}))
+            def replay(*chunks):
+                events = [[1, 'native', '']] + [[1, 'text', chunk] for chunk in chunks]
+                draft._listen(io.BytesIO(b''.join(json.dumps(event).encode() + b'\n' for event in events)), target, 'digest')
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                return json.loads(target.read_text())
+            for parts in [('synthetic-', 'canary\n'), ('\x1b', '[31mred\n'), ('  {', '"arguments":1}\n'), ('Bearer ', 'abc\n')]:
+                self.assertEqual(replay('safe\n', *parts, 'more\n')['text'], 'safe\n')
+            self.assertEqual(replay('Caf', 'é\nunfinished')['text'], 'Café\n')
+            self.assertTrue(replay('x' * 8193)['truncated'])
+            draft._listen(io.BytesIO(b'[2,"cli",""]\n[1,"text","late"]\n'), target, 'digest')
+            self.assertTrue(json.loads(target.read_text())['finalOnly'])
+            with draft.preview(root / 'request', 'digest'), patch('vm_draft.os.write', side_effect=BlockingIOError):
+                self.assertEqual(draft.begin(1, True, {}), {})
+
+    def test_private_failed_program_evidence(self):
+        import base64
+        from vm_evidence import record
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            auth = root / 'providers/pi-agent/auth.json'
+            auth.parent.mkdir(parents=True)
+            secret = 'private-test+credential/987'
+            auth.write_text(json.dumps({'test': {'key': secret}}))
+            encoded = base64.b64encode(secret.encode()).decode()
+            output = ('Traceback (most recent call last):\n  File "src/a.py", line 8\nTypeError: expected text\n'
+                      'Authorization: Basic header-canary\nCookie: sid=cookie-canary; a=2\n'
+                      '-----BEGIN PRIVATE KEY-----\nkey-canary\n-----END PRIVATE KEY-----\n'
+                      'postgres://dev:db-canary@localhost /Users/test/private.txt\n' + encoded)
+            spec = dict(attempt='test', source={'a.py': 'old\n'}, owned=['a.py'])
+            tree = {'a.py': base64.b64encode(b'new\n').decode(), 'other.py': 'aGlkZGVu'}
+            request = dict(spec, command='print(42)\n# ' + secret, kind='execute')
+            record(root / 'vm.json', dict(request, kind='check'), tree, 2, 'expected 4, got 3')
+            record(root / 'vm.json', request, tree, 1, output)
+            (root / 'worker.stderr.txt').write_text('-----BEGIN PRIVATE KEY-----\n' + 'x' * 4200 + '\nkey-canary\n-----END PRIVATE KEY-----')
+            (root / 'worker.stdout.ndjson').write_text(json.dumps({'text': 'a' * 480 + secret}) + '\n')
+            (root / 'worker-result.json').write_text(json.dumps({'nested': {'password': 'password-canary'}, 'answer': secret}))
+            resource = dict(vm_request=str(root / 'vm.json'), acpx_attempt_key='test', attempt_dir=tmp, run_dir=tmp)
+            path = core.write_failure_diagnostics(resource, 'VM settlement refused: journal.ambiguous-launch')
+            raw = path.read_text()
+            for private in (secret, encoded, 'canary', '/Users/test', 'hidden', 'other.py'):
+                self.assertNotIn(private, raw)
+            data = json.loads(raw)['untrustedDebugEvidence']
+            self.assertNotIn('private-test', raw)
+            self.assertEqual(data['checks'][0]['output'], 'expected 4, got 3')
+            self.assertEqual(data['execution']['status'], 1)
+            self.assertIn('print(42)', data['execution']['program'])
+            self.assertIn('src/a.py", line 8\nTypeError: expected text', data['execution']['output'])
+            self.assertIn('-old\n+new', data['execution']['patch'])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            resource['acpx_attempt_key'] = 'another'
+            self.assertNotIn('untrustedDebugEvidence', json.loads(core.write_failure_diagnostics(resource, 'failed').read_text()))
+
+    def test_settlement_diagnostics_before_cleanup(self):
+        import vm_dispatch as vm
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'vm.json'
+            spec = dict(attempt='test', policy=vm.POLICY, source={}, revision='base',
+                        readOnly=False, owned=['expected.py'])
+            path.write_text(json.dumps(spec))
+            request = dict(spec, kind='execute', command='secret-canary')
+            path.with_suffix('.execution').write_text(json.dumps(request))
+            resource = dict(vm_request=str(path), acpx_attempt_key='test', base_revision='base',
+                            read_only=False, agent='worker', node='implement', attempt_dir=tmp, run_dir=tmp)
+            (root / 'worker-result.json').write_text(json.dumps({'answer': 'probe'}))
+            vm.recover(path.with_suffix('.db'), request, lambda: {}, None)
+            reasons = []
+            def abort(_, current):
+                retained = core.write_failure_diagnostics(current, 'later cleanup error')
+                bundle = json.loads(retained.read_text())
+                reasons.append(bundle['reason'])
+                self.assertNotIn('secret-canary', retained.read_text())
+                if len(reasons) == 1:
+                    detail = bundle['untrustedDebugEvidence']['settlement']
+                    self.assertIn('ValueError: missing owned edit', detail)
+                    self.assertIn('stopped_tree.py', detail)
+                    self.assertNotIn(str(Path(__file__).parent), detail)
+                return []
+            with patch.object(core, 'wait_for_settled_agent'), patch.object(core, 'abort_acpx_attempt', abort):
+                for error, code in [(None, 'inventory.missing-owned-edit'),
+                                    (ValueError('unowned change'), 'inventory.unowned-change'),
+                                    (ValueError('invalid tree digest'), 'journal.tree-digest'),
+                                    (ValueError('VM attempt binding mismatch'), 'request.binding'),
+                                    (ValueError('missing owned edit secret-canary'), 'validation.unknown')]:
+                    ctx = patch.object(vm, 'collect', side_effect=error) if error else nullcontext()
+                    with ctx, self.assertRaises(core.DelegateError) as caught:
+                        core.settle_runtime_attempt(root, resource.copy())
+                    expected = 'VM settlement refused: ' + code
+                    self.assertEqual(str(caught.exception), expected)
+                    self.assertEqual(reasons[-1], expected)
+                    self.assertFalse((root / 'runtime-settlement-worker.json').exists())
+
+    def test_cli_preview_final_only_and_request_parity(self):
+        import threading
+        import vm_broker as broker
+        import vm_draft as draft
+        received = threading.Event()
+        states, requests = [], []
+        def publish(_, state):
+            states.append(state)
+            received.set()
+        def cli(argv, **kwargs):
+            requests.append((argv, kwargs))
+            if len(requests) == 2:
+                self.assertTrue(received.wait(2))
+                self.assertTrue(states[-1]['finalOnly'])
+                self.assertEqual(states[-1]['text'], '')
+            return subprocess.CompletedProcess(argv, 0, 'private-envelope', '')
+        spec = dict(model='fixture/model', pi='pi', thinking=None)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(draft, '_write', publish), \
+                patch.object(broker, 'native_catalog', return_value=False), patch.object(broker, 'schema', return_value=[]), \
+                patch.object(broker, 'assistant_message', return_value={}), patch.object(broker, 'decode', return_value='same'), \
+                patch.object(broker.subprocess, 'run', cli), patch.object(broker.time, 'monotonic', return_value=1):
+            path = Path(tmp) / 'vm.json'
+            for enabled in (False, True):
+                with patch.object(broker, 'provider_call', return_value=1), draft.preview(path, 'digest') if enabled else nullcontext():
+                    self.assertEqual(broker.ask(spec, 'prompt', 'system', 50), 'same')
+            self.assertEqual(requests[0], requests[1])
+            self.assertNotIn('private-envelope', json.dumps(states))
+
+    def test_progress_counters_and_slow_or_broken_observer(self):
+        import threading
+        import vm_broker as broker
+        import vm_progress as progress
+
+        secret = 'secret-canary'
+        spec = dict(attempt='attempt', source={secret: 'x' * 48001}, readOnly=True,
+                    owned=[], interactive=[secret])
+        batch = [dict(read=secret, offset=i) for i in [0, 0, 1, 2, 3, 4, 5, 6]]
+        replies = [broker.Rejection('syntax'), batch, dict(service=secret, message=secret),
+                   dict(check=secret), dict(answer=secret, program='')]
+        histories = []
+        for slow in (False, True):
+            resume, done = threading.Event(), threading.Event()
+            events = []
+            def write(path, event):
+                if slow:
+                    resume.wait(5)
+                events.append(event)
+                if event['phase'] == 'finished':
+                    done.set()
+                if slow:
+                    raise OSError(secret)
+            with patch.object(progress, '_write', write), patch.object(broker, 'ask', side_effect=replies) as ask:
+                with progress.tracking(Path('vm.json'), secret):
+                    answer = broker.proposal(spec, [secret], lambda _: {}, lambda *_: secret)
+                self.assertEqual(answer, replies[-1])
+                self.assertEqual([c.args[-1]['reads'] for c in ask.call_args_list], [8, 8, 0, 0, 0])
+                histories.append([(c.args[1], c.args[2], c.args[-1]) for c in ask.call_args_list])
+                if slow:
+                    self.assertFalse(done.is_set())
+                resume.set()
+                self.assertTrue(done.wait(2))
+            self.assertNotIn(secret, json.dumps(events))
+            self.assertEqual([e['phase'] for e in events], ['preparing', 'indexed', 'rejected', 'correcting',
+                             'reads', 'service', 'service_return', 'check', 'check_return', 'submitted', 'finished'])
+            final = events[-1]
+            self.assertEqual((final['reason'], final['correction'], final['reads'], final['repeats']),
+                             ('syntax', True, 8, 1))
+        self.assertEqual(*histories)
+
+    def test_progress_timeout_never_reports_return_or_leaks_exception(self):
+        import threading
+        import vm_progress as progress
+        done = threading.Event()
+        events = []
+        def write(path, event):
+            events.append(event)
+            if event['phase'] == 'failed':
+                done.set()
+        with tempfile.TemporaryDirectory() as root, patch.object(progress, '_write', write):
+            with self.assertRaises(TimeoutError), progress.tracking(Path(root) / 'vm.json', 'secret'):
+                progress.mark('provider')
+                raise TimeoutError('secret')
+            self.assertTrue(done.wait(2))
+        self.assertEqual([e['phase'] for e in events], ['preparing', 'provider', 'failed'])
+        self.assertNotIn('secret', json.dumps(events))
+
     def test_provider_diagnostic_only_accepts_a_fixed_category_or_http_status(self):
         import time
         from vm_broker import ask, ProviderFailure
@@ -102,6 +289,35 @@ class MandatoryVM(unittest.TestCase):
                     broker.proposal(spec, 'task')
                 self.assertEqual(run.call_count, 1)
 
+    def test_indexed_read_correction_is_atomic_and_budgeted(self):
+        import vm_broker as broker
+        spec = dict(source={'dir/file': 'x' * 50000, 'empty': '', 'asset': '\0binary'}, owned=[], readOnly=False)
+        first = dict(read='dir/file', offset=0)
+        final = dict(answer='ok', program='pass')
+        for name, offset, code in [('secret-canary', 0, 'snapshot.unknown-key'), ('asset', 0, 'snapshot.unknown-key'),
+                                   ('empty', 0, 'snapshot.invalid-offset'), ('dir/file', 50000, 'snapshot.invalid-offset')]:
+            bad = [first, dict(read=name, offset=offset)]
+            with patch.object(broker, 'ask', side_effect=[bad, [first], final]) as ask, patch.object(broker, 'mark') as mark:
+                self.assertEqual(broker.proposal(spec, 'task'), final)
+                original, retry, done = [c.args for c in ask.call_args_list]
+                self.assertEqual(original[3], retry[3])
+                self.assertEqual([c[4]['reads'] for c in (original, retry, done)], [8, 6, 5])
+                self.assertEqual(json.loads(retry[1])['slices'], [])
+                self.assertIn('item 2', retry[2])
+                self.assertIn(code, retry[2])
+                self.assertNotIn('secret-canary', retry[2])
+                self.assertNotIn(code, done[2])
+                self.assertEqual(len(json.loads(done[1])['slices']), 1)
+                mark.assert_any_call('reads', reads=3, repeats=0)
+        with patch.object(broker, 'ask', side_effect=[[dict(read='missing', offset=0)] * 8, final]) as ask:
+            self.assertEqual(broker.proposal(spec, 'task'), final)
+            self.assertEqual(ask.call_args.args[4]['reads'], 0)
+        for category in ('syntax', 'blocks'):
+            with patch.object(broker, 'ask', side_effect=[[dict(read='missing', offset=0)], broker.Rejection(category)]) as ask:
+                with self.assertRaisesRegex(broker.ProviderFailure, 'snapshot.unknown-key then ' + category):
+                    broker.proposal(spec, 'task')
+                self.assertEqual(ask.call_count, 2)
+
     def test_repeated_snapshot_reads_reuse_content_and_spend_the_read_budget(self):
         import vm_broker as broker
         spec = dict(model='fixture/model', pi='pi', thinking=None, graphNode='implement',
@@ -118,6 +334,13 @@ class MandatoryVM(unittest.TestCase):
         repeat = reply('read_files', reads=[first])
         overlap = reply('read_files', reads=[first, dict(read='file', offset=1), first, first, first])
         final = reply('submit_changes', answer='ok', program='pass')
+        missing = reply('read_files', reads=[dict(read='../not-in-inventory', offset=0)])
+        with patch.object(broker.subprocess, 'run', side_effect=[missing, batch, final]) as run:
+            self.assertEqual(broker.proposal(spec, 'task')['answer'], 'ok')
+            retry, done = run.call_args_list[1:]
+            self.assertIn('snapshot.unknown-key', retry.args[0][-1])
+            self.assertNotIn('../not-in-inventory', str(retry))
+            self.assertEqual([s['path'] for s in json.loads(done.kwargs['input'])['slices']], ['file', 'other'])
         with patch.object(broker.subprocess, 'run', side_effect=[batch, repeat, overlap, final]) as run:
             self.assertEqual(broker.proposal(spec, 'task')['answer'], 'ok')
             turns = run.call_args_list
@@ -232,6 +455,38 @@ class MandatoryVM(unittest.TestCase):
                     self.assertEqual(cancelled, [] if close_ok else [True])
                     self.assertEqual(resource['session_closure'], 'close-proved' if close_ok else 'cancel-proved')
 
+    def test_broker_error_precedes_missing_execution_in_retained_failure(self):
+        import io
+        import vm_broker as broker
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'vm.json'
+            spec = dict(attempt='test', model='offline/test', images=tmp, readOnly=False,
+                        source={'large': 'x' * 50000}, owned=['expected.py'])
+            path.write_text(json.dumps(spec))
+            event = dict(id=2, method='session/prompt', params=dict(sessionId='test', prompt=[dict(text='test')]))
+            output = io.StringIO()
+            with patch.object(sys, 'stdin', io.StringIO(json.dumps(event))), patch.object(sys, 'stdout', output), \
+                    patch.object(broker, 'tracking', return_value=nullcontext()), \
+                    patch.object(broker, 'ask', return_value=[dict(read='secret-canary', offset=0)]):
+                broker.serve(path)
+            self.assertFalse(path.with_suffix('.execution').exists())
+            (root / 'worker.stdout.ndjson').write_text(output.getvalue())
+            resource = dict(vm_request=str(path), acpx_attempt_key='test', read_only=False,
+                            agent='worker', node='implement', attempt_dir=tmp, run_dir=tmp)
+            def abort(_, current):
+                core.write_failure_diagnostics(current, 'later cleanup error')
+                return []
+            with patch.object(core, 'wait_for_settled_agent'), patch.object(core, 'abort_acpx_attempt', abort):
+                with self.assertRaisesRegex(core.DelegateError, 'VM execution failed: snapshot.unknown-key'):
+                    core.settle_runtime_attempt(root, resource)
+            bundle = json.loads((root / ('failure-' + root.name + '.json')).read_text())
+            self.assertEqual(bundle['reason'], 'VM execution failed: snapshot.unknown-key')
+            detail = bundle['untrustedDebugEvidence']
+            self.assertIn('append_slice', detail['broker'])
+            self.assertIn('FileNotFoundError', detail['settlement'])
+            self.assertNotIn('secret-canary', json.dumps(bundle))
+
     def test_only_terminal_broker_failure_explains_missing_vm_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'worker.stdout.ndjson'
@@ -239,7 +494,8 @@ class MandatoryVM(unittest.TestCase):
             for message in ('VM provider HTTP 429 rate limited', 'VM provider HTTP 400 unsupported model', 'VM provider stream failed',
                             'VM provider invalid event stream', 'VM provider invalid proposal JSON',
                             'VM provider invalid proposal JSON (empty then object)', 'VM provider invalid proposal JSON (object then object)',
-                            'VM provider invalid proposal (argument-integrity then blocks)', 'VM execution invalid JSON'):
+                            'VM provider invalid proposal (argument-integrity then blocks)', 'VM execution invalid JSON',
+                            'VM execution failed: ValueError', 'VM execution failed: guest.program-failed'):
                 event = {'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': message}}
                 path.write_text(json.dumps(event) + '\n')
                 self.assertEqual(core.vm_provider_failure(resource), message)
@@ -414,7 +670,17 @@ class StoppedCollection(unittest.TestCase):
             self.assertNotIn('needle', ask.call_args_list[0].args[1])
             self.assertIn('needle', ask.call_args_list[1].args[1])
             self.assertEqual(ask.call_args_list[2].args[1].count('needle'), 1)
-        for replies in [[read], [[{'read': __file__, 'offset': 0}]], [[{'read': 'large', 'offset': -1}]],
+        for item, reason in [({'read': __file__, 'offset': 0}, 'unknown VM snapshot key'),
+                             ({'read': 'large', 'offset': -1}, 'invalid VM snapshot offset')]:
+            with patch.object(broker, 'ask', side_effect=[[item], [item]]) as ask, \
+                    patch('builtins.open', side_effect=AssertionError('host lookup')), \
+                    patch('io.open', side_effect=AssertionError('host lookup')):
+                with self.assertRaisesRegex(ValueError, reason):
+                    broker.proposal(spec, 'task')
+                self.assertEqual(ask.call_count, 2)
+                self.assertNotIn(__file__, str(ask.call_args))
+                self.assertEqual(json.loads(ask.call_args.args[1])['slices'], [])
+        for replies in [[read],
                         [[{'read': 'large', 'offset': i}] for i in range(9)], [[read]] * 9]:
             with patch.object(broker, 'ask', side_effect=replies), self.assertRaises(ValueError):
                 broker.proposal(spec, 'task')
@@ -499,8 +765,30 @@ class StoppedCollection(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('WAVE_TEST_IMAGE_DIR'), 'requires verified images')
 class Dispatch(unittest.TestCase):
+    def test_failed_execution_trace_and_patch(self):
+        import vm_broker as broker
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'vm.json'
+            spec = dict(source={}, owned=['example.py'], readOnly=False, attempt='test', inputs={},
+                        images=os.environ['WAVE_TEST_IMAGE_DIR'])
+            program = "open('example.py','w').write('a = 1\\n')\nraise TypeError('expected text; password=secret-canary')"
+            with patch.object(broker, 'proposal', return_value=dict(program=program, answer='probe')):
+                with self.assertRaisesRegex(ValueError, 'guest program failed'):
+                    broker.session(path, spec, [], root)
+            raw = path.with_suffix('.debug').read_text()
+            self.assertNotIn('secret-canary', raw)
+            evidence = json.loads(raw)['execution']
+            self.assertIn('Traceback', evidence['output'])
+            self.assertIn('TypeError: expected text', evidence['output'])
+            self.assertIn('+a = 1', evidence['patch'])
+            self.assertFalse((root / 'example.py').exists())
+            import sqlite3
+            with closing(sqlite3.connect(path.with_suffix('.db'))) as db:
+                self.assertEqual(db.execute('select phase, tree, result from fixture').fetchone(), ('claimed', None, None))
+
     def test_collection(self):
-        self.run_attempt(False)
+        self.run_attempt(False, generation=os.environ.get('WAVE_TEST_GENERATION'))
 
     def test_review(self):
         self.run_attempt(True)
@@ -562,6 +850,9 @@ raise SystemExit(7)'''
     def test_exited_invalid_proposal_closes_real_session(self):
         self.run_attempt(True, model='openai-codex/invalid-reply')
 
+    def test_cancel_during_acpx_startup(self):
+        self.run_attempt(True, model='openai-codex/cancel-startup')
+
     def test_operator_catalog_session(self):
         self.run_attempt(True, model='openai-codex/fixture-model')
 
@@ -569,7 +860,10 @@ raise SystemExit(7)'''
     def test_online_service_and_binary(self):
         self.run_attempt(False, online=True)
 
-    def run_attempt(self, review, applied=False, mode='repository', model='offline/fixture', online=False):
+    def test_detached_build(self):
+        self.run_attempt(False, detached=True)
+
+    def run_attempt(self, review, applied=False, mode='repository', model='offline/fixture', online=False, generation=None, detached=False):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             root = Path(tmp).resolve()
             self.addCleanup(os.chdir, Path.cwd())
@@ -587,8 +881,21 @@ raise SystemExit(7)'''
                 subprocess.run(['git', *args], check=True)
             os.environ.update(HOME=str(root), DELEGATE_GRAPH_DB=str(root / 'graph.db'),
                               PI_WAVE_VM_IMAGES=os.environ['WAVE_TEST_IMAGE_DIR'])
+            if detached:
+                source = repo
+                repo = root / 'build-worktrees' / 'run_fixture'
+                repo.parent.mkdir(mode=0o700)
+                subprocess.run(['git', 'worktree', 'add', '--detach', '--quiet', str(repo), 'HEAD'], check=True)
+                os.chdir(repo)
             task = private / 'task'
             task.write_text('edit fixture')
+            if mode == 'repository' and (not review or applied):
+                revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+                (private / 'vm-build.json').write_text(json.dumps(dict(revision=revision, owned=[] if applied else ['screen.py'])))
+                (repo / 'module.py').write_text('private-staged')
+                subprocess.run(['git', 'add', 'module.py'], check=True)
+                (repo / 'module.py').write_text('private-unstaged')
+                (repo / 'journeys').write_text('private-untracked')
             provider_id, model_id = model.split('/', 1)
             args = core.build_parser().parse_args(['start', str(private), 'implementer', '--node', 'implement', '--model', model,
                                                    '--access-mode', 'owned-write', '--owned-paths-json', '["screen.py"]'])
@@ -707,11 +1014,29 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 if model_id == 'fixture-model':
                     fake.write_text(fake.read_text().replace('set -eu\n', 'set -eu\ngrep -Fq fixture-model "$PI_CODING_AGENT_DIR/models.json"\n! grep -Fq private "$PI_CODING_AGENT_DIR/models.json"\n'))
             provider_env = nullcontext() if provider_id != 'offline' else patch.object(core, 'provider_runtime_environment', return_value=(credentials, []))
+            if generation is not None:
+                args.vm_generation = generation
             with patch.object(core, 'ACTIVE_TRANSPORT', 'headless'), provider_env:
                 resource, environment = core.prepare_acpx_attempt(private, args, {'run_label': uuid.uuid4().hex}, 'fixture', model, task, node)
+                if (private / 'vm-build.json').exists():
+                    frozen = json.loads((Path(resource['attempt_dir']) / 'vm.json').read_text())
+                    self.assertEqual(frozen.get('generation'), generation)
+                    self.assertEqual(frozen['source']['module.py'], 'x=1\n')
+                    self.assertNotIn('journeys', frozen['source'])
             if provider_id != 'offline':
                 request = Path(resource['vm_request'])
                 request.write_text(json.dumps(dict(json.loads(request.read_bytes()), providerNode=str(fake))))
+            if model_id == 'cancel-startup':
+                finished = root / 'provider-finished'
+                fake.write_text(f'#!/bin/sh\nsleep 8\ntouch "{finished}"\n')
+                with subprocess.Popen([core.first_launcher(resource)], env=environment) as worker:
+                    result = subprocess.run([resource['acpx_cancel_script']], capture_output=True, timeout=45)
+                    worker.wait(timeout=30)
+                    self.assertFalse(finished.exists(), 'cancelled provider continued to completion')
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    proof = json.loads(result.stdout)
+                    self.assertTrue(all(proof[k] is True for k in ('cancelled', 'structuredCancelled', 'closed', 'noSession')))
+                return
             if applied:
                 self.assertEqual(json.loads(Path(resource['vm_request']).read_bytes())['source'],
                                  {'screen.py': 'after', 'new.py': 'added', 'module.py': 'x=1\n'})
@@ -733,7 +1058,10 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 self.assertEqual(resource['session_closure'], 'close-proved')
                 return
             result = subprocess.run([core.first_launcher(resource)], env=environment, timeout=160, check=False)
-            self.assertEqual(result.returncode, 0, Path(resource['worker_config']).read_text())
+            debug = Path(resource['vm_request']).with_suffix('.debug')
+            if result.returncode and debug.is_file():
+                self.fail(json.loads(debug.read_bytes()).get('broker', 'VM worker failed'))
+            self.assertEqual(result.returncode, 0)
             # Start collection in a fresh interpreter, without the proposal provider.
             fake.write_text('#!/bin/sh\nexit 99\n')
             output = private / 'collected.json'
@@ -761,6 +1089,9 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 self.assertEqual(record['stagedFiles'], 1)
                 self.assertEqual(record['candidate']['kind'], 'coding')
             self.assertEqual((repo / 'screen.py').read_text(), 'after' if applied else 'before')
+            if detached:
+                self.assertEqual((source / 'screen.py').read_text(), 'before')
+                self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=source), b'')
             self.assertFalse((repo / '__pycache__').exists())
             self.assertFalse((root / 'agentfs-invoked').exists())
 

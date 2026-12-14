@@ -50,11 +50,12 @@ function parseVersion(output: string) {
 
 async function detectTrustedVersion() {
   const home = homedir();
+  const prefixes = ['/usr/local', join('/opt', 'homebrew')];
   const trusted = new Set([join(home, '.local/bin'), join(home, '.brew/bin'), join(home, 'bin'),
-    '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin']);
+    ...prefixes.map(prefix => join(prefix, 'bin')), '/usr/bin']);
   const dirs = (process.env.PATH ?? '').split(delimiter).filter(dir => trusted.has(dir));
   const canonicalHome = realpathSync(home);
-  const roots = [join(canonicalHome, '.local'), join(canonicalHome, '.brew'), join(canonicalHome, 'bin'), '/usr/local', '/opt/homebrew', '/usr/bin'];
+  const roots = [join(canonicalHome, '.local'), join(canonicalHome, '.brew'), join(canonicalHome, 'bin'), ...prefixes, '/usr/bin'];
   for (const dir of dirs) {
     const executable = join(dir, 'claude');
     const file = statSync(executable, { throwIfNoEntry: false });

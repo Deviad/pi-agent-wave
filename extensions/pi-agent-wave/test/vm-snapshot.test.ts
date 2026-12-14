@@ -5,6 +5,101 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { GraphStore } from "../store.ts";
+import { Database } from "../sqlite.ts";
+import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
+
+test("prepared run keeps its verified lease across selection changes and restart", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-pin-"));
+	const dbPath = join(root, "graph.db");
+	const env = { ...process.env };
+	let store = new GraphStore({ dbPath });
+	try {
+		process.env.PI_WAVE_VM_IMAGES = root;
+		const pin = createHash("sha256").update("fixture").digest("hex");
+		process.env.PI_WAVE_VM_GENERATION = pin;
+		const base = join(root, "generations", pin);
+		mkdirSync(base, { recursive: true });
+		writeFileSync(join(base, "manifest.json"), "fixture");
+		const id = store.initRun("prepared", "research", "inspect fixture").runId;
+		const settled = store.initRun("settled", "research", "inspect fixture").runId;
+		const db = new Database(dbPath);
+		try {
+			db.query("UPDATE runs SET status='cancelled',updated_at='2020-01-01' WHERE id=?").run(settled);
+		} finally { db.close(); }
+		const manifest = join(base, "manifest.json");
+		assert.equal(statSync(manifest).nlink, 3);
+		assert.equal(store.prune(1), 1);
+		assert.equal(statSync(manifest).nlink, 2);
+		const failure = new Database(dbPath);
+		try {
+			failure.exec("CREATE TRIGGER reject_graph BEFORE INSERT ON graphs BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END");
+			assert.throws(() => store.initRun("failed", "research", "fixture"), /fixture rollback/);
+			failure.exec("DROP TRIGGER reject_graph");
+		} finally { failure.close(); }
+		store.close();
+		store = new GraphStore({ dbPath });
+		assert.equal(statSync(manifest).nlink, 2, "reopen released only the rolled-back lease");
+		process.env.PI_WAVE_VM_GENERATION = "a".repeat(64);
+		assert.deepEqual(store.vmGeneration(id), { images: root, pin });
+		assert.throws(() => store.initRun("missing", "research", "inspect fixture"), /generation/);
+		delete process.env.PI_WAVE_VM_GENERATION;
+		assert.equal(store.vmGeneration(store.initRun("ordinary", "research", "inspect fixture").runId), null);
+		rmSync(join(root, "evidence", id, "vm-manifest.json"));
+		assert.throws(() => store.vmGeneration(id), /generation/);
+	} finally {
+		for (const name of ["PI_WAVE_VM_IMAGES", "PI_WAVE_VM_GENERATION"]) {
+			if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+		}
+		store.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("automatic VM choice requires the exact committed marker combination and freezes it", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-choice-"));
+	const repo = join(root, "repo");
+	const env = { ...process.env };
+	const store = new GraphStore({ dbPath: join(root, "graph.db") });
+	try {
+		delete process.env.PI_WAVE_VM_GENERATION;
+		process.env.PI_WAVE_VM_IMAGES = root;
+		const pin = createHash("sha256").update("web").digest("hex");
+		const base = join(root, "generations", pin);
+		mkdirSync(base, { recursive: true });
+		writeFileSync(join(base, "manifest.json"), "web");
+		mkdirSync(join(repo, "nested"), { recursive: true });
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+		git("init", "-q");
+		const commit = () => git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "markers");
+		writeFileSync(join(repo, "nested/tsconfig.json"), "{}");
+		git("add", "."); commit();
+		writeFileSync(join(repo, "go.mod"), "ignored until committed");
+		git("add", ".");
+		const web = { markers: ["tsconfig.json"], pin };
+		process.env.PI_WAVE_VM_GENERATIONS = JSON.stringify([web, { markers: ["go.mod"], pin }]);
+		const start = () => store.initRun("auto", "research", "fixture", undefined, undefined, { dispatchWorkspaceRoot: repo }).runId;
+		const id = start();
+		assert.deepEqual(store.vmGeneration(id), { images: root, pin });
+		commit();
+		assert.throws(start, /combination/);
+		process.env.PI_WAVE_VM_GENERATIONS = JSON.stringify([web, web]);
+		assert.throws(start, /duplicate/);
+		process.env.PI_WAVE_VM_GENERATIONS = "invalid";
+		assert.throws(start, /PI_WAVE_VM_GENERATIONS/);
+		assert.equal(store.vmGeneration(id)?.pin, pin);
+		process.env.PI_WAVE_VM_GENERATION = pin;
+		assert.equal(store.vmGeneration(start())?.pin, pin);
+	} finally {
+		for (const name of ["PI_WAVE_VM_IMAGES", "PI_WAVE_VM_GENERATION", "PI_WAVE_VM_GENERATIONS"]) {
+			if (env[name] === undefined) delete process.env[name]; else process.env[name] = env[name];
+		}
+		store.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 const snapshot = join(import.meta.dirname, "../scripts/vm_snapshot.py");
 
 test("expanded snapshot permits only owned binary replacement", () => {
@@ -44,6 +139,38 @@ for (const [file, ...checks] of [
 		execFileSync("python3", ["-I", "-B", join(import.meta.dirname, "support/vm", file), ...checks], { stdio: "pipe", timeout: 30_000 });
 	});
 }
+
+test("build admission excludes unrelated edits but protects the complete owned subtree", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-build-"));
+	const options = { cwd: root, encoding: "utf8" as const, stdio: "pipe" as const };
+	const git = (...args: string[]) => execFileSync("git", args, options).trim();
+	const put = (path: string, text: string) => writeFileSync(join(root, path), text);
+	try {
+		git("init", "-q");
+		mkdirSync(join(root, "ui"));
+		put("ui/a", "before"); put("tests", "original"); put(".gitignore", "ignored\n");
+		git("add", "."); git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+		const head = git("rev-parse", "HEAD");
+		const build = (...owned: string[]) => execFileSync("python3", ["-ISB", snapshot, head, "--owned"], { ...options, input: JSON.stringify(owned) });
+		put("tests", "private-unstaged");
+		assert.throws(() => execFileSync("python3", ["-ISB", snapshot, head, "--clean"], options), /clean repository/);
+		assert.doesNotMatch(build(), /private/);
+		git("add", "tests"); assert.doesNotMatch(build("ui"), /private/);
+		put("tests", "private-later"); put("journeys", "private-attached");
+		assert.doesNotMatch(build("ui"), /private/);
+		assert.throws(() => build("tests"), /conflict/);
+		assert.throws(() => build("journeys"), /conflict/);
+		assert.throws(() => build("tests/sub"), /conflict/);
+		put("ui/ignored", "private"); assert.throws(() => build("ui"), /conflict/);
+		rmSync(join(root, "ui/ignored")); chmodSync(join(root, "ui/a"), 0o755);
+		assert.throws(() => build("ui"), /conflict/);
+		chmodSync(join(root, "ui/a"), 0o644); git("mv", "ui/a", "moved");
+		for (const path of ["ui", "moved"]) assert.throws(() => build(path), /conflict/);
+		symlinkSync("tests", join(root, "link")); assert.throws(() => build("link/file"), /conflict/);
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "moved");
+		assert.throws(() => build(), /revision changed/);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("VM admission checks raw tracked bytes, index and extra files without running host filters", () => {
 	const root = mkdtempSync(join(tmpdir(), "wave-admission-"));

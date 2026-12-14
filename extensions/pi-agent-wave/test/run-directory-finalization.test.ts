@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { finalizeRunDirectory } from "../index.ts";
+import { createHash } from "node:crypto";
+import { finalizeRunDirectory, retainedDebugEvidence } from "../index.ts";
 import { GraphStore } from "../store.ts";
 
 const directories: string[] = [];
@@ -21,6 +22,18 @@ function fixture(): { root: string; runId: string; privateRunDir: string; store:
 }
 
 describe("run directory finalization", () => {
+	test("only matching private redacted evidence reaches manual collection", () => {
+		const { store, runId } = fixture();
+		try {
+			const attemptKey = "attempt-a";
+			const operationId = "op_a";
+			const evidence = { binding: createHash("sha256").update(attemptKey).digest("hex"), broker: "snapshot.unknown-key", settlement: "FileNotFoundError", checks: [], execution: { output: "TypeError: [redacted]", status: 1, patch: "", program: "raise TypeError()" } };
+			const path = store.retainRunEvidence(runId, "failure-op_a.json", JSON.stringify({ runId, operationId, attemptKey, untrustedDebugEvidence: evidence, workerResult: "private" }));
+			assert.deepEqual(retainedDebugEvidence(store, runId, operationId, attemptKey, path), evidence);
+			assert.equal(retainedDebugEvidence(store, runId, operationId, "attempt-b", path), undefined);
+			assert.equal(retainedDebugEvidence(store, runId, operationId, attemptKey, path + ".elsewhere"), undefined);
+		} finally { store.close(); }
+	});
 	test("a settled operation leaves no run directory and keeps its evidence", () => {
 		const { runId, privateRunDir, store } = fixture();
 		try {

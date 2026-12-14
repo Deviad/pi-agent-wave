@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { generationRules } from "../lib/vm-selection.mjs";
 import { resolveAgentDir, resolveCatalogPath, resolveFzfPath, resolveRoutingPath, resolveVmImages } from "../lib/agent-paths.mjs";
 import { analyzeCatalog, isLocalModel, loadCatalog } from "../lib/catalog.mjs";
 import { parseJsonc } from "../lib/jsonc.mjs";
@@ -121,8 +123,26 @@ export function runDoctor(argv = process.argv.slice(2)) {
 	}
 	const images = resolveVmImages();
 	{
-		const present = images && isAbsolute(images) && ["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(images, name), { throwIfNoEntry: false })?.isFile());
-		checks.push(present ? check("vm-images", "ok", "files present; dispatch verifies digests") : check("vm-images", "fail", `Missing VM images in ${images}; install the pinned kernel and root archive or set PI_WAVE_VM_IMAGES to an absolute directory`));
+		let pins;
+		try { pins = new Set(generationRules().map(rule => rule.pin)); }
+		catch { checks.push(check("vm-images", "fail", "Correct PI_WAVE_VM_GENERATIONS")); }
+		for (const pin of pins ?? []) {
+			let valid = false;
+			if (isAbsolute(images) && /^[a-f0-9]{64}$/.test(pin)) {
+				const base = join(images, "generations", pin);
+				const manifest = join(base, "manifest.json");
+				try {
+					valid = lstatSync(base).isDirectory() && !existsSync(join(base, ".retiring")) &&
+						["manifest.json", "boot", "Image", "base.cpio"].every(name => lstatSync(join(base, name)).isFile()) &&
+						lstatSync(manifest).size <= 65536 && createHash("sha256").update(readFileSync(manifest)).digest("hex") === pin;
+				} catch { /* Missing or unreadable generation. */ }
+			}
+			checks.push(valid ? check("vm-images", "ok", "manifest matches; dispatch verifies payloads") : check("vm-images", "fail", "Restore the selected VM generation or correct PI_WAVE_VM_GENERATION"));
+		}
+		if (pins?.size === 0) {
+			const present = images && isAbsolute(images) && ["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(images, name), { throwIfNoEntry: false })?.isFile());
+			checks.push(present ? check("vm-images", "ok", "files present; dispatch verifies digests") : check("vm-images", "fail", `Missing VM images in ${images}; install the pinned kernel and root archive or set PI_WAVE_VM_IMAGES to an absolute directory`));
+		}
 		checks.push(process.platform === "darwin" && process.arch === "arm64" ? check("vm-platform", "ok", "Apple silicon") : check("vm-platform", "fail", "Apple silicon required"));
 	}
 

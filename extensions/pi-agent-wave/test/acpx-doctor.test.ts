@@ -1,6 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +57,17 @@ describe("doctor ACPX and VM readiness", () => {
 			const result = runDoctor(["--agent-dir", root]);
 			assert.equal(result.checks.some(entry => entry.check.startsWith("agentfs-")), false);
 			assert.equal(result.checks.find(entry => entry.check === "vm-images")?.status, "fail");
+			const pin = createHash("sha256").update("fixture").digest("hex");
+			process.env.PI_WAVE_VM_GENERATION = pin;
+			const base = join(root, "generations", pin);
+			mkdirSync(base, { recursive: true });
+			for (const name of ["manifest.json", "boot", "Image", "base.cpio"]) writeFileSync(join(base, name), "fixture");
+			const status = () => runDoctor(["--agent-dir", root]).checks.find(entry => entry.check === "vm-images")?.status;
+			assert.equal(status(), "ok");
+			writeFileSync(join(base, "manifest.json"), "changed");
+			assert.equal(status(), "fail");
 		} finally {
+			delete process.env.PI_WAVE_VM_GENERATION;
 			delete process.env.PI_WAVE_VM_IMAGES;
 			Object.assign(process.env, saved);
 			rmSync(root, { recursive: true, force: true });

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -1191,6 +1192,9 @@ def prepare_acpx_attempt(
     }
     from vm_dispatch import configure
     try:
+        build = run_dir / 'vm-build.json'
+        if build.exists():
+            resource['vm_build'] = json.loads(build.read_bytes())
         projection = run_dir / 'vm-applied.json'
         applied = json.loads(projection.read_bytes()) if projection.exists() else None
         manifest = run_dir / 'vm-inputs.json'
@@ -1199,6 +1203,8 @@ def prepare_acpx_attempt(
             raise ValueError('invalid VM input manifest')
         if args.command_json:
             resource['vm_command'] = json.loads(args.command_json)
+        if getattr(args, 'vm_generation', None) is not None:
+            resource['vm_generation'] = args.vm_generation
         if getattr(args, 'vm_nat', False):
             resource['vm_nat'] = True
             if getattr(args, 'vm_dns', None):
@@ -1856,12 +1862,12 @@ def redact_failure_text(value: str) -> str:
     return value
 
 
-def _read_text_tail(path: Path, limit: int) -> str:
+def _read_text_tail(path: Path, limit: int, clean: Callable[[str], str] = redact_failure_text) -> str:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    return redact_failure_text(text[-limit:])
+    return clean(text)[-limit:]
 
 
 def read_settlement_evidence(evidence_path: Path) -> dict[str, Any] | None:
@@ -1887,7 +1893,7 @@ def worker_stream_source(resource: dict[str, Any]) -> Path | None:
 
 
 def vm_provider_failure(resource: dict[str, Any]) -> str | None:
-    from vm_diagnostic import PROVIDER_FAILURE
+    from vm_diagnostic import TERMINAL_FAILURE
     source = worker_stream_source(resource)
     events = _recent_worker_events(source, 1) if source else []
     if not events or not isinstance(events[0], dict) or events[0].get('jsonrpc') != '2.0':
@@ -1896,7 +1902,7 @@ def vm_provider_failure(resource: dict[str, Any]) -> str | None:
     if not isinstance(error, dict) or error.get('code') != -32603:
         return None
     message = error.get('message')
-    return message if isinstance(message, str) and PROVIDER_FAILURE.fullmatch(message) else None
+    return message if isinstance(message, str) and TERMINAL_FAILURE.fullmatch(message) else None
 
 
 def _stream_tail(path: Path, limit: int) -> str:
@@ -1912,13 +1918,18 @@ def _stream_tail(path: Path, limit: int) -> str:
     return "".join(f"{redact_failure_text(line)[:FAILURE_DIAGNOSTIC_EVENT_CHARS]}\n" for line in lines[-limit:])
 
 
-def _recent_worker_events(path: Path, limit: int) -> list[object]:
+def _recent_worker_events(path: Path, limit: int, clean: Callable[[Any], Any] | None = None) -> list[object]:
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     events: list[object] = []
     for line in lines[-limit:]:
+        if clean is not None:
+            try:
+                line = json.dumps(clean(json.loads(line)), ensure_ascii=True)
+            except (ValueError, RecursionError):
+                line = '[unparseable VM event omitted]'
         try:
             events.append(json.loads(redact_failure_text(line)[:FAILURE_DIAGNOSTIC_EVENT_CHARS]))
         except json.JSONDecodeError:
@@ -2101,12 +2112,24 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
     run_dir = Path(str(resource.get("run_dir", "")))
     if not attempt_dir.is_dir() or not run_dir.is_dir():
         return None
+    vm = bool(resource.get('vm_request'))
+    debug = None
+    sanitize: Callable[[Any], Any] = redact_failure_text
+    if vm:
+        from vm_evidence import load, safe_sanitizer
+        sanitize = safe_sanitizer(attempt_dir)
+        try:
+            debug = load(attempt_dir / 'vm.json', str(resource.get('acpx_attempt_key', '')),
+                         resource.pop('vm_settlement_trace', None))
+        except (OSError, ValueError, RecursionError):
+            pass
     result: object = {}
     result_path = attempt_dir / "worker-result.json"
     if result_path.exists():
         try:
-            result = json.loads(redact_failure_text(result_path.read_text(encoding="utf-8")))
-        except (json.JSONDecodeError, OSError):
+            raw = result_path.read_text(encoding='utf-8')
+            result = json.loads(raw if vm else redact_failure_text(raw))
+        except (ValueError, OSError, RecursionError):
             result = {"unreadable": True}
     terminal = result.get("terminal") if isinstance(result, dict) else None
     suffix = str(resource.get("operation_id") or attempt_dir.name)
@@ -2130,6 +2153,9 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
             data = link.read_bytes()
             observed = hashlib.sha256(data).hexdigest()
             if observed == item["sha256"]:
+                continue
+            if vm:
+                changed_configuration.append({'name': link.name, 'expectedSha256': item['sha256'], 'observedSha256': observed})
                 continue
             retained = run_dir / f"changed-configuration-{suffix}-{index}-{link.name}"
             write_private_bytes(retained, data)
@@ -2158,11 +2184,17 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
         "workerExit": resource.get("worker_exit"),
         "changedConfiguration": changed_configuration,
         # A prompt or a failed ensure writes its stderr beside its result; a close run writes worker-close.stderr.txt.
-        "stderrTail": _read_text_tail(next((path for path in (attempt_dir / "runtime-output" / "worker.stderr.txt", attempt_dir / "worker.stderr.txt") if path.is_file()), attempt_dir / "worker.stderr.txt"), FAILURE_DIAGNOSTIC_STDERR_BYTES),
-        "closeStderrTail": _read_text_tail(attempt_dir / "worker-close.stderr.txt", FAILURE_DIAGNOSTIC_STDERR_BYTES),
-        "recentEvents": _recent_worker_events(worker_stream_source(resource) or attempt_dir / "worker.stdout.ndjson", FAILURE_DIAGNOSTIC_EVENT_LIMIT),
+        "stderrTail": _read_text_tail(next((path for path in (attempt_dir / "runtime-output" / "worker.stderr.txt", attempt_dir / "worker.stderr.txt") if path.is_file()), attempt_dir / "worker.stderr.txt"), FAILURE_DIAGNOSTIC_STDERR_BYTES, sanitize),
+        "closeStderrTail": _read_text_tail(attempt_dir / "worker-close.stderr.txt", FAILURE_DIAGNOSTIC_STDERR_BYTES, sanitize),
+        "recentEvents": _recent_worker_events(worker_stream_source(resource) or attempt_dir / "worker.stdout.ndjson", FAILURE_DIAGNOSTIC_EVENT_LIMIT, sanitize if vm else None),
         **startup_evidence,
     }
+    if vm:
+        if debug:
+            bundle['untrustedDebugEvidence'] = debug
+        for key in ('reason', 'workerResult', 'stderrTail', 'closeStderrTail', 'recentEvents', 'untrustedDebugEvidence'):
+            if key in bundle:
+                bundle[key] = sanitize(bundle[key])
     path = run_dir / f"failure-{suffix}.json"
     write_private(path, json.dumps(bundle, indent=2, sort_keys=True) + "\n")
     return path
@@ -2440,7 +2472,12 @@ def retain_incomplete_capture(run_dir: Path, resource: dict[str, Any], evidence_
     if source is None:
         return None
     retained = run_dir / f"runtime-capture-{slugify(str(resource['agent']))}.ndjson"
-    write_private(retained, _stream_tail(source, FAILURE_DIAGNOSTIC_EVENT_LIMIT))
+    if resource.get('vm_request'):
+        from vm_evidence import safe_sanitizer
+        events = _recent_worker_events(source, FAILURE_DIAGNOSTIC_EVENT_LIMIT, safe_sanitizer(Path(resource['attempt_dir'])))
+        write_private(retained, ''.join(json.dumps(event) + '\n' for event in events))
+    else:
+        write_private(retained, _stream_tail(source, FAILURE_DIAGNOSTIC_EVENT_LIMIT))
     return retained
 
 
@@ -2508,8 +2545,14 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
             try:
                 resource['vm_exclusions'], vm_delta = collect(resource)
             except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-                cause = vm_provider_failure(resource) if isinstance(error, FileNotFoundError) else None
-                raise DelegateError(cause or f'VM settlement refused: {type(error).__name__}') from error
+                from vm_diagnostic import settlement_code
+                code = settlement_code(error) if isinstance(error, ValueError) else type(error).__name__
+                missing_execution = (isinstance(error, FileNotFoundError) and
+                                     error.filename == str(Path(resource['vm_request']).with_suffix('.execution')))
+                cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
+                from vm_evidence import settlement_trace
+                resource['vm_settlement_trace'] = settlement_trace(error, code)
+                raise DelegateError(cause or f'VM settlement refused: {code}') from None
         if kind in ("coding", "operational"):
             if resource.get("read_only") is True:
                 raise DelegateError(f"{kind} settlement requires an owned-write attempt")
@@ -2673,6 +2716,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--fallback-reason")
     start_parser.add_argument('--vm-nat', action='store_true')
     start_parser.add_argument('--vm-dns')
+    start_parser.add_argument("--vm-generation", help="required prepared VM manifest digest")
     start_parser.add_argument("--vm-images", help="require diskless VM execution with pinned images from this directory")
     start_parser.add_argument("--vm-review-revision", help="frozen evidence-only review digest")
     start_parser.add_argument("--no-terminal", action="store_true", help="disable ACP terminal capability for evidence-only review")

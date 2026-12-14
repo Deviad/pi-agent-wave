@@ -10,6 +10,7 @@ import { canonical, parseRuntimeContent, runtimeDigest, type RuntimeContent } fr
 interface FileImage { readonly content: RuntimeContent; readonly mode: number }
 interface Entry { readonly path: string; readonly before: FileImage | null; readonly after: FileImage | null }
 interface Manifest {
+	readonly vmRepository?: true;
 	readonly version: 1;
 	readonly workspace: string;
 	readonly baseRevision: string;
@@ -36,6 +37,7 @@ export interface IntegrationStatus {
 	readonly overrideReason: string | null;
 }
 export interface IntegrationInput {
+	readonly vmRepository?: true;
 	readonly workspace: string;
 	readonly baseRevision: string;
 	readonly candidateId: string;
@@ -45,6 +47,18 @@ export interface IntegrationInput {
 	readonly gitChecks?: boolean;
 	/** Recorded verbatim when the caller integrated past a running sibling; never inferred. */
 	readonly overrideReason?: string | null;
+}
+
+function validateVmCheckout(workspace: string, revision: string, owned: readonly string[]): void {
+	try {
+		execFileSync("python3", ["-ISB", join(import.meta.dirname, "../scripts/vm_snapshot.py"), revision, "--owned"], {
+			cwd: workspace, input: JSON.stringify(owned), stdio: ["pipe", "ignore", "pipe"], timeout: 60_000,
+		});
+	} catch (error) {
+		const stderr = object(error) && Buffer.isBuffer(error.stderr) ? error.stderr.toString() : "";
+		const path = /VM local conflict at ([a-zA-Z0-9._/-]+):/.exec(stderr)?.[1];
+		throw new Error(`VM checkout conflict${path ? ` at ${path}` : " or admission unavailable"}; verify HEAD, index and owned paths before placement`);
+	}
 }
 
 function relativePath(path: string): string {
@@ -71,6 +85,7 @@ function parseManifest(raw: string): Manifest {
 		...(value.newDirectories === undefined ? {} : { newDirectories: value.newDirectories.map((path: unknown) => relativePath(text(path))) }),
 		version: 1, workspace: text(value.workspace), baseRevision: text(value.baseRevision), candidateId: text(value.candidateId),
 		gitChecks: value.gitChecks !== false,
+		...(value.vmRepository === true ? { vmRepository: true } : {}),
 		ownedPaths: value.ownedPaths.map((path) => relativePath(text(path))),
 		entries: value.entries.map((entry: unknown) => {
 			if (!object(entry)) throw new Error("invalid integration entry");
@@ -145,8 +160,7 @@ export class RuntimeIntegration {
 		return row;
 	}
 
-	/** Only retained postimages, never bytes from a dirty working tree. */
-	acceptedVmFiles(runId: string, workspace: string): { revision: string; path: string; text: string }[] {
+	private acceptedManifests(runId: string, workspace: string): Manifest[] {
 		const root = realpathSync(workspace);
 		const rows = this.db.query<{ id: string; candidate_id: string }, [string, string]>(`
 			SELECT i.id, a.candidate_id FROM runtime_attempts a
@@ -156,11 +170,33 @@ export class RuntimeIntegration {
 			AND i.workspace=? AND i.state='applied' AND NOT EXISTS (
 				SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)
 			ORDER BY i.id`).all(runId, root);
-		let remaining = 16 * 1024 * 1024;
-		return rows.flatMap(({ id, candidate_id }) => {
+		return rows.map(({ id, candidate_id }) => {
 			const row = this.row(id);
 			const manifest = parseManifest(row.manifest_json);
 			if (row.state !== "applied" || manifest.candidateId !== candidate_id || manifest.workspace !== root || !manifest.gitChecks) throw new Error("VM integration binding mismatch");
+			return manifest;
+		});
+	}
+
+	publishAccepted(runId: string, workspace: string, target: string, revision: string, expected: number): IntegrationStatus {
+		const candidateId = `publication:${runId}`;
+		const previous = this.forCandidate(target, candidateId);
+		if (previous) return this.apply(previous.id);
+		const manifests = this.acceptedManifests(runId, workspace);
+		if (!manifests.length || manifests.length !== expected || manifests.some(m => !m.vmRepository || m.baseRevision !== revision)) throw new Error('missing or stale build integrations');
+		const changes = manifests.flatMap(m => m.entries.map(({ path, after }) => {
+			if (!after || after.mode !== 0o644) throw new Error('unsupported publication image');
+			return { path, after: after.content, mode: after.mode };
+		}));
+		const prepared = this.prepare({ candidateId, workspace: target, baseRevision: revision, vmRepository: true,
+			ownedPaths: [...new Set(manifests.flatMap(m => m.ownedPaths))], changes });
+		return this.apply(prepared.id);
+	}
+
+	/** Only retained postimages, never bytes from a dirty working tree. */
+	acceptedVmFiles(runId: string, workspace: string): { revision: string; path: string; text: string }[] {
+		let remaining = 16 * 1024 * 1024;
+		return this.acceptedManifests(runId, workspace).flatMap(manifest => {
 			return manifest.entries.map(({ path, after }) => {
 				if (!after || after.mode !== 0o644) throw new Error("unsupported VM integration image");
 				const bytes = this.content.read(after.content, Math.min(4 * 1024 * 1024, remaining));
@@ -309,7 +345,7 @@ export class RuntimeIntegration {
 				const manifest = parseManifest(previous.manifest_json);
 				const changes = manifest.entries.map((entry) => ({ path: entry.path, after: entry.after?.content ?? null, mode: entry.after?.mode ?? 0o644 }));
 				const requested = input.changes.map((change) => ({ ...change, mode: change.after === null ? 0o644 : change.mode }));
-				if (manifest.baseRevision !== input.baseRevision || manifest.gitChecks !== gitChecks || canonical(manifest.ownedPaths) !== canonical(ownedPaths) || canonical(changes) !== canonical(requested)) throw new Error("conflicting candidate integration");
+				if (manifest.baseRevision !== input.baseRevision || manifest.gitChecks !== gitChecks || manifest.vmRepository !== input.vmRepository || canonical(manifest.ownedPaths) !== canonical(ownedPaths) || canonical(changes) !== canonical(requested)) throw new Error("conflicting candidate integration");
 				for (const entry of manifest.entries) { if (entry.before) this.content.verify(entry.before.content); if (entry.after) this.content.verify(entry.after.content); }
 				return this.get(previous.id);
 			}
@@ -322,6 +358,7 @@ export class RuntimeIntegration {
 			if (active) throw new Error("workspace has an active integration");
 			const seen: string[] = [];
 			const newDirectories = new Set<string>();
+			if (input.vmRepository) validateVmCheckout(workspace, input.baseRevision, ownedPaths);
 			const entries = input.changes.map((change): Entry => {
 				const path = relativePath(change.path);
 				if (!ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`))) throw new Error("unowned integration path");
@@ -329,7 +366,7 @@ export class RuntimeIntegration {
 				seen.push(path);
 				const before = this.snapshot(workspace, path, true, gitChecks);
 				if (before && input.baseRevision === "vm-create-only") throw new Error("VM destination exists");
-				if (gitChecks) {
+				if (gitChecks && !input.vmRepository) {
 					const status = execFileSync("git", ["--literal-pathspecs", "-C", workspace, "status", "--porcelain", "--untracked-files=all", "--", path], { encoding: "utf8", timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
 					// A path this journal already applied and nobody committed is the graph's own doing, not the
 					// operator's: rounds hand their output to each other through the workspace, so the duty to commit
@@ -350,7 +387,7 @@ export class RuntimeIntegration {
 				return { path, before, after };
 			});
 			const created = [...newDirectories].sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : a > b ? 1 : 0));
-			const manifest: Manifest = { version: 1, workspace, baseRevision: input.baseRevision, candidateId: text(input.candidateId), ownedPaths, entries, gitChecks, ...(created.length ? { newDirectories: created } : {}) };
+			const manifest: Manifest = { version: 1, workspace, baseRevision: input.baseRevision, candidateId: text(input.candidateId), ownedPaths, entries, gitChecks, ...(input.vmRepository ? { vmRepository: true } : {}), ...(created.length ? { newDirectories: created } : {}) };
 			const id = runtimeDigest(manifest);
 			// The override is not part of the manifest: it records how this integration came to be prepared, not
 			// what it does, so it must not change the digest two identical candidates share.
@@ -420,6 +457,9 @@ export class RuntimeIntegration {
 			}
 			if (row.direction === "rollback" && direction === "apply") throw new Error("integration is rolling back");
 			const manifest = parseManifest(row.manifest_json);
+			if (manifest.vmRepository && row.state === "prepared" && direction === "apply") {
+				validateVmCheckout(manifest.workspace, manifest.baseRevision, manifest.ownedPaths);
+			}
 			try {
 				if (realpathSync(manifest.workspace) !== manifest.workspace || (manifest.gitChecks && git(manifest.workspace, "HEAD") !== manifest.baseRevision)) throw new Error("integration base revision changed");
 				const observed = manifest.entries.map((entry) => {

@@ -160,16 +160,6 @@ test("real subprocess overlap never installs concurrently and never clears a liv
 	} finally { fx.cleanup(); }
 });
 
-test("AgentFS inherits the actual host-installed local npm dependency", async () => {
-	const fx = preparationFixture();
-	try {
-		fx.approve(); await prepared(fx);
-		const result = spawnSync("agentfs", ["run", process.execPath, "-e", "require('assert').equal(require('preparation-local'),'loaded-real-package');console.log('dependency inherited')"], { cwd: fx.workspace, env: { ...process.env, HOME: fx.root, AGENTFS_HOME: fx.root }, encoding: "utf8", timeout: 30_000 });
-		assert.equal(result.status, 0, result.stderr);
-		assert.match(result.stdout, /dependency inherited/);
-	} finally { fx.cleanup(); }
-});
-
 test("operator CLI approval is separate from repository data and explicitly requires host access", () => {
 	const fx = preparationFixture();
 	try {

@@ -286,74 +286,13 @@ describe("end to end: a home run places changes and undoes them after the run en
  * Runs prepare_acpx_attempt offline (no model is dispatched) and returns the resource, the prompt and the
  * runtime-settle configuration the launcher would write for a coding settlement.
  */
-function prepareLauncher(workspace: string, extraArgv: readonly string[]): { resource: Record<string, unknown>; prompt: string; settle: Record<string, unknown> | { error: string } } {
-	const privateDir = join(scratch("home-launcher-"), "private");
-	mkdirSync(privateDir, { mode: 0o700 });
-	const script = `
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import delegate_core as core
-core.ACTIVE_TRANSPORT = 'headless'
-base, private = Path(sys.argv[2]), Path(sys.argv[3])
-home = private / 'provider-home'
-(home / '.codex').mkdir(parents=True)
-(home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'offline-fixture-not-a-credential'}))
-os.environ['HOME'] = str(home)
-os.environ['CODEX_HOME'] = str(home / '.codex')
-os.environ.pop('PI_CLAUDE_OAUTH_TOKEN_FILE', None)
-os.chdir(base)
-model = 'openai-codex/gpt-5.6-sol'
-argv = ['start', str(private), 'implementer', '--node', 'implement', '--model', model, '--access-mode', 'owned-write', '--owned-paths-json', json.dumps(['.'] if '--workspace-mode' in sys.argv[4] else ['owned.txt'])]
-argv += json.loads(sys.argv[4])
-args = core.build_parser().parse_args(argv)
-task = private / 'task.md'
-task.write_text('Offline preparation fixture; do not dispatch a model.')
-resource, _ = core.prepare_acpx_attempt(private, args, {'run_label': 'home-fixture'}, 'fixture-worker', model, task, 'implement')
-try:
-    settle = core.runtime_settle_config(resource, 'coding', private / 'snapshot.db', private / 'evidence.json')
-except core.DelegateError as error:
-    settle = {'error': str(error)}
-print(json.dumps({'resource': {k: resource.get(k) for k in ('workspace_mode', 'base_revision', 'owned_paths', 'base_dir')}, 'prompt': Path(resource['prompt_file']).read_text(), 'settle': settle}))
-`;
-	const result = spawnSync("python3", ["-c", script, new URL("../scripts", import.meta.url).pathname, workspace, privateDir, JSON.stringify(extraArgv)], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
-	assert.equal(result.status, 0, result.stderr);
-	return JSON.parse(result.stdout);
-}
-
-describe("launcher: workspace mode", () => {
-	test("home mode records the mode, instructs the worker, and settles with whole-base ownership and no Git base", () => {
-		const workspace = realpathSync(scratch("home-launcher-ws-"));
-		const prepared = prepareLauncher(workspace, ["--workspace-mode", "home"]);
-		assert.equal(prepared.resource.workspace_mode, "home");
-		assert.equal(prepared.resource.base_revision, null);
-		assert.deepEqual(prepared.resource.owned_paths, [workspace]);
-		assert.match(prepared.prompt, /working directory is the operator's home workspace/);
-		assert.match(prepared.prompt, /relative to the current directory/);
-		assert.match(prepared.prompt, /do not commit/i);
-		assert.ok(!("error" in prepared.settle), JSON.stringify(prepared.settle));
-		const settle = prepared.settle as Record<string, unknown>;
-		assert.equal(settle.ownWholeBase, true);
-		assert.equal(settle.baseRevision, "none");
-		assert.equal(settle.kind, "coding");
-	});
-
-	test("repository mode is unchanged: no home instruction, no whole-base ownership, Git base required", () => {
-		const workspace = realpathSync(scratch("home-launcher-repo-"));
-		writeFileSync(join(workspace, "owned.txt"), "x");
-		const prepared = prepareLauncher(workspace, []);
-		assert.equal(prepared.resource.workspace_mode, "repository");
-		assert.doesNotMatch(prepared.prompt, /home workspace/);
-		assert.match(JSON.stringify(prepared.settle), /requires a Git base revision/);
-	});
-});
 
 // A route with no credential anywhere: a dispatch that passes every precondition stops at the worker
 // preflight, which is how the launch arguments are observed without spending a model.
 const DEAD_ROUTE = "nosuchproviderxyz/dead-route";
 
 describe("dispatch of a home run", () => {
-	test("launches from the workspace root, skips the Git precondition, and passes home mode with whole-base ownership", async () => {
+	test("launches from the workspace root, skips the Git precondition, and passes explicit VM home ownership", async () => {
 		const root = scratch("home-dispatch-");
 		const home = realpathSync(scratch("home-dispatch-home-"));
 		const sessionDir = join(root, "elsewhere");
@@ -361,7 +300,9 @@ describe("dispatch of a home run", () => {
 		const saved = { home: process.env.HOME, agentDir: process.env.PI_CODING_AGENT_DIR, db: process.env.DELEGATE_GRAPH_DB, herdr: process.env.HERDR_ENV, workspace: process.env.HERDR_WORKSPACE_ID, tab: process.env.HERDR_TAB_ID };
 		try {
 			process.env.HOME = home;
+			mkdirSync(join(home, "workspace"));
 			process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+			process.env.PI_WAVE_VM_IMAGES = root;
 			process.env.DELEGATE_GRAPH_DB = join(root, "graph", "graph.db");
 			delete process.env.HERDR_ENV; delete process.env.HERDR_WORKSPACE_ID; delete process.env.HERDR_TAB_ID;
 			mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
@@ -386,13 +327,13 @@ describe("dispatch of a home run", () => {
 			} as unknown as ExtensionAPI);
 			const call = async (params: Record<string, unknown>) => JSON.parse((await tool.execute("call", params, undefined, () => {}, { cwd: sessionDir } as ExtensionContext)).content[0].text);
 
-			const init = await call({ op: "init", story: "home-dispatch", graph: "build", task: "Edit configuration", workspaceRoot: "~" });
+			const init = await call({ op: "init", story: "home-dispatch", graph: "build", task: "Edit configuration", workspaceRoot: join(home, "workspace") });
 			assert.equal(init.error, undefined, JSON.stringify(init));
 			const runId: string = init.state.runId;
 			const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 			let operationId: string;
 			try {
-				assert.equal(store.getRun(runId).workspace_root, home, "~ resolves to the real HOME");
+				assert.equal(store.getRun(runId).workspace_root, join(home, "workspace"));
 				const plan = store.next(runId).operations[0]!;
 				const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: plan.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: DEAD_ROUTE, agent: selectAcpAgent(DEAD_ROUTE) });
 				store.beginRuntimeAttempt({ identity, sessionId: "dg-plan", requestId: null, policyDigest: store.policy(runId).digest });
@@ -408,10 +349,10 @@ describe("dispatch of a home run", () => {
 			assert.equal(invocations.some((item) => item.command === "git" && item.args.includes("--verify")), false, "no Git precondition probe");
 			const start = invocations.find((item) => item.args.includes("start"));
 			assert.ok(start, `the launcher was started: ${JSON.stringify(invocations.map((item) => item.args.slice(0, 6)))}`);
-			assert.equal(start.cwd, home, "the launcher runs in the workspace root, not the session directory");
+			assert.equal(start.cwd, join(home, "workspace"), "the launcher runs in the workspace root, not the session directory");
 			const flag = (name: string) => start.args[start.args.indexOf(name) + 1];
 			assert.equal(flag("--workspace-mode"), "home");
-			assert.equal(flag("--owned-paths-json"), JSON.stringify(["."]));
+			assert.equal(flag("--owned-paths-json"), JSON.stringify([".config/app/config.toml"]));
 		} finally {
 			for (const [key, value] of Object.entries({ HOME: saved.home, PI_CODING_AGENT_DIR: saved.agentDir, DELEGATE_GRAPH_DB: saved.db, HERDR_ENV: saved.herdr, HERDR_WORKSPACE_ID: saved.workspace, HERDR_TAB_ID: saved.tab })) {
 				if (value === undefined) delete process.env[key]; else process.env[key] = value;

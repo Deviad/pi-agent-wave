@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { renderStatus } from '../commands.ts';
+import { watchRun } from '../index.ts';
+import { readProgress, renderProgress } from '../lib/vm-progress.ts';
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { resolveFixtureModel } from "./support/isolated-routing.ts";
@@ -79,17 +83,84 @@ function newRun(store: GraphStore, story: string): { runId: string; operationId:
 }
 
 /** Registers a headless worker bound to the real cancel script the driver created, exactly as dispatch does. */
-function registerFor(store: GraphStore, dir: string, runId: string, operationId: string, cancelScript: string, attemptKey: string): string {
+function registerFor(store: GraphStore, dir: string, runId: string, operationId: string, cancelScript: string, attemptKey: string, runDirectory?: string): string {
 	const operation = store.getOperation(operationId);
 	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: "thinker", modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel: MODEL, agent: "codex" });
 	const attemptDir = join(dir, "provenance");
 	mkdirSync(attemptDir, { recursive: true });
-	const agentId = store.registerAgent({ runId, name: "dg-liveview-thinker", node: operation.node, role: "thinker", transport: "headless", selectedModel: MODEL, modelAttempt: operation.model_attempt, acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
+	const agentId = store.registerAgent({ runId, runDirectory, name: "dg-liveview-thinker", node: operation.node, role: "thinker", transport: "headless", selectedModel: MODEL, modelAttempt: operation.model_attempt, acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
 	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
 	return identity.attemptKey;
 }
 
 describe("headless live view", () => {
+	test('broker milestones survive reconnect and agree across watch, status, detail and viewer', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'live-progress-')); dirs.push(dir);
+		const store = new GraphStore({ dbPath: join(dir, 'graph.db') });
+		try {
+			const run = newRun(store, 'progress');
+			const runDir = join(dir, 'runs', 'delegate-graph-herdr-progress');
+			const name = 'dg-liveview-thinker';
+			const folder = join(runDir, 'acpx', name);
+			mkdirSync(folder, { recursive: true });
+			const attemptKey = registerFor(store, dir, run.runId, run.operationId, join(folder, 'cancel-acpx.sh'), 'progress', runDir);
+			const data = { attempt: createHash('sha256').update(attemptKey).digest('hex'), sequence: 4, phase: 'provider', at: 10000, calls: 2, snapshot: 'indexed', reads: 8, repeats: 1, correction: true, reason: 'syntax' };
+			const publish = (changes: object) => writeFileSync(join(folder, 'vm-progress.json'), JSON.stringify({ ...data, ...changes }), { mode: 0o600 });
+			const view = () => readProgress(runDir, name, attemptKey);
+			assert.equal(renderProgress(view()), 'no progress reported');
+			publish({});
+			assert.match(renderProgress(view(), 11000), /last progress 1s ago/);
+			assert.match(renderProgress(view(), 16000), /last progress 6s ago/);
+			for (const stale of [{ sequence: 1 }, { sequence: 4 }, { sequence: 5, attempt: 'other' }, { sequence: 5, reason: 'secret' }]) {
+				publish({ phase: 'finished', ...stale });
+				assert.equal(view()?.phase, 'provider');
+			}
+			publish({ sequence: 6, phase: 'check', at: 18000 });
+			const row = watchRun(store, run.runId).agents[0];
+			assert.equal(row.vmProgress?.at, 18000);
+			const show = () => attemptDetail(store, { ...run, number: 1, attemptKey }).liveOutput.join('\n');
+			const draft = (sequence: number, text: string, call = 2) => writeFileSync(join(folder, 'vm-draft.json'), JSON.stringify({ attempt: data.attempt, sequence, text, call, truncated: false, finalOnly: false }), { mode: 0o600 });
+			draft(1, 'old', 1);
+			assert.match(show(), /No public text yet/);
+			draft(2, 'First line 🌊');
+			assert.match(show(), /First line 🌊/);
+			draft(1, 'obsolete');
+			assert.doesNotMatch(show(), /obsolete/);
+			draft(2, 'First line 🌊');
+			assert.doesNotMatch(JSON.stringify(row), /First line/);
+			const detail = attemptDetail(store, { ...run, number: 1, attemptKey });
+			for (const text of [row.lastActivity, detail.liveOutputNote, renderStatus(store, run.runId), renderProgress(view())]) {
+				assert.match(text ?? '', /running check .*8\/8 reads used, 1 repeated .*correction: used .*rejection: syntax/);
+			}
+			// Fresh viewer process: no access to the supervisor's in-memory cache.
+			const viewer = spawn(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../scripts/worker-view.ts')], {
+				env: { WAVE_VIEW_DB: join(dir, 'graph.db'), WAVE_VIEW_KEY: attemptKey }, timeout: 5000,
+			});
+			try {
+				const first = await new Promise<string>((resolve, reject) => {
+					viewer.stdout.once('data', chunk => resolve(String(chunk)));
+					viewer.once('error', reject);
+					viewer.once('exit', () => reject(new Error('viewer exited without a frame')));
+				});
+				assert.match(first, /running check .*8\/8 reads used, 1 repeated/);
+				assert.match(first, /Live draft .*call 2[\s\S]*First line 🌊/);
+				assert.doesNotMatch(first, /Second line/);
+				const second = new Promise<string>((resolve, reject) => {
+					viewer.stdout.once('data', chunk => resolve(String(chunk)));
+					viewer.once('exit', () => reject(new Error('viewer exited before second frame')));
+				});
+				draft(3, 'First line 🌊\nSecond line');
+				assert.match(show(), /First line 🌊[\s\S]*Second line/);
+				assert.match(await second, /Live draft .*call 2[\s\S]*First line 🌊[\s\S]*Second line/);
+			} finally { viewer.kill(); }
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', error: 'test', exitCode: 1 } });
+			publish({ sequence: 7, phase: 'submitted' });
+			draft(4, 'late');
+			assert.doesNotMatch(show(), /Live draft|late/);
+			assert.doesNotMatch(renderStatus(store, run.runId), /proposal submitted/);
+			assert.equal(watchRun(store, run.runId).agents.length, 0);
+		} finally { store.close(); }
+	});
 	test("a running headless worker's view shows the lines its supervisor publishes", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "live-view-")); dirs.push(dir);
 		const worker = await startLiveWorker();

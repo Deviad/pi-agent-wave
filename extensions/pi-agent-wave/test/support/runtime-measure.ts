@@ -1,11 +1,11 @@
 #!/usr/bin/env -S node --experimental-strip-types
 /**
- * Matched live measurement of the two result contracts on the real research graph or the real build graph.
+ * Live runtime-v1 measurement on the research, build or operations graph.
  *
  * Default and --dry-run print the plan and start nothing. --preflight checks executables, VM image
  * availability and the selected provider credential without dispatching. Only --execute spends provider
- * credits: it drives the production delegate_graph tool, with real ACPX/AgentFS workers on the Pi
- * adapter, through the same task N times, and records
+ * credits: it drives the production delegate_graph tool with headless VM workers on the
+ * selected route through the same task N times, and records
  * monotonic phase durations, attempts, retries, fallbacks and outcomes. The driver acts as the
  * supervisor: it supplies fixed fan-out slices, integrates a runtime coding candidate through
  * op=integrate before deciding it, reads review/test/audit verdicts from the worker (the final
@@ -118,6 +118,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const now = () => performance.now();
 interface Timed { readonly kind: string; readonly operationId: string | null; readonly node: string | null; readonly ms: number; readonly detail: Record<string, unknown> }
 interface RunRecord {
+	cancelledRunId?: string;
 	contract: string; repeat: number; runId: string | null; runRoot: string | null; startedAt: string; finishedAt: string | null; totalMs: number | null; finalStatus: string | null; terminal: boolean;
 	dispatches: number; collects: number; completions: number; retries: number; modelFallbacks: number; parked: boolean; failures: string[]; postSettlementFailures: string[]; phases: Timed[]; operations: Record<string, unknown>[];
 	privateRunDirs: string[]; progress: { kind: string; at: number; details: Record<string, unknown> }[]; ledgerPath: string | null; error: string | null;
@@ -216,6 +217,30 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 	};
 	try {
 		const tool = await loadTool(dbPath);
+		if (flag("--matrix-lifecycle")) {
+			const invoke = async (params: Record<string, unknown>) => parsed(await tool.execute(params, progress, ctx));
+			const probe = await invoke({ op: "init", graph: "research", story: "matrix-cancel", task: RESEARCH_TASK,
+				modelPolicy: { kind: "model", model, reason: "VM cancellation probe" } });
+			const runId = probe.state.runId;
+			const [operation] = (await invoke({ op: "next", runId })).operations;
+			const started = await invoke({ op: "dispatch", runId, operationId: operation.id, transport });
+			const stopped = await invoke({ op: "cancel", runId, operationId: operation.id });
+			if (started.error || started.dispatched === false || stopped.status !== "cancelled" || stopped.failed.length || stopped.cancelled.length !== 1) {
+				throw new Error("matrix cancellation was not confirmed");
+			}
+			const { GraphStore } = await import("../../store.ts");
+			const reopened = new GraphStore({ dbPath });
+			try {
+				const attempt = reopened.runtimeAttemptByOperation(operation.id);
+				const agents = reopened.agents(runId);
+				if (reopened.getState(runId).status !== "cancelled" || reopened.getOperation(operation.id).status !== "cancelled" ||
+					agents.length !== 1 || agents[0].transport !== "headless" || agents[0].selected_model !== model ||
+					agents[0].acp_agent !== adapter || attempt?.processState !== "cancelled" || attempt.candidate) {
+					throw new Error("matrix cancellation was not durable");
+				}
+				record.cancelledRunId = runId;
+			} finally { reopened.close(); }
+		}
 		const init = await timed("init", null, null, () => tool.execute({ op: "init", story: `measure-${graph}-${contract}-${repeat}`, graph, task: TASK, modelPolicy: { kind: "model", model, reason: "matched live measurement" }, ...(graph === "operations" ? { commands: operationsCommands(repo), inputs: [{ name: "search.mjs", path: join(repo, "search.mjs") }] } : {}) }, progress, ctx).then(parsed));
 		if (init.error) throw new Error(`init failed: ${init.error}`);
 		const runId: string = init.state.runId; record.runId = runId;
@@ -307,6 +332,19 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 		const { GraphStore } = await import("../../store.ts");
 		const store = new GraphStore({ dbPath });
 		try {
+			if (flag("--matrix-lifecycle")) {
+				const agents = store.agents(runId);
+				if (agents.length !== record.completions || agents.some(agent => agent.transport !== "headless" ||
+					agent.acp_agent !== adapter || agent.selected_model !== model || !agent.run_directory || existsSync(agent.run_directory))) {
+					throw new Error("matrix headless cleanup evidence missing");
+				}
+				for (const operation of store.operations(runId)) {
+					const attempt = store.runtimeAttemptByOperation(operation.id);
+					if (attempt?.processState !== "exited" || !attempt.candidate?.answer || !readContent(dbPath, attempt.candidate.answer).trim()) {
+						throw new Error("matrix retained answer missing");
+					}
+				}
+			}
 			record.operations = store.operations(runId).map((operation) => ({ id: operation.id, node: operation.node, status: operation.status, modelAttempt: operation.model_attempt, transientAttempts: operation.transient_attempts, selectedModel: operation.selected_model, classifierReason: operation.classifier_reason, retryReason: operation.retry_reason, fallbackReason: operation.fallback_reason, verdict: operation.verdict, lastError: operation.last_error }));
 			{ const path = join(evidenceDir, `ledger-${contract}-${repeat}.json`); writeFileSync(path, JSON.stringify(store.runtimeLedger(runId), null, 2) + "\n", { mode: 0o600 }); record.ledgerPath = path; }
 			const events = store.events(runId, 10_000);
