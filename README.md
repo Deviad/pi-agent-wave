@@ -1,6 +1,6 @@
 # pi-agent-wave
 
-VM workers use typed proposals for snapshot reads, checks, service requests and final results. Claude Code and Codex receive native tools; the Pi CLI uses the same schemas through JSON. Neither path gives a model host shell access.
+VM workers use typed proposals for snapshot reads, checks, service requests and final results. Claude Code, Codex and configured OpenAI Chat Completions models (including Alibaba) receive native tools; the Pi CLI uses the same schemas through JSON. Neither path gives a model host shell access.
 
 ### Review a specific change
 

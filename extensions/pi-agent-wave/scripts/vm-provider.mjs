@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import registerClaude from '../claude-code-auth.ts';
 import { toolsFor } from './vm-tools.mjs';
@@ -24,6 +25,29 @@ export function codexCatalogEntry(selected, catalog, provider = openaiCodexProvi
 	return { id, name, api, contextWindow, maxTokens, reasoning };
 }
 
+function catalogBinding(selected, catalog) {
+	const provider = selected.split('/', 1)[0];
+	const source = catalog ?? readJsonc(resolveCatalogPath(resolveAgentDir()));
+	const config = source.providers?.[provider];
+	const matches = config?.models?.filter(m => `${provider}/${m.id}` === selected) ?? [];
+	if (matches.length > 1) throw new Error('Ambiguous VM provider model');
+	const entry = matches[0];
+	if ((entry?.api ?? config?.api) !== 'openai-completions') return null;
+	if (!entry?.id || typeof entry.id !== 'string' || config.headers || entry.headers || config.authHeader === false) {
+		throw new Error('Unsupported VM catalog configuration');
+	}
+	const url = new URL(entry.baseUrl ?? config.baseUrl);
+	const loopback = url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname);
+	if ((!loopback && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) {
+		throw new Error('Invalid VM provider endpoint');
+	}
+	const { id, name = id, reasoning = false, input = ['text'], contextWindow = 128000, maxTokens = 16384,
+		cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, thinkingLevelMap } = entry;
+	const model = { provider, id, name, api: 'openai-completions', baseUrl: url.href.replace(/\/$/, ''), reasoning,
+		input, contextWindow, maxTokens, cost, thinkingLevelMap, compat: { ...config.compat, ...entry.compat } };
+	return { model, stream: streamCompletions };
+}
+
 export function route(selected, catalog) {
 	if (selected.startsWith('openai-codex/')) {
 		const provider = openaiCodexProvider();
@@ -41,6 +65,9 @@ export function route(selected, catalog) {
 			const entry = spec.models.find(m => `${provider}/${m.id}` === selected);
 			if (entry) binding = { model: { ...entry, provider, api: spec.api, baseUrl: spec.baseUrl }, stream: spec.streamSimple };
 		} });
+		if (binding) return binding;
+	} else {
+		const binding = catalogBinding(selected, catalog);
 		if (binding) return binding;
 	}
 	throw new Error('Unsupported VM provider model');
@@ -99,7 +126,9 @@ class ProviderFailure extends Error {}
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
 	try {
 		const [, , selected, system, thinking] = process.argv;
-		if (selected === '--resolve-codex') {
+		if (selected === '--catalog-transport') {
+			console.log(catalogBinding(system) ? 'native' : 'cli');
+		} else if (selected === '--resolve-codex') {
 			const entry = codexCatalogEntry(system);
 			console.log(JSON.stringify(entry ? { providers: { 'openai-codex': { models: [entry] } } } : null));
 		} else {
@@ -111,10 +140,17 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	}
 }
 
+function attemptToken(provider) {
+	if (provider === 'claude-code') return process.env.CLAUDE_CODE_OAUTH_TOKEN;
+	if (provider === 'openai-codex') return JSON.parse(readFileSync(join(process.env.CODEX_HOME, 'auth.json'), 'utf8')).tokens?.access_token;
+	const auth = JSON.parse(readFileSync(join(resolveAgentDir(), 'auth.json'), 'utf8'))[provider];
+	if (auth?.type !== 'api_key' || typeof auth.key !== 'string' || auth.key.startsWith('!')) throw new Error('Missing VM provider credential');
+	return auth.key;
+}
+
 async function runProvider(selected, system, thinking) {
 		const binding = route(selected);
-		const token = binding.model.provider === 'claude-code' ? process.env.CLAUDE_CODE_OAUTH_TOKEN :
-			JSON.parse(readFileSync(join(process.env.CODEX_HOME, 'auth.json'), 'utf8')).tokens?.access_token;
+		const token = attemptToken(binding.model.provider);
 		const policy = JSON.parse(process.argv[5]);
 		const message = await propose(binding, system, readFileSync(0, 'utf8'), token, thinking, binding.stream, toolsFor(policy));
 		console.log(JSON.stringify({ type: 'message_end', message }));

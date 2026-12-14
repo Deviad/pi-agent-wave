@@ -51,9 +51,28 @@ def assistant_message(stream, provider, model):
     return message
 
 
+def native_catalog(spec, env, deadline):
+    directory = env.get('PI_CODING_AGENT_DIR')
+    if spec.get('agent') != 'pi' or not directory or not (Path(directory) / 'models.json').is_file():
+        return False
+    if 'catalogTransport' not in spec:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('VM proposal deadline exceeded')
+        command = [spec['providerNode'], '--experimental-strip-types', str(Path(__file__).with_name('vm-provider.mjs')),
+                   '--catalog-transport', spec['model']]
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=remaining, env=env)
+        if result.returncode or result.stdout.strip() not in ('native', 'cli'):
+            raise ProviderFailure('VM provider request failed')
+        spec['catalogTransport'] = result.stdout.strip()
+    return spec['catalogTransport'] == 'native'
+
+
 def ask(spec, payload, system, deadline, policy=None):
     provider, model = spec['model'].split('/', 1)
-    native = provider in ('claude-code', 'openai-codex')
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'PI_CODING_AGENT_DIR') if key in os.environ}
+    credential = {'claude-code': 'CLAUDE_CODE_OAUTH_TOKEN', 'openai-codex': 'CODEX_HOME'}.get(provider)
+    native = bool(credential) or native_catalog(spec, env, deadline)
     policy = policy or {}
     system += ' Choose exactly one offered tool per turn. No Markdown or additional text.'
     if native:
@@ -65,17 +84,16 @@ def ask(spec, payload, system, deadline, policy=None):
             '--no-context-files', '--no-themes', '--system-prompt', system]
     if spec['thinking']:
         argv.extend(['--thinking', spec['thinking']])
-    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'PI_CODING_AGENT_DIR') if key in os.environ}
-    if provider in ('claude-code', 'openai-codex'):
-        credential = 'CLAUDE_CODE_OAUTH_TOKEN' if provider == 'claude-code' else 'CODEX_HOME'
-        env[credential] = os.environ[credential]
+    if native:
+        if credential:
+            env[credential] = os.environ[credential]
         argv = [spec['providerNode'], '--experimental-strip-types', str(Path(__file__).with_name('vm-provider.mjs')),
                 spec['model'], system, spec['thinking'] or 'off', json.dumps(policy)]
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('VM proposal deadline exceeded')
     result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env)
-    if result.returncode and provider in ('claude-code', 'openai-codex'):
+    if result.returncode and native:
         message = result.stderr.removesuffix('\n')
         raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
     result.check_returncode()

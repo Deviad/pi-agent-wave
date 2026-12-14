@@ -1,5 +1,27 @@
 # Wave handoff: distinguish VM proposal failures and repair the Pi text path
 
+## Reopened at `71b8d8f` — US-006 UI retry failed after the smoke passed
+
+**Current scope:** fix Wave's writable Pi text path. Keep the existing smoke result below as a baseline, not proof of multi-file reliability. Historical statements about no retries apply only before this follow-up. No further Legal Assistant dispatch or model change is authorized by this document.
+
+Same run and UI operation as below, but attempt suffix `implementer:0:1:alibaba/deepseek-v4.1-flash:pi`. The operation-level diagnostic now identifies this retry, not `0:0`. Verified `workerExit.exited=true` and `VM provider invalid proposal (schema-policy then syntax)`. Manual collection retained no candidate; graph retry returned `exhausted=true`, `awaiting_user`. Do not infer the journeys worker's outcome from this.
+
+### What the new evidence isolates
+
+- [Pi text path](../extensions/pi-agent-wave/scripts/vm_broker.py#L56): unlike native Codex/Claude dispatch, Alibaba must emit a single JSON envelope as text. For `submit_changes`, both `answer` and `program` are required strings. Generating Python that writes TSX, CSS and locale JSON inside a JSON string adds escaping demands. **Unknown:** whether the failing calls were even submissions. Do not attribute this to model size, truncation, duplicate reads or escaping without evidence.
+- [Decoder](../extensions/pi-agent-wave/scripts/vm_proposal.py#L58) accepted JSON and the outer envelope on the first rejection. [Normalizer](../extensions/pi-agent-wave/scripts/vm-tools.mjs#L41) cannot currently distinguish an unavailable tool from invalid arguments in the reported category. The later rejection failed JSON parsing. The [correction budget](../extensions/pi-agent-wave/scripts/vm_broker.py#L145) spans the loop; intervening valid turns are possible.
+- Offline probe at `71b8d8f`: called `vm_proposal.decode` with `native=False`, one text block, `stopReason=stop`, writable `implement`, `reads=0`, checks off and no services. `read_files` with empty reads and `submit_changes` missing `program` each returned `schema-policy`; incomplete `{"name":` returned `syntax`; a serialized `submit_changes` with `answer` and a quoted multiline-safe Python string was accepted. No program executed. These are synthetic controls, not recovered replies.
+
+### Next work and acceptance
+
+Update product and specification before behavior changes. Keep the original bounds, validation, VM isolation and frozen routes.
+
+- [ ] Add failing offline Pi event fixtures for unavailable tool versus missing required field, followed by invalid syntax; also test valid reads between failures. Carry fixed reason codes, turn index, remaining capability counts, offered-tool class or `unknown`, and coarse response-size bucket through capture. Never log arbitrary names, arguments, source, reply text or parser excerpts. Test redaction with canaries.
+- [ ] Give a trusted correction specific to the violation using only currently offered schemas. Verify that indexed reads and checks cannot leave stale capability instructions. Compare the rendered prompt with the actual validator. No substring salvage, extra execution authority or unbounded retries.
+- [ ] Rehearse a disposable indexed multi-file UI fixture with reads, a check, non-ASCII labels, nested quotes, newlines and backslashes. Compare a tiny edit and realistic TSX/CSS/JSON edits under the same policy. Assert exact candidate bytes and no unowned changes. Test invalid→valid and invalid→invalid; invalid proposals must never execute. Preserve native planner coverage.
+- [ ] If authorized separately, run the realistic fixture through the same Alibaba model. Record safe turn diagnostics and candidate evidence. If failures concentrate in final serialization, evaluate provider-supported constrained output or smaller independently validated edits rather than assuming either is available. If they occur before submission, repair the demonstrated capability or argument mismatch first.
+- [ ] Report the verified cause or explicitly mark it unknown. The earlier `screen.py` smoke is not this acceptance test. Return to the owning supervisor for separate US-006 retry authorization.
+
 **Open · observed at `accb47a` · Legal Assistant US-006, Documents screen**
 
 The Codex planner produced an accepted plan after the structured-proposal update. The Alibaba UI implementer still failed before candidate capture. **`object then object` does not mean two concatenated objects.** It describes two failed validations in the broker's correction loop. The original cause is unknown. Do not relax validation to make this case pass.
