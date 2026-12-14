@@ -11,8 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vm_diagnostic import PROVIDER_FAILURE
-from vm_proposal import schema, decode
+from vm_diagnostic import HINTS, PROVIDER_FAILURE
+from vm_proposal import Rejection, schema, decode
 from vm.replay import recover
 from vm.transfer import boot, prepare, node_runtime
 from stopped_tree import derive_delta, parents, source_bytes
@@ -26,7 +26,8 @@ no host files and no feedback on the final execution. Use pathlib and assertions
 
 
 INSPECT = ''' Use read_files with exact inventory paths and offsets for slices of up to 8192 Unicode characters from each zero-based
-position. Previous slices are included. After eight reads you must submit your final response.
+position. Reuse previous slices in the payload. Every requested slice, including repeats, counts toward eight reads.
+When read_files is no longer offered, use the supplied slices.
 Do not claim to have inspected files not supplied.'''
 
 
@@ -40,12 +41,14 @@ def assistant_message(stream, provider, model):
         messages = [event['message'] for line in stream.split('\n') if line.strip()
                     if (event := json.loads(line)).get('type') == 'message_end' and event['message']['role'] == 'assistant']
         message, = messages
-        if ((message['provider'], message['model']) != (provider, model) or message['stopReason'] not in ('stop', 'toolUse')
-                or not isinstance(message['content'], list) or not all(isinstance(b, dict) and b.get('type') in ('thinking', 'text', 'toolCall') for b in message['content'])):
-            raise ValueError('unexpected model or stop')
-        return message
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
-        raise ProviderFailure('VM provider invalid event stream') from error
+        if ((message['provider'], message['model']) != (provider, model) or not isinstance(message['stopReason'], str)
+                or not isinstance(message['content'], list) or not all(isinstance(b, dict) and isinstance(b.get('type'), str) for b in message['content'])):
+            raise ValueError('unexpected model or invalid message')
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ProviderFailure('VM provider invalid event stream') from None
+    if message['stopReason'] not in ('stop', 'toolUse'):
+        raise Rejection('stop')
+    return message
 
 
 def ask(spec, payload, system, deadline, policy=None):
@@ -79,14 +82,6 @@ def ask(spec, payload, system, deadline, policy=None):
     return decode(spec, deadline, policy, assistant_message(result.stdout, provider, model), native)
 
 
-def response_shape(text):
-    if not text:
-        return 'empty'
-    if text.startswith('```'):
-        return 'fence'
-    return {'{': 'object', '[': 'array'}.get(text[0], 'prose')
-
-
 CHECK = ''' Before your final answer you may request up to three checks with run_check.
 Each starts from the original snapshot, not earlier edits. Use subprocess with /busybox, or /usr/bin/node
 if node is true. Named inputs are read-only at /inputs/<name>. Checks have 20 seconds and return the
@@ -108,8 +103,10 @@ def append_slice(content, source, slices, seen):
         raise ValueError('only snapshot reads can be batched')
     name, offset = content['read'], content['offset']
     if (len(slices) >= 8 or not isinstance(name, str) or name not in source or type(offset) is not int
-            or not 0 <= offset < len(source[name]) or (name, offset) in seen):
+            or not 0 <= offset < len(source[name])):
         raise ValueError('invalid or exhausted VM snapshot read')
+    if (name, offset) in seen:
+        return
     seen.add((name, offset))
     slices.append({'path': name, 'offset': offset, 'text': source[name][offset:offset + 8192]})
 
@@ -144,26 +141,34 @@ def proposal(spec, prompt, check=None, exchange=None):
             system += ' Use node /npm/bin/npm-cli.js install --prefix /scratch for disposable npm installs.'
         payload.update(checks=checks, inputs=list(spec.get('inputs', {})), node=bool(spec.get('node')))
     seen = set()
+    remaining_reads = 8 if indexed else 0
     corrected = None
+    hint = ''
     while True:
         request = json.dumps(payload)
         try:
             policy = dict(node=spec.get('graphNode'), verdicts=spec.get('verdicts'), readOnly=spec['readOnly'],
-                          reads=8 - len(slices) if indexed else 0, check=bool(check and len(checks) < 3),
+                          reads=remaining_reads, check=bool(check and len(checks) < 3),
                           services=spec['interactive'] if exchange and len(exchanges) < 3 else [])
-            content = ask(spec, request, system, deadline, policy)
-        except json.JSONDecodeError as error:
-            shape = response_shape(error.doc)
-            if corrected:
-                raise ProviderFailure(f'VM provider invalid proposal JSON ({corrected} then {shape})') from None
-            corrected = shape
-            system += ' Your previous reply was invalid. Match exactly one offered tool schema and include all required fields.'
+            content = ask(spec, request, system + hint, deadline, policy)
+        except Rejection as error:
+            reason = error.reason
+            if corrected or not HINTS[reason]:
+                reasons = f'{corrected} then {reason}' if corrected else reason
+                raise ProviderFailure(f'VM provider invalid proposal ({reasons})') from None
+            corrected = reason
+            hint = f' Your previous reply was invalid ({reason}). {HINTS[reason]}'
             continue
+        hint = ''
         if indexed and isinstance(content, list):
-            if not content or len(content) + len(slices) > 8:
+            if not content or len(content) > remaining_reads:
                 raise ValueError('invalid or exhausted VM snapshot read')
+            remaining_reads -= len(content)
+            before = len(slices)
             for item in content:
                 append_slice(item, source, slices, seen)
+            if len(slices) - before < len(content):
+                hint = ' A requested slice was already supplied. Use the existing slices in the payload instead of repeating reads.'
             continue
         if not isinstance(content, dict):
             raise TypeError('invalid proposal')
@@ -178,9 +183,7 @@ def proposal(spec, prompt, check=None, exchange=None):
                 raise ValueError('invalid or exhausted check')
             checks.append(dict(check(program), program=program))
             continue
-        if not indexed or set(content) != {'read', 'offset'}:
-            break
-        append_slice(content, source, slices, seen)
+        break
     if set(content) != {'answer', 'program'} or not all(isinstance(v, str) for v in content.values()):
         raise ValueError('invalid proposal')
     if not content['answer'].strip() or bool(content['program']) == spec['readOnly']:

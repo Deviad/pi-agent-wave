@@ -36,20 +36,22 @@ export function toolsFor(policy) {
 	return tools;
 }
 
+class InvalidProposal extends Error {}
+
 export function normalize(tools, call) {
 	const selected = tools.find(t => t.name === call?.name);
 	if (!selected || Object.keys(call).some(key => !['name', 'arguments'].includes(key)) || !Value.Check(selected.parameters, call.arguments)) {
-		throw new Error('Invalid VM tool proposal');
+		throw new InvalidProposal('Invalid VM tool proposal');
 	}
 	const args = call.arguments;
 	switch (call.name) {
 		case 'read_files': return args.reads;
 		case 'run_check': case 'call_service': case 'submit_changes': return args;
 		case 'submit_plan':
-			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new Error('Duplicate slice');
+			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new InvalidProposal('Duplicate slice');
 			return { answer: JSON.stringify(args), program: '' };
 		case 'submit_review':
-			if (/^\s*VERDICT:/im.test(args.findings)) throw new Error('Duplicate verdict');
+			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal('Duplicate verdict');
 			return { answer: `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`, program: '' };
 		case 'submit_answer': return { answer: args.answer, program: '' };
 		default: throw new Error('Unknown proposal');
@@ -62,6 +64,9 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	if (call === undefined) console.log(JSON.stringify(tools));
 	else {
 		try { console.log(JSON.stringify(normalize(tools, call))); }
-		catch { console.log('null'); }
+		catch (error) {
+			if (!(error instanceof InvalidProposal)) throw error;
+			console.log('null');
+		}
 	}
 }

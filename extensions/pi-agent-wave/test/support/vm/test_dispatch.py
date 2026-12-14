@@ -67,7 +67,8 @@ class MandatoryVM(unittest.TestCase):
             with patch.object(broker.subprocess, 'run', side_effect=[reply(batch), marked]) as run:
                 self.assertEqual(broker.proposal(indexed, 'task')['answer'], plan)
                 self.assertEqual([s['path'] for s in json.loads(run.call_args.kwargs['input'])['slices']], ['one', 'two'])
-        for batch in (reads + [{'check': 'never'}], reads * 2, reads + [{'read': 'one', 'offset': i} for i in range(1, 8)]):
+        for batch in (reads + [{'check': 'never'}], reads + [{'read': 'one', 'offset': i} for i in range(1, 8)],
+                      reads + [{'read': '../missing', 'offset': 0}], reads + [{'read': 'two', 'offset': 6}]):
             with patch.object(broker.subprocess, 'run', return_value=reply(tool('read_files', reads=batch))):
                 with self.assertRaises((ValueError, broker.ProviderFailure)):
                     broker.proposal(indexed, 'task', self.fail)
@@ -91,7 +92,7 @@ class MandatoryVM(unittest.TestCase):
                 checks.append(program)
                 return {'status': 0, 'output': ''}
 
-            with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal JSON \(prose then prose\)$'):
+            with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(syntax then syntax\)$'):
                 broker.proposal(spec, 'task', check)
             self.assertEqual(checks, ['test'])
             self.assertEqual(run.call_count, 3)
@@ -100,6 +101,95 @@ class MandatoryVM(unittest.TestCase):
                 with self.assertRaisesRegex(broker.ProviderFailure, '^VM provider invalid event stream$'):
                     broker.proposal(spec, 'task')
                 self.assertEqual(run.call_count, 1)
+
+    def test_repeated_snapshot_reads_reuse_content_and_spend_the_read_budget(self):
+        import vm_broker as broker
+        spec = dict(model='fixture/model', pi='pi', thinking=None, graphNode='implement',
+                    source={'file': 'abc' * 18000, 'other': 'second'}, owned=['file'], readOnly=False)
+
+        def reply(name, **args):
+            text = json.dumps(dict(name=name, arguments=args))
+            message = dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                           content=[dict(type='text', text=text)])
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(type='message_end', message=message)), '')
+
+        first = dict(read='file', offset=0)
+        batch = reply('read_files', reads=[first, dict(read='other', offset=0)])
+        repeat = reply('read_files', reads=[first])
+        overlap = reply('read_files', reads=[first, dict(read='file', offset=1), first, first, first])
+        final = reply('submit_changes', answer='ok', program='pass')
+        with patch.object(broker.subprocess, 'run', side_effect=[batch, repeat, overlap, final]) as run:
+            self.assertEqual(broker.proposal(spec, 'task')['answer'], 'ok')
+            turns = run.call_args_list
+            self.assertEqual(json.loads(turns[1].kwargs['input'])['slices'], json.loads(turns[2].kwargs['input'])['slices'])
+            self.assertIn('already supplied', turns[2].args[0][-1])
+            payload = json.loads(turns[3].kwargs['input'])
+            self.assertEqual([(s['path'], s['offset']) for s in payload['slices']], [('file', 0), ('other', 0), ('file', 1)])
+            self.assertEqual(payload['slices'][-1]['text'], spec['source']['file'][1:8193])
+            schemas = [json.loads(t.args[0][-1].split('matching one schema: ')[1]) for t in turns]
+            self.assertEqual([s[0]['parameters']['properties']['reads']['maxItems'] for s in schemas[:-1]], [8, 6, 5])
+            self.assertEqual([tool['name'] for tool in schemas[-1]], ['submit_changes'])
+        with patch.object(broker.subprocess, 'run', return_value=repeat) as run:
+            with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
+                broker.proposal(spec, 'task')
+            self.assertEqual(run.call_count, 10)
+
+    def test_pi_reasons_survive_capture_without_echoing_rejected_data(self):
+        import io
+        import vm_broker as broker
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, graphNode='implement',
+                    source={'file': 'x' * 48001}, owned=['file'], readOnly=False)
+        event = dict(id=2, method='session/prompt', params=dict(sessionId='fixture', prompt=[dict(text='task')]))
+        secret = 'canary-do-not-log'
+
+        def reply(text, count=1, stop='stop'):
+            message = dict(provider='fixture', model='model', role='assistant', stopReason=stop,
+                           content=[dict(type='text', text=text)] * count)
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(type='message_end', message=message)), '')
+
+        read = reply(json.dumps(dict(name='read_files', arguments=dict(reads=[dict(read='file', offset=0)]))))
+        bad = reply('{"name":"' + secret + '","arguments":{}}')
+        duplicate = reply('{"name":"' + secret + '","name":"b"}')
+        syntax = reply('{"name":')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            path.write_text(json.dumps(spec))
+            capture = Path(tmp) / 'worker.stdout.ndjson'
+            for replies, expected in [([bad, read, duplicate], 'schema-policy then duplicate-key'),
+                                      ([syntax, bad], 'syntax then schema-policy'),
+                                      ([reply(secret, 2), reply('{"program":"' + secret + '"}')], 'blocks then envelope'),
+                                      ([reply(secret, stop='length')], 'stop'),
+                                      ([duplicate, reply(secret, stop='length')], 'duplicate-key then stop')]:
+                output = io.StringIO()
+                with patch.object(broker.sys, 'stdin', io.StringIO(json.dumps(event))), patch.object(broker.sys, 'stdout', output), \
+                        patch.object(broker, 'execute', side_effect=lambda _, s, p: broker.proposal(s, p, self.fail)), \
+                        patch.object(broker.subprocess, 'run', side_effect=replies) as run:
+                    broker.serve(path)
+                self.assertEqual(run.call_count, len(replies))
+                self.assertNotIn(secret, output.getvalue() + str(run.call_args_list))
+                capture.write_text(output.getvalue())
+                self.assertEqual(core.vm_provider_failure({'attempt_dir': tmp}), f'VM provider invalid proposal ({expected})')
+                if len(replies) == 3:
+                    self.assertIn('schema-policy', run.call_args_list[1].args[0][-1])
+                    self.assertNotIn('previous reply', run.call_args_list[2].args[0][-1])
+            with patch('vm_proposal.run', side_effect=OSError(secret)), patch.object(broker.subprocess, 'run') as run:
+                with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(validator-failure\)$'):
+                    broker.proposal(spec, 'task')
+                run.assert_not_called()
+
+        check = reply(json.dumps(dict(name='run_check', arguments=dict(check='pass'))))
+        final = reply(json.dumps(dict(name='submit_changes', arguments=dict(answer='ok', program='pass'))))
+        with patch.object(broker.subprocess, 'run', side_effect=[syntax, read, check, final]) as run:
+            checks = []
+            self.assertEqual(broker.proposal(spec, 'task', lambda p: checks.append(p) or {'status': 0})['answer'], 'ok')
+            self.assertEqual(checks, ['pass'])
+            prompt = run.call_args_list[1].args[0][-1]
+            self.assertIn('syntax', prompt)
+            self.assertIn('Escape quotes', prompt)
+            self.assertEqual(run.call_args_list[0].kwargs['input'], run.call_args_list[1].kwargs['input'])
+            self.assertLessEqual(run.call_args_list[1].kwargs['timeout'], run.call_args_list[0].kwargs['timeout'])
+            self.assertEqual([t['name'] for t in json.loads(prompt.split('matching one schema: ')[1])],
+                             ['read_files', 'run_check', 'submit_changes'])
 
     def test_native_planner_correction_never_runs_an_unvalidated_call(self):
         import vm_broker as broker
@@ -114,6 +204,9 @@ class MandatoryVM(unittest.TestCase):
         final = dict(type='toolCall', name='submit_plan', arguments=plan, rawArguments=json.dumps(plan))
         check = dict(type='toolCall', name='run_check', arguments=dict(check='pass'), rawArguments='{"check":"pass"}')
         with patch.dict(os.environ, {'CODEX_HOME': 'fixture'}):
+            with patch.object(broker.subprocess, 'run', side_effect=[reply(dict(final, arguments={})), reply(final, check)]):
+                with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(argument-integrity then blocks\)$'):
+                    broker.proposal(spec, 'task', self.fail)
             for invalid in [reply(check, final), reply(dict(check, rawArguments='{"check":"pass"')),
                             reply(dict(check, rawArguments='{"check":"other","check":"pass"}')),
                             reply(dict(final, name='submit_changes')), reply(dict(final, arguments={})),
@@ -145,7 +238,8 @@ class MandatoryVM(unittest.TestCase):
             resource = {'attempt_dir': tmp}
             for message in ('VM provider HTTP 429 rate limited', 'VM provider HTTP 400 unsupported model', 'VM provider stream failed',
                             'VM provider invalid event stream', 'VM provider invalid proposal JSON',
-                            'VM provider invalid proposal JSON (empty then object)', 'VM execution invalid JSON'):
+                            'VM provider invalid proposal JSON (empty then object)', 'VM provider invalid proposal JSON (object then object)',
+                            'VM provider invalid proposal (argument-integrity then blocks)', 'VM execution invalid JSON'):
                 event = {'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32603, 'message': message}}
                 path.write_text(json.dumps(event) + '\n')
                 self.assertEqual(core.vm_provider_failure(resource), message)
@@ -315,12 +409,13 @@ class StoppedCollection(unittest.TestCase):
         spec = {'source': {'large': 'x' * 60000 + 'needle'}, 'owned': ['large'], 'readOnly': False}
         final = {'answer': 'ok', 'program': 'pass'}
         read = {'read': 'large', 'offset': 60000}
-        with patch.object(broker, 'ask', side_effect=[read, final]) as ask:
+        with patch.object(broker, 'ask', side_effect=[[read], [read], final]) as ask:
             self.assertEqual(broker.proposal(spec, 'task'), final)
             self.assertNotIn('needle', ask.call_args_list[0].args[1])
             self.assertIn('needle', ask.call_args_list[1].args[1])
-        for replies in [[read, read], [{'read': __file__, 'offset': 0}], [{'read': 'large', 'offset': -1}],
-                        [{'read': 'large', 'offset': i} for i in range(9)]]:
+            self.assertEqual(ask.call_args_list[2].args[1].count('needle'), 1)
+        for replies in [[read], [[{'read': __file__, 'offset': 0}]], [[{'read': 'large', 'offset': -1}]],
+                        [[{'read': 'large', 'offset': i}] for i in range(9)], [[read]] * 9]:
             with patch.object(broker, 'ask', side_effect=replies), self.assertRaises(ValueError):
                 broker.proposal(spec, 'task')
 
@@ -634,7 +729,7 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                     worker.wait(timeout=160)
                 with self.assertRaises(core.DelegateError) as failure:
                     core.settle_runtime_attempt(private, resource)
-                self.assertEqual(str(failure.exception), 'VM provider invalid proposal JSON (prose then prose)')
+                self.assertEqual(str(failure.exception), 'VM provider invalid proposal (syntax then syntax)')
                 self.assertEqual(resource['session_closure'], 'close-proved')
                 return
             result = subprocess.run([core.first_launcher(resource)], env=environment, timeout=160, check=False)

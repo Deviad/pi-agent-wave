@@ -1,6 +1,6 @@
 # pi-agent-wave — Product Description
 
-VM workers submit typed requests and outcomes. Native tool calls and JSON fallback share one contract regardless of model. A malformed proposal can spend one correction, never bypass VM authorization or decide a graph gate.
+VM workers submit typed requests and outcomes. Native tool calls and JSON fallback share one contract regardless of model. A malformed proposal can spend one correction, never bypass VM authorization or decide a graph gate. Wave explains the rejection with fixed validation categories, not reply contents. Two reported reasons may span successful intermediate actions. Repeating an indexed snapshot read reuses the supplied content instead of terminating the worker. Every requested slice still counts toward the read limit.
 
 In a Herdr TUI, each VM attempt gets an unfocused, independent live viewer tab. Closing it never stops execution. Successful captures close automatically; failures stay visible until dismissed. Session resume reuses existing views. `/graph agents` remains available on demand. Outside Herdr the existing headless worker and inline UI behaviour remain.
 

@@ -3,41 +3,77 @@ import json
 import os
 import time
 from pathlib import Path
-from subprocess import run
+from subprocess import SubprocessError, run
+
+from vm_diagnostic import HINTS
+
+
+class Rejection(ValueError):
+    def __init__(self, reason):
+        self.reason = reason if reason in HINTS else 'validator-failure'
+        super().__init__(self.reason)
 
 
 def schema(spec, deadline, **request):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError('VM proposal deadline exceeded')
-    result = run([spec.get('schemaNode', 'node'), str(Path(__file__).with_name('vm-tools.mjs'))],
-                 input=json.dumps(request, allow_nan=False), text=True, capture_output=True,
-                 timeout=remaining, check=True, env={'PATH': os.environ.get('PATH', '')})
-    return json.loads(result.stdout)
+    try:
+        payload = json.dumps(request, allow_nan=False)
+    except (ValueError, RecursionError):
+        raise Rejection('syntax') from None
+    try:
+        result = run([spec.get('schemaNode', 'node'), str(Path(__file__).with_name('vm-tools.mjs'))],
+                     input=payload, text=True, capture_output=True, timeout=remaining, check=True,
+                     env={'PATH': os.environ.get('PATH', '')})
+        value = json.loads(result.stdout)
+    except (OSError, SubprocessError, ValueError, RecursionError):
+        raise Rejection('validator-failure') from None
+    if 'call' not in request:
+        if not isinstance(value, list) or not value:
+            raise Rejection('validator-failure')
+    elif value is None:
+        raise Rejection('schema-policy')
+    elif not isinstance(value, (dict, list)):
+        raise Rejection('validator-failure')
+    return value
 
 
 def unique_object(pairs):
     value = dict(pairs)
     if len(value) != len(pairs):
-        raise json.JSONDecodeError('duplicate key', '{}', 0)
+        raise Rejection('duplicate-key')
     return value
+
+
+def parse(text):
+    try:
+        return json.loads(text, object_pairs_hook=unique_object)
+    except Rejection:
+        raise
+    except (ValueError, RecursionError):
+        raise Rejection('syntax') from None
 
 
 def decode(spec, deadline, policy, message, native):
     blocks = [b for b in message['content'] if b['type'] != 'thinking']
-    if len(blocks) == 1 and blocks[0]['type'] == 'toolCall' and native:
-        block = blocks[0]
+    if len(blocks) != 1:
+        raise Rejection('blocks')
+    block = blocks[0]
+    if block['type'] == 'toolCall' and native:
         if not isinstance(block.get('rawArguments'), str) or block.get('argumentsParseError'):
-            raise json.JSONDecodeError('missing tool arguments', '{}', 0)
-        args = json.loads(block['rawArguments'], object_pairs_hook=unique_object)
+            raise Rejection('argument-integrity')
+        args = parse(block['rawArguments'])
         if args != block.get('arguments'):
-            raise json.JSONDecodeError('tool arguments changed', '{}', 0)
+            raise Rejection('argument-integrity')
         call = dict(name=block.get('name'), arguments=args)
-    elif len(blocks) == 1 and blocks[0]['type'] == 'text' and message['stopReason'] == 'stop':
-        call = json.loads(blocks[0]['text'].strip(), object_pairs_hook=unique_object)
+    elif block['type'] == 'text' and isinstance(block.get('text'), str):
+        if message['stopReason'] != 'stop':
+            raise Rejection('stop')
+        call = parse(block['text'].strip())
     else:
-        raise json.JSONDecodeError('expected one call', '{}', 0)
-    normalized = schema(spec, deadline, policy=policy, call=call)
-    if normalized is None:
-        raise json.JSONDecodeError('tool schema mismatch', '{}', 0)
-    return normalized
+        raise Rejection('blocks')
+    if (not isinstance(call, dict) or set(call) != {'name', 'arguments'}
+            or not isinstance(call['name'], str) or not isinstance(call['arguments'], dict)):
+        raise Rejection('envelope')
+    return schema(spec, deadline, policy=policy, call=call)
