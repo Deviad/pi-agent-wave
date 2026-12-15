@@ -9,6 +9,8 @@
  * settle and integrate over the applied first write instead of failing "VM destination exists".
  *
  * Only --execute spends provider credit. Evidence is written under agent-output/second-write-live-<stamp>/.
+ * --home drives the home/create-only workspace mode (workspaceRoot under $HOME, no Git, relative owned
+ * paths), exercising the settlement-side vmAppliedBase projection; the default is repository mode.
  * This file is test-only and is not part of the package `files` list.
  */
 import { spawnSync, execFile } from "node:child_process";
@@ -20,6 +22,7 @@ import { RuntimeContentStore } from "../../lib/runtime-content.ts";
 const flag = (name: string) => process.argv.includes(name);
 const option = (name: string, fallback: string) => { const i = process.argv.indexOf(name); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback; };
 const mode = flag("--execute") ? "execute" : flag("--preflight") ? "preflight" : "dry-run";
+const homeMode = flag("--home");
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const evidenceDir = resolve(option("--evidence", join(process.cwd(), "..", "..", "agent-output", `second-write-live-${stamp}`)));
 const runRootBase = resolve(option("--run-root", mkdtempSync(join(homedir(), "wave-second-write-live-"))));
@@ -54,7 +57,7 @@ async function loadTool(dbPath: string) {
 }
 
 async function main() {
-	const plan = { mode, graph: "build", policy: "auto", runRoot: runRootBase, evidenceDir, task: RUN_TASK, spend: "provider-priced live run; explicit authorization required", proof: "genuine review FAIL -> fix iteration -> second write settles and integrates over the applied first write" };
+	const plan = { mode, workspaceMode: homeMode ? "home" : "repository", graph: "build", policy: "auto", runRoot: runRootBase, evidenceDir, task: RUN_TASK, spend: "provider-priced live run; explicit authorization required", proof: "genuine review FAIL -> fix iteration -> second write settles and integrates over the applied first write" };
 	console.log(JSON.stringify(plan, null, 2));
 	if (mode === "dry-run") return;
 	const images = process.env.PI_WAVE_VM_IMAGES;
@@ -67,18 +70,20 @@ async function main() {
 
 	mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
 	const root = mkdtempSync(join(runRootBase, "run-"));
-	const repo = join(root, "repo"); corpus(repo);
+	const workspace = join(root, homeMode ? "workspace" : "repo");
+	if (homeMode) mkdirSync(workspace, { recursive: true }); else corpus(workspace);
 	const dbPath = join(root, "graph.db");
-	const ctx = { mode: "headless", cwd: repo, ui: { notify() {} } };
+	const ctx = { mode: "headless", cwd: workspace, ui: { notify() {} } };
 	const tool = await loadTool(dbPath);
 	const invoke = async (params: Record<string, unknown>) => parsed(await tool.execute(params, () => {}, ctx));
-	const record: any = { runId: null, startedAt: new Date().toISOString(), dispatches: 0, verdicts: [], integrations: [], failures: [], secondWrite: null, finalStatus: null, terminal: false, workspace: null };
+	const record: any = { runId: null, workspaceMode: homeMode ? "home" : "repository", startedAt: new Date().toISOString(), dispatches: 0, verdicts: [], integrations: [], failures: [], secondWrite: null, finalStatus: null, terminal: false, workspace: null };
 	const started = Date.now();
 	try {
-		const init = await invoke({ op: "init", story: "second-write-live", graph: "build", task: RUN_TASK, modelPolicy: { kind: "auto" } });
+		const init = await invoke({ op: "init", story: "second-write-live", graph: "build", task: RUN_TASK, modelPolicy: { kind: "auto" }, ...(homeMode ? { workspaceRoot: workspace } : {}) });
 		if (init.error) throw new Error(`init: ${init.error}`);
 		const runId = init.state.runId; record.runId = runId;
-		const slices = [{ id: "greeting", name: "greeting", task: SLICE_TASK, ownedPaths: [join(repo, "src", "greeting.py"), join(repo, "tests", "test_greeting.py")] }];
+		const ownedPaths = homeMode ? ["src/greeting.py", "tests/test_greeting.py"] : [join(workspace, "src", "greeting.py"), join(workspace, "tests", "test_greeting.py")];
+		const slices = [{ id: "greeting", name: "greeting", task: SLICE_TASK, ownedPaths }];
 		let firstReviewSeen = false;
 		for (let i = 0; i < 60; i += 1) {
 			if (Date.now() - started > runTimeoutMs) throw new Error("run timeout");
@@ -131,8 +136,8 @@ async function main() {
 				}
 			}));
 		}
-		const greeting = join(repo, "src", "greeting.py");
-		record.workspace = { greetingExists: existsSync(greeting), greeting: existsSync(greeting) ? readFileSync(greeting, "utf8") : null, testExists: existsSync(join(repo, "tests", "test_greeting.py")) };
+		const greeting = join(workspace, "src", "greeting.py");
+		record.workspace = { greetingExists: existsSync(greeting), greeting: existsSync(greeting) ? readFileSync(greeting, "utf8") : null, testExists: existsSync(join(workspace, "tests", "test_greeting.py")) };
 	} catch (error) { record.error = String((error as Error).message ?? error); }
 	record.finishedAt = new Date().toISOString(); record.totalMs = Date.now() - started;
 	const pass = record.terminal && record.secondWrite?.state === "applied" && !record.failures.some((f: string) => /VM destination exists|integrate\(implement fix=[1-9]/.test(f)) && /def farewell/.test(record.workspace?.greeting ?? "") && /def greet/.test(record.workspace?.greeting ?? "");

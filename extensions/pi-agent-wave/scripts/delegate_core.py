@@ -1135,6 +1135,9 @@ def prepare_acpx_attempt(
         "HOME": str(agentfs_home),
         "PATH": os.pathsep.join(path_parts),
         **provider_environment,
+        # Read-only review/test/audit checks import workspace modules; without this they write
+        # __pycache__ into the tree and trip vm_broker.audit_check's read-only invariant.
+        "PYTHONDONTWRITEBYTECODE": "1",
     }
     if not read_only:
         scratch = attempt_dir / "python-tools"
@@ -2476,6 +2479,15 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
     if 'vm_exclusions' in resource:
         config['vmProof'] = json.dumps({'backend': 'diskless-linux', 'revision': resource['base_revision'],
                                         'checks': resource['vm_checks'], 'excluded': resource['vm_exclusions']}, sort_keys=True)
+    if resource.get('vm_request'):
+        # Settlement compares a second write against the same dispatch-frozen projection the guest was seeded
+        # with (specification.md, second write pass); without it stageVmDelta refuses the applied destination.
+        projection = Path(str(resource['run_dir'])) / 'vm-applied.json'
+        if projection.exists():
+            applied = json.loads(projection.read_bytes())
+            if not isinstance(applied, list):
+                raise DelegateError('invalid VM integration projection')
+            config['vmAppliedBase'] = applied
     if kind == "coding" and resource.get("workspace_mode") == "home" and not resource.get('vm_request'):
         config["ownWholeBase"] = True
     return config

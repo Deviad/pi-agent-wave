@@ -169,7 +169,10 @@ export class RuntimeIntegration {
 			WHERE a.run_id=? AND a.superseded_at IS NULL AND d.decision='accepted'
 			AND i.workspace=? AND i.state='applied' AND NOT EXISTS (
 				SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)
-			ORDER BY i.id`).all(runId, root);
+			-- rowid is journal insertion order, which is apply order: the owner index makes a workspace's
+			-- integrations strictly sequential. The manifest digest (i.id) is not apply order, so ordering by
+			-- it lets an earlier write shadow a later fix iteration in the per-path dedup below.
+			ORDER BY i.rowid`).all(runId, root);
 		return rows.map(({ id, candidate_id }) => {
 			const row = this.row(id);
 			const manifest = parseManifest(row.manifest_json);
@@ -230,7 +233,8 @@ export class RuntimeIntegration {
 	/** The accepted, applied postimages for this workspace as a dispatch-style projection, so a later write's preimage is validated against this run's own output rather than the original HEAD. */
 	private appliedProjection(workspace: string): { revision: string; path: string; text: string }[] {
 		const root = realpathSync(workspace);
-		const rows = this.db.query<{ manifest_json: string }, [string]>("SELECT manifest_json FROM runtime_integrations WHERE workspace=? AND state='applied' ORDER BY id").all(root);
+		// rowid is apply order (see acceptedManifests); the manifest digest id is not.
+		const rows = this.db.query<{ manifest_json: string }, [string]>("SELECT manifest_json FROM runtime_integrations WHERE workspace=? AND state='applied' ORDER BY rowid").all(root);
 		let remaining = 16 * 1024 * 1024;
 		const latest = new Map<string, { revision: string; path: string; text: string }>();
 		for (const row of rows) {

@@ -4,8 +4,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "../sqlite.ts";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { RuntimeIntegration } from "../lib/runtime-integration.ts";
+import { GraphStore } from "../store.ts";
 
 function base(workspace: string): string { return execFileSync("git", ["-C", workspace, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(); }
 
@@ -265,4 +267,54 @@ test("a home second write integrates over the accepted first write, but an unrel
 		assert.throws(() => journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId: "unrelated", ownedPaths: ["out"], changes: [{ path: "out/other.py", after: content.retain(Buffer.from("changed\n")), mode: 0o644 }] }), /VM destination exists/);
 		assert.equal(readFileSync(join(workspace, "out/other.py"), "utf8"), "unrelated\n");
 	} finally { journal.close(); }
+});
+
+test("acceptedVmFiles keeps the latest applied postimage per path when an earlier write's manifest digest sorts later", () => {
+	// The projection dedups per path in apply order, but its query used to order by the manifest content
+	// digest (i.id). When an earlier write's digest sorts after a later fix iteration's, the stale write
+	// shadowed the fix and a read-only successor reviewed old content (handoff-vm-projection-stale-order.md).
+	const root = mkdtempSync(join(tmpdir(), "runtime-projection-order-")); roots.push(root);
+	const workspace = join(root, "home"); mkdirSync(workspace);
+	const dbPath = join(root, "graph.db");
+	const store = new GraphStore({ dbPath });
+	const content = new RuntimeContentStore(dbPath);
+	const journal = new RuntimeIntegration(dbPath);
+	const seed = new Database(dbPath);
+	try {
+		const run = store.initRun("projection-order", "build", "Implement", { input: { kind: "model", model: "openai-codex/gpt-5.6-sol", reason: "test" }, routes: [{ role: "thinker", tier: "exact", chain: ["openai-codex/gpt-5.6-sol"], thinking: "high", session: true, capabilityFloor: "planning", selectionSource: "model", promoted: false, promotionReason: null }] }, undefined, "runtime-v1");
+		const firstOperation = store.operations(run.runId)[0]!;
+		// A second operation gives the second accepted attempt its own identity (operation_id is unique).
+		const secondOperationId = "op_projection_second";
+		seed.query("INSERT INTO operations(id,run_id,node,slice_id,status,read_only,owned_paths_json,round,fix_iteration,command_json,task,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+			.run(secondOperationId, run.runId, "implement", null, "pending", 0, "[]", 1, 1, null, "second write", new Date().toISOString());
+		const path = "src/greeting.py";
+		const firstAfter = content.retain(Buffer.from("def greet():\n    return 'hi'\n"));
+		const secondAfter = content.retain(Buffer.from("def greet():\n    return 'hi'\n\ndef farewell():\n    return 'bye'\n"));
+		const first = journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId: "candidate-first", ownedPaths: ["src"], changes: [{ path, after: firstAfter, mode: 0o644 }] });
+		journal.apply(first.id);
+		// Force the second write's manifest digest to sort BEFORE the first's so digest order inverts apply
+		// order. The journal reserves the workspace per prepare; a non-matching try is rolled back (the file is
+		// still at its before image, so rollback leaves disk untouched) and the next nonce is tried.
+		let secondId = ""; let secondCandidateId = "";
+		for (let nonce = 0; ; nonce++) {
+			const candidateId = `candidate-second-${nonce}`;
+			const prepared = journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId, ownedPaths: ["src"], changes: [{ path, after: secondAfter, mode: 0o644 }] });
+			if (prepared.id < first.id) { secondId = prepared.id; secondCandidateId = candidateId; journal.apply(prepared.id); break; }
+			journal.rollback(prepared.id);
+		}
+		// Seed the accepted attempts and decisions the projection reads, through real SQLite triggers/FKs.
+		const stamp = new Date().toISOString();
+		const insertAttempt = seed.query("INSERT INTO runtime_attempts(attempt_key,run_id,operation_id,identity_json,outcome_json,candidate_json,candidate_id,started_at,finished_at) VALUES (?,?,?,?,?,?,?,?,?)");
+		const insertDecision = seed.query("INSERT INTO runtime_decisions(attempt_key,candidate_id,decision,reason,integration_id,decided_at) VALUES (?,?,?,?,?,?)");
+		const accept = (operationId: string, attemptKey: string, candidateId: string, integrationId: string) => {
+			insertAttempt.run(attemptKey, run.runId, operationId, JSON.stringify({ attemptKey }), JSON.stringify({ kind: "exited", exitCode: 0 }), JSON.stringify({ kind: "coding", answer: null, artifacts: [], baseRevision: "vm-create-only" }), candidateId, stamp, stamp);
+			insertDecision.run(attemptKey, candidateId, "accepted", "test", integrationId, stamp);
+		};
+		accept(firstOperation.id, "attempt-first", "candidate-first", first.id);
+		accept(secondOperationId, "attempt-second", secondCandidateId, secondId);
+		const files = journal.acceptedVmFiles(run.runId, workspace);
+		const greeting = files.find((file) => file.path === path);
+		assert.ok(greeting, "the rewritten path is projected");
+		assert.ok(greeting.text.includes("farewell"), `the latest applied postimage wins over an earlier write whose digest sorts later: ${greeting.text}`);
+	} finally { seed.close(); journal.close(); store.close(); }
 });

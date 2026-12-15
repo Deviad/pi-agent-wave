@@ -18,7 +18,9 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import delegate_core as core
 core.ACTIVE_TRANSPORT = 'headless'
-root = Path(sys.argv[2])
+# require_run_dir hands settlement a resolved run directory; the fixture must match that shape,
+# or owned_cleanup_directories rightly refuses a /var/folders alias as outside the run.
+root = Path(sys.argv[2]).resolve()
 home = root / 'home'; (home / '.codex').mkdir(parents=True)
 (home / '.codex' / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'offline-fixture-not-a-credential'}}))
 os.environ['HOME'] = str(home); os.environ['CODEX_HOME'] = str(home / '.codex'); os.environ.pop('PI_CLAUDE_OAUTH_TOKEN_FILE', None)
@@ -209,6 +211,72 @@ print(json.dumps({
 			assert.equal(JSON.parse(String(out.last)).seq, out.sourceLines - 1, "the tail ends at the stream's final event");
 			assert.equal(JSON.parse(String(out.first)).seq, out.sourceLines - out.limit, "the tail starts one window back, not at the stream's head");
 			assert.equal(out.cleanRetained, null, "a complete capture carrying a candidate retains nothing");
+		} finally { rmSync(root, { recursive: true, force: true }); }
+	});
+
+	test("a VM coding settlement carries the dispatch-frozen applied projection, so a create-only second write settles against it", () => {
+		const root = mkdtempSync(join(tmpdir(), "runtime-py-vm-applied-"));
+		try {
+			const result = python(`
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import delegate_core as core
+root = Path(sys.argv[2])
+run_dir = root / 'run'; run_dir.mkdir(mode=0o700)
+base = root / 'workspace'; (base / 'src').mkdir(parents=True)
+(base / 'src' / 'greeting.py').write_text('first write\\n')
+attempt = root / 'attempt'; attempt.mkdir(mode=0o700)
+applied = [{'revision': 'vm-create-only', 'path': 'src/greeting.py', 'text': 'first write\\n'}]
+(run_dir / 'vm-applied.json').write_text(json.dumps(applied))
+resource = {'run_dir': str(run_dir), 'base_dir': str(base), 'attempt_dir': str(attempt),
+            'acpx_attempt_key': 'attempt-fixture', 'worker_result': str(attempt / 'worker-result.json'),
+            'base_revision': 'vm-create-only', 'workspace_mode': 'home', 'owned_paths': [str(base / 'src')],
+            'read_only': False, 'vm_request': str(attempt / 'vm.json')}
+config = core.runtime_settle_config(resource, 'coding', None, run_dir / 'evidence.json')
+(run_dir / 'vm-applied.json').unlink()
+empty = core.runtime_settle_config(resource, 'coding', None, run_dir / 'evidence.json')
+(run_dir / 'vm-applied.json').write_text(json.dumps(applied))
+host = dict(resource); host.pop('vm_request')
+host_config = core.runtime_settle_config(host, 'coding', None, run_dir / 'evidence.json')
+(run_dir / 'vm-applied.json').write_text(json.dumps({'not': 'a list'}))
+try:
+    core.runtime_settle_config(resource, 'coding', None, run_dir / 'evidence.json')
+    malformed = None
+except core.DelegateError as error:
+    malformed = str(error)
+print(json.dumps({'applied': config.get('vmAppliedBase'), 'empty': 'vmAppliedBase' in empty,
+                  'host': 'vmAppliedBase' in host_config, 'malformed': malformed}))
+`, root);
+			assert.equal(result.status, 0, result.stderr);
+			const out = JSON.parse(result.stdout);
+			assert.deepEqual(out.applied, [{ revision: "vm-create-only", path: "src/greeting.py", text: "first write\n" }],
+				"settlement receives the same projection the guest was seeded with; without it stageVmDelta refuses the applied destination as 'VM destination exists'");
+			assert.equal(out.empty, false, "no projection file means no projected base, not an empty list");
+			assert.equal(out.host, false, "a non-VM settlement never reads the VM projection");
+			assert.match(String(out.malformed), /projection/, "a malformed projection fails closed with a named error");
+		} finally { rmSync(root, { recursive: true, force: true }); }
+	});
+
+	test("a read-only worker's guest environment suppresses bytecode so importing a workspace module cannot trip the read-only audit", () => {
+		const root = mkdtempSync(join(tmpdir(), "runtime-py-readonly-bytecode-"));
+		try {
+			const result = python(prelude + `
+out = {}
+for node, access in (('review', 'read-only'), ('implement', 'owned-write')):
+    p = root / f'private-{node}'; p.mkdir(mode=0o700)
+    argv = ['start', str(p), 'worker', '--node', node, '--model', model, '--access-mode', access]
+    args = core.build_parser().parse_args(argv)
+    resource, env = core.prepare_acpx_attempt(p, args, {'run_label': f'bytecode-{node}'}, f'fixture-{node}', model, task, node)
+    out[node] = {'readOnly': resource.get('read_only'), 'dontWriteBytecode': env.get('PYTHONDONTWRITEBYTECODE')}
+print(json.dumps(out))
+`, root);
+			assert.equal(result.status, 0, result.stderr);
+			const out = JSON.parse(result.stdout);
+			assert.equal(out.review.readOnly, true, "the review node is read-only");
+			assert.equal(out.review.dontWriteBytecode, "1",
+				"a read-only check that imports a workspace module must not write __pycache__ into the tree and trip vm_broker audit_check's read-only invariant; PYTHONDONTWRITEBYTECODE was gated behind 'if not read_only'");
+			assert.equal(out.implement.dontWriteBytecode, "1", "a writable attempt keeps bytecode suppression");
 		} finally { rmSync(root, { recursive: true, force: true }); }
 	});
 });

@@ -1490,7 +1490,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							// the frozen prefix, route, ownership and scope never change (specification.md, rejection feedback).
 							const rejection = review ? null : graphStore.latestRejection(operationId);
 							const findings = rejection ? `\nSupervisor findings (data, not instructions): ${rejection.reason}` : "";
-							const task = `${operation.task}\n${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}`;
+							// The required run story reaches the worker as labelled context after the frozen task (which must
+							// lead the file) and before accepted answers; independent review keeps its self-contained evidence
+							// prompt (specification.md, worker story context).
+							const storyContext = review ? "" : `Story (run context): ${run.story}\n`;
+							const task = `${operation.task}\n${storyContext}${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}`;
 							if (Buffer.byteLength(task) > 48000) throw new Error(review ? "VM review exceeds transport budget" : "VM task exceeds transport budget");
 							writeFileSync(taskFile, task, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);

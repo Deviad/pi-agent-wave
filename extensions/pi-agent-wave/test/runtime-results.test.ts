@@ -10,6 +10,7 @@ import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { parseResultContract, canonical } from "../lib/runtime-results.ts";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { decisionBrief } from "../index.ts";
+import { renderStatus } from "../commands.ts";
 
 const roots: string[] = [];
 const stores: GraphStore[] = [];
@@ -378,6 +379,34 @@ test("a transient failure replaces the attempt under the same model and fences r
 	assert.equal(reopened.settleRuntimeAttempt(failedSettlement(input.identity.attemptKey, "ACPX worker failed while prompting")).supersededAt, retried.previousAttempt?.supersededAt);
 	assert.equal(reopened.runtimeAttemptByOperation(operation.id)?.attemptKey, next.attemptKey);
 	assert.throws(() => reopened.decideRuntimeCandidate({ attemptKey: input.identity.attemptKey, decision: "accepted", reason: "stale" }), /superseded/);
+});
+
+test("a failed capture on an active run stays inspectable and keeps one legal recovery path", () => {
+	// The second-write wedge (tasks/handoff-failed-capture-wedges-run.md): the worker exits 0 with an
+	// answer but settlement throws, leaving a failed capture and no candidate on a still-active run.
+	// Status must render the failed attempt, and the run must keep a documented replacement path.
+	const { store, run, operation, input } = fixture("build");
+	store.beginRuntimeAttempt(input);
+	store.settleRuntimeAttempt(failedSettlement(input.identity.attemptKey, "runtime settlement failed: VM destination exists"));
+	assert.equal(store.getState(run.runId).status, "active");
+	assert.equal(store.runtimeAttempt(input.identity.attemptKey).processState, "failed");
+
+	// 1. A read-only status renders the run and the failed attempt without throwing.
+	const status = renderStatus(store, run.runId);
+	assert.ok(status.includes(operation.id), status);
+	assert.match(status, /process=failed/);
+
+	// 2. The settlement failure is permanent, so retry parks for the operator instead of spending the
+	// transient budget, and op=resolve retry is then accepted under the frozen policy.
+	const parked = store.retryRuntimeAttempt({ runId: run.runId, operationId: operation.id });
+	assert.equal(parked.exhausted, true);
+	assert.equal(parked.retry, null);
+	assert.equal(parked.state.status, "awaiting_user");
+	assert.ok(renderStatus(store, run.runId).includes(operation.id), "status still renders while parked");
+	const resumed = store.retryRuntimeAttempt({ runId: run.runId, operationId: operation.id, approved: true });
+	assert.equal(resumed.state.status, "active");
+	assert.equal(resumed.operation.status, "pending");
+	assert.ok(renderStatus(store, run.runId).includes(operation.id), "status still renders after resume");
 });
 
 /** The live 2026-10-04 message of a failed `sessions ensure`, as the worker records it. */

@@ -2,6 +2,8 @@
 
 Date: 2026-12-14 (clock-verified). Author: Legal Assistant supervisor session.
 Status: reproduced end to end on a scratch build. No product code was changed by this investigation.
+Update 2026-12-15: retested after the fixes — the fix worker now launches, but the second write
+still cannot settle. See "Probe 2" at the end of this file for the current root cause.
 
 ## Question this answers
 
@@ -86,6 +88,12 @@ Cannot read properties of undefined (reading 'test')
 `op=next` and `op=cancel` work on the same run. A status read must never throw — it is the operator's
 recovery surface. The exact crash site was **not located** (unverified); the status render path in
 `commands.ts:74` (`renderStatus`) is where to start.
+
+> Cross-reference (2026-12-15): this is the same crash investigated in
+> `tasks/handoff-failed-capture-wedges-run.md`. On the current tree it does not reproduce — status
+> renders the failed attempt and retry parks to `awaiting_user` with `op=resolve retry` accepted.
+> The leading (unverified) explanation is a stale module in the long-lived supervisor session; a
+> regression test now guards the behavior (`test/runtime-results.test.ts`).
 
 ## Proposed fixes
 
@@ -195,3 +203,76 @@ Concurrency note: a second session was editing the same files during this work. 
 /`appliedContentHere` design; this session's binding fix (line 176) and regression test survived the
 reconciliation and pass on the current tree. Focused tests re-run green after the refactor
 (28/28 in `runtime-integration`/`vm-staging`/`vm-snapshot`).
+
+---
+
+## Probe 2 (supervisor retest, run `run_53b2ecf7-c234-41e0-be92-a2f9c6a92442`)
+
+Workspace `/Users/davidepugliese/wave-probe2-1797340789` (no git repo, create-only VM path).
+Task: `src/greeting.py` + `tests/test_greeting.py`. Policy `auto`,
+digest `524e808cb6b6d183dd2e23e796c2382a5cf62541fc513ec514ca628062181558`.
+
+### What now works
+- `thinker_plan` → `implement` → `op=integrate` (`9c96130ba4c6…`, state `applied`) → `review`.
+- Supervisor verified the applied first write directly: only `src/` and `tests/` added;
+  `PYTHONDONTWRITEBYTECODE=1 uv run --with pytest python -m pytest -q -p no:cacheprovider` → **5 passed**.
+- Review returned a real `VERDICT: FAIL`; accepting it advanced the graph to
+  **implement, fixIteration 1** and the fix worker **launched** — the probe-1
+  `blocked=integration` preparation refusal is gone.
+
+### What still fails: settlement of the second write
+Fix attempt `op_2efef47d-0b5a-4a3d-95db-17509eab23db`
+(`alibaba/deepseek-v4.1-flash`, pi transport) exited 0 with an 814-byte answer, then:
+
+```
+runtime settlement failed: VM destination exists
+```
+
+Diagnostics: `~/.local/share/delegate-graph/evidence/run_53b2ecf7-c234-41e0-be92-a2f9c6a92442/failure-op_2efef47d-0b5a-4a3d-95db-17509eab23db.json`
+(`workerResult.output.capture.captureStatus = "complete"`, `outcome.exitCode = 0`).
+The workspace was **not** updated — `tests/test_greeting.py` still has the pre-fix import.
+
+Root cause (read in the current tree, not inferred from behaviour):
+- `extensions/pi-agent-wave/lib/runtime-staging.ts:73` builds the create-only base map from
+  `input.vmAppliedBase ?? []`, and `:92` throws `VM destination exists` when the path exists on
+  disk and is absent from that map.
+- `extensions/pi-agent-wave/scripts/delegate_core.py:2458-2481` (`runtime_settle_config`) never
+  sets `vmAppliedBase`. Grep across non-test production code finds **no producer** of that field —
+  only the parser (`scripts/runtime-settle.ts:71-85`) and the consumer (`lib/runtime-staging.ts:73`).
+- The dispatch side already projects the applied postimages:
+  `scripts/vm_dispatch.py:166` → `projected_create_only` (`scripts/vm_snapshot.py:205`).
+  So the VM sees the first write, but settlement is told the base is empty.
+
+Fix direction: pass the run's applied postimages (path/revision/text) as `vmAppliedBase` in
+`runtime_settle_config` for create-only VM coding attempts, mirroring `projected_create_only`.
+
+### Fix landed (2026-12-15, uncommitted on `6d9b450`)
+
+- `extensions/pi-agent-wave/scripts/delegate_core.py` `runtime_settle_config`: for any VM attempt,
+  reads the dispatch-frozen `run_dir/vm-applied.json` (the same projection `start` passes to
+  `vm_dispatch.configure`) and sets `config['vmAppliedBase']`; a non-list projection raises
+  `invalid VM integration projection`. Revision filtering stays in the consumer
+  (`lib/runtime-staging.ts:73`), exactly mirroring `projected_create_only`. This realizes the
+  behavior `specification.md` line 99 already records ("given the accepted projection"), so no
+  plan-of-record change was needed.
+- Focused test added first (red confirmed, then green): `test/runtime-lifecycle-python.test.ts`
+  "a VM coding settlement carries the dispatch-frozen applied projection…" — asserts the config
+  carries the projection, omits it when no projection file exists, never reads it for non-VM
+  settlement, and fails closed on a malformed projection.
+- Pre-existing fixture defect fixed alongside (present at HEAD, unrelated to this bug): the
+  shared prelude passed an unresolved `/var/folders/...` run directory to settlement, which
+  `owned_cleanup_directories` rightly refuses (production `require_run_dir` always resolves);
+  the prelude now resolves the fixture root. No assertion was changed.
+- Gate on this change: `runtime-lifecycle-python`, `runtime-settle`, `vm-staging`,
+  `runtime-integration`, `vm-snapshot`, `runtime-operations` — 49 tests, 49 passed, 0 failed.
+- Not yet verified: a live create-only second-write run (spends provider credit; needs explicit
+  authorization). The consumer side (`stageVmDelta` accepting the second write against the
+  projected base) is pinned by `test/vm-staging.test.ts`.
+
+### Two further defects found during probe 2, written up separately
+
+- A failed capture leaves the run active but unrecoverable (`op=status` and `op=retry` throw
+  `Cannot read properties of undefined (reading 'test')`, `op=resolve` refused, only `op=cancel`
+  works): `tasks/handoff-failed-capture-wedges-run.md`. That run was left uncancelled for inspection.
+- `story` is required at `op=init` but never reaches a worker prompt
+  (`extensions/pi-agent-wave/index.ts:1493`): `tasks/handoff-story-not-in-worker-prompt.md`.

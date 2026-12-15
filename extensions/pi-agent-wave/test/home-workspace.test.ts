@@ -294,6 +294,7 @@ describe("dispatch of a home run", () => {
 			}));
 			writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
 			const invocations: { command: string; args: string[]; cwd?: string }[] = [];
+			let workerTask = "";
 			const { default: extension } = await import(`../index.ts?home-dispatch=${Date.now()}`);
 			let tool: Record<string, any> = {};
 			extension({
@@ -301,6 +302,12 @@ describe("dispatch of a home run", () => {
 				registerTool(definition: Record<string, any>) { tool = definition; },
 				exec: async (command: string, args: string[], options?: { cwd?: string }) => {
 					invocations.push({ command, args: [...args], cwd: options?.cwd });
+					// The task file is written before start and discarded when the dead route blocks at preflight,
+					// so capture its bytes here, while the launcher is being invoked.
+					if (args.includes("start")) {
+						const taskFile = args[args.indexOf("--task-file") + 1];
+						if (taskFile) { try { workerTask = readFileSync(taskFile, "utf8"); } catch { /* already discarded */ } }
+					}
 					const result = spawnSync(command, args, { encoding: "utf8", cwd: options?.cwd });
 					return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 				},
@@ -333,6 +340,10 @@ describe("dispatch of a home run", () => {
 			const flag = (name: string) => start.args[start.args.indexOf(name) + 1];
 			assert.equal(flag("--workspace-mode"), "home");
 			assert.equal(flag("--owned-paths-json"), JSON.stringify([".config/app/config.toml"]));
+			// The required run story reaches the worker prompt while the frozen task still leads the file
+			// (handoff-story-not-in-worker-prompt.md; rejection-feedback prefix invariant).
+			assert.ok(workerTask.startsWith("Write the config"), "the frozen task leads the file");
+			assert.ok(workerTask.includes("Story (run context): home-dispatch"), `the run story reaches the worker prompt: ${workerTask.slice(0, 160)}`);
 		} finally {
 			for (const [key, value] of Object.entries({ HOME: saved.home, PI_CODING_AGENT_DIR: saved.agentDir, DELEGATE_GRAPH_DB: saved.db, HERDR_ENV: saved.herdr, HERDR_WORKSPACE_ID: saved.workspace, HERDR_TAB_ID: saved.tab })) {
 				if (value === undefined) delete process.env[key]; else process.env[key] = value;
