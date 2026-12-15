@@ -187,10 +187,14 @@ export class RuntimeIntegration {
 		if (previous) return this.apply(previous.id);
 		const manifests = this.acceptedManifests(runId, workspace);
 		if (!manifests.length || manifests.length !== expected || manifests.some(m => !m.vmRepository || m.baseRevision !== revision)) throw new Error('missing or stale build integrations');
-		const changes = manifests.flatMap(m => m.entries.map(({ path, after }) => {
+		const all = manifests.flatMap(m => m.entries.map(({ path, after }) => {
 			if (!after || after.mode !== 0o644) throw new Error('unsupported publication image');
 			return { path, after: after.content, mode: after.mode };
 		}));
+		// A fix iteration rewrites a path an earlier iteration already integrated. Manifests are in apply
+		// order, so keep only the latest image per path; otherwise the combined journal holds overlapping
+		// entries for the same path and prepare() refuses the publication.
+		const changes = [...new Map(all.map(entry => [entry.path.toLowerCase(), entry])).values()];
 		const prepared = this.prepare({ candidateId, workspace: target, baseRevision: revision, vmRepository: true,
 			ownedPaths: [...new Set(manifests.flatMap(m => m.ownedPaths))], changes });
 		return this.apply(prepared.id);

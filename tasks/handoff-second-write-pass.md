@@ -126,7 +126,7 @@ recovery surface. The exact crash site was **not located** (unverified); the sta
 
 ## Implementation and verification (2026-12-14, clock-verified)
 
-Status: **implemented and offline-verified; live end-to-end acceptance and commit pending.**
+Status: **implemented, offline-verified, and second-write live end-to-end acceptance PASS (publication included); commit pending.**
 Base `51d1b65`, uncommitted. Implemented concurrently by the Legal Assistant supervisor session
 and this session; the two edits were reconciled (see note below).
 
@@ -147,10 +147,17 @@ Offline evidence (this session):
 - Full suite via `scripts/test-isolated.sh` (`PI_TEST_SCRATCH=$HOME`, pytest venv): **861 tests,
   859 passed, 0 failed, 2 opt-in skips**; `npm run typecheck` and `git diff --check` clean.
 - Offline VM gate `scripts/test-vm.sh` (`WAVE_TEST_IMAGE_DIR`/`WAVE_TEST_RUNTIME_DIR` =
-  `~/.cache/pi-agent-wave`): typecheck clean; **106 Node tests pass**; Python suites
+  `~/.cache/pi-agent-wave`): typecheck clean; **109 Node tests pass**; Python suites
   `test_service` 2, `test_prepared` 7, `test_tools_probe` 3, `test_language_profiles` 4,
-  `test_replay` 6, `test_transfer` 3, `test_dispatch` 48 (1 skip), `test_bootcache` 6 — all OK,
-  0 failures. Log `/tmp/wave-vmgate.99525.log`.
+  `test_replay` 6, `test_transfer` 3, `test_dispatch` 48 (1 skip), `test_bootcache` 6.
+  **Pre-existing load-sensitive flake, not a regression:** `test_dispatch.py
+  MandatoryVM.test_cli_transcript_request_and_proposal_parity` fails under full-gate CPU load
+  (`'request' not found in []`) in both publication-fix runs, but passes 3/3 in isolation and the
+  whole `MandatoryVM` class passes 29/29 without load. It lives in `vm_broker.py`/`vm_draft.py`
+  (`vm_draft.py:52` resets `entries=[]` at a turn boundary, so under load the latest published state
+  can be post-reset while `request` was in an earlier state); none of those files is touched by this
+  work. Logs `/tmp/wave-vmgate-pubfix.69350.log`, `/tmp/wave-vmgate-pubfix2.76990.log`. Left unfixed
+  (out of scope; no assertion weakened).
 - New regression `test/runtime-integration.test.ts` "a home second write integrates over the
   accepted first write, but an unrelated pre-existing file is refused": first write applies, second
   write over the same owned path applies, unrelated pre-existing file refused. Passes.
@@ -192,10 +199,34 @@ Live integration test (2026-12-15, authorized paid calls, `test/support/vm-secon
   plus pytest tests for both. This is the live second-write acceptance: each fix iteration settled
   and integrated over the prior applied output, and the dedup fix let the third iteration's review
   dispatch succeed. 0 orphan processes after settlement.
+  **Correction:** that run's driver `pass` was `false` — it checked the ORIGINAL repo (empty) and did
+  not capture publication; the three applied integrations landed in the per-run BUILD WORKTREE, not
+  the original checkout. The graph/integration mechanism was proven; publication was not yet confirmed.
+- Fourth live run (`run_edcc9e85`, evidence `agent-output/second-write-live-2026-12-15T20-05-58-304Z/`),
+  driver fixed to capture `dec.publication` and check whichever tree holds the files: review FAIL →
+  implement#2 DONE → review PASS → test GREEN → audit PASS, two integrations `applied` (second write
+  over the first), driver `pass: true` for integration. But `publication.state: "blocked"`,
+  `error: "overlapping integration entries"` — a REAL bug in the audit-decide `publishBuild` path.
+- Publication fix: `lib/runtime-integration.ts:publishAccepted` flat-mapped every fix iteration's
+  manifest entries into one journal, so a path rewritten across iterations appeared twice and
+  `prepare()` refused overlapping entries. Now it keeps only the latest applied image per case-folded
+  path (manifests are already in apply order via `acceptedManifests ORDER BY i.rowid`). Regression
+  `test/build-worktree.test.ts` "publication dedups a second write of the same path to the latest
+  image" drives two implement iterations to terminal audit and asserts publication applies with the
+  latest image; mutation-proven (reverting the dedup fails it with the exact live error). Typecheck clean.
+- Fifth live run (`run_62bd24b8`, evidence `agent-output/second-write-live-2026-12-15T20-24-11-597Z/`):
+  **full end-to-end PASS.** 7 dispatches, 0 failures; review FAIL (iter 0) → implement#2 DONE → review
+  PASS → test GREEN → audit PASS; two integrations `applied` (second write over the first,
+  `secondWrite.state: applied`); **publication `state: applied`, `direction: apply`, `error: null`** —
+  the dedup fix resolves the overlapping-entries bug. `publishedToOriginal: true` (greet + farewell in
+  the ORIGINAL checkout), `buildTreeExists: false` (private worktree removed after publication).
+  Full live acceptance: start → proposal → settlement → integration → publication, no operator
+  intervention. Full suite after the fix: 863 tests, 861 pass, 0 fail, 2 opt-in skips.
 
 Still open (needs authorization, not code):
-- One real Legal Assistant US-006 dispatch with retained evidence of worker start, proposal
-  acceptance, settlement and integration (live provider credits).
+- The second-write live acceptance is DONE (fifth run above, synthetic fixture repo, publication
+  applied to the original checkout). The separate Legal Assistant US-006 dispatch belongs to
+  `tasks/handoff-proposal-failure-permanent-fix.md` and remains pending (live provider credits).
 - Commit of the uncommitted tree.
 
 Concurrency note: a second session was editing the same files during this work. An early

@@ -14,7 +14,7 @@
  * This file is test-only and is not part of the package `files` list.
  */
 import { spawnSync, execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, rmSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { RuntimeContentStore } from "../../lib/runtime-content.ts";
@@ -84,7 +84,7 @@ async function main() {
 	const ctx = { mode: "headless", cwd: workspace, ui: { notify() {} } };
 	const tool = await loadTool(dbPath);
 	const invoke = async (params: Record<string, unknown>) => parsed(await tool.execute(params, () => {}, ctx));
-	const record: any = { runId: null, workspaceMode: homeMode ? "home" : "repository", startedAt: new Date().toISOString(), dispatches: 0, verdicts: [], integrations: [], failures: [], secondWrite: null, finalStatus: null, terminal: false, workspace: null };
+	const record: any = { runId: null, workspaceMode: homeMode ? "home" : "repository", startedAt: new Date().toISOString(), dispatches: 0, verdicts: [], integrations: [], failures: [], secondWrite: null, finalStatus: null, terminal: false, workspace: null, publication: null };
 	const started = Date.now();
 	try {
 		const init = await invoke({ op: "init", story: "second-write-live", graph: "build", task: RUN_TASK, modelPolicy: { kind: "auto" }, ...(homeMode ? { workspaceRoot: workspace } : {}) });
@@ -137,6 +137,7 @@ async function main() {
 					if (op.node === "review" && verdict === "FAIL" && !firstReviewSeen) { payload.feedback = FEEDBACK; reason = "live second-write proof: genuine FAIL (farewell absent), driving fix iteration"; firstReviewSeen = true; }
 					const dec = await invoke({ op: "decide", runId, operationId: op.id, decision: "accepted", reason, verdict, payload });
 					if (dec.error) { record.failures.push(`decide: ${dec.error}`); return; }
+					if (op.node === "audit") record.publication = dec.publication ?? null;
 				} else {
 					record.failures.push(`attempt ${attempt.processState}${attempt.candidate ? "" : " no candidate"}: ${attempt.outcome?.error ?? attempt.observation?.captureStatus ?? ""}`);
 					const r = await invoke({ op: "retry", runId, operationId: op.id });
@@ -144,14 +145,17 @@ async function main() {
 				}
 			}));
 		}
-		const greeting = join(workspace, "src", "greeting.py");
-		record.workspace = { greetingExists: existsSync(greeting), greeting: existsSync(greeting) ? readFileSync(greeting, "utf8") : null, testExists: existsSync(join(workspace, "tests", "test_greeting.py")) };
+		const buildTree = homeMode ? workspace : join(realpathSync(root), "build-worktrees", runId);
+		const origGreeting = join(workspace, "src", "greeting.py");
+		const treeGreeting = join(buildTree, "src", "greeting.py");
+		const greetingPath = existsSync(origGreeting) ? origGreeting : treeGreeting;
+		record.workspace = { greetingExists: existsSync(greetingPath), greeting: existsSync(greetingPath) ? readFileSync(greetingPath, "utf8") : null, testExists: existsSync(join(workspace, "tests", "test_greeting.py")) || existsSync(join(buildTree, "tests", "test_greeting.py")), publishedToOriginal: existsSync(origGreeting), buildTreeExists: existsSync(buildTree) };
 	} catch (error) { record.error = String((error as Error).message ?? error); }
 	record.finishedAt = new Date().toISOString(); record.totalMs = Date.now() - started;
 	const pass = record.terminal && record.secondWrite?.state === "applied" && !record.failures.some((f: string) => /VM destination exists|integrate\(implement fix=[1-9]/.test(f)) && /def farewell/.test(record.workspace?.greeting ?? "") && /def greet/.test(record.workspace?.greeting ?? "");
 	record.pass = pass;
 	writeFileSync(join(evidenceDir, "second-write-live.json"), JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-	console.log(JSON.stringify({ finished: { runId: record.runId, status: record.finalStatus, terminal: record.terminal, pass, secondWrite: record.secondWrite, integrations: record.integrations, verdicts: record.verdicts.map((v: any) => ({ node: v.node, fix: v.fixIteration, verdict: v.verdict })), failures: record.failures, error: record.error, totalMs: record.totalMs, evidence: join(evidenceDir, "second-write-live.json") } }, null, 2));
+	console.log(JSON.stringify({ finished: { runId: record.runId, status: record.finalStatus, terminal: record.terminal, pass, secondWrite: record.secondWrite, publication: record.publication, publishedToOriginal: record.workspace?.publishedToOriginal, integrations: record.integrations, verdicts: record.verdicts.map((v: any) => ({ node: v.node, fix: v.fixIteration, verdict: v.verdict })), failures: record.failures, error: record.error, totalMs: record.totalMs, evidence: join(evidenceDir, "second-write-live.json") } }, null, 2));
 	process.exit(pass ? 0 : 1);
 }
 main();
