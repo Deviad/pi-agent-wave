@@ -149,7 +149,11 @@ Operator ledgers expose input provenance; worker ledgers project input names, di
 Dispatch verifies retained bytes and writes attempt-local mode-0400 copies alongside evidence, naming
 those copies in the prompt. Permissions deter accidental writes, not same-user replacement; fresh
 attempts always materialize the retained source. Task addressing lint resolves existing-prefix symlinks
-and exempts recognized command-position slash commands and URLs. It is not filesystem confinement.
+and exempts recognized command-position slash commands, URLs, the `/inputs/<name>` guest input namespace,
+and HTTP API route paths: a `{placeholder}` template, a path immediately prefixed by an HTTP method word,
+or a route-shaped prose path under a non-existent top-level namespace (absolute, two or more segments,
+no file extension, no `..`, not a `--flag=` file argument, first segment not an existing host directory). Existing host paths, file-argument paths, single-segment names, home
+references and relative escapes are still flagged. It is not filesystem confinement.
 Worker instructions name supplied resources and report missing dependencies. Supervision instructions
 preserve task-declared host-service attachments on relevant dispatches and retries. Input bytes survive
 cancellation and prune in the shared content store; this increment adds no garbage collection.

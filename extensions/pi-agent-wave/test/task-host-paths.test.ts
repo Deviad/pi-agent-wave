@@ -28,3 +28,25 @@ test("addressing lint is useful and bounded", () => {
 	assert.deepEqual(taskPathIssues("The value is 1/2 and https://example.com/?path=/tmp/a", base), []);
 	assert.equal(taskPathIssues("Read /graph", base).length, 1, "a command name in file position is not exempt");
 });
+
+test("addressing lint exempts API routes and the guest input namespace", () => {
+	const base = workspace();
+	const clean = [
+		"inspect with run_check; the file is at /inputs/<name> inside your program, not in read_files.",
+		"Read /inputs/prd and /inputs/agents.",
+		"PUT /matters/{matter_id}/owners/{account_id} appoints an owner.",
+		"The repository already uses /sessions/current for the caller's own session.",
+		'PUT "matters/{matter_id}/owners/{account_id}" appoints an owner.',
+		"PUT `/matters/{matter_id}/owners/{account_id}` appoints an owner.",
+		"PUT https://localhost/matters/{matter_id}/owners/{account_id} appoints an owner.",
+		"GET /api/v1/users lists users; POST /api/v1/users creates one.",
+	];
+	for (const task of clean) assert.deepEqual(taskPathIssues(task, base), [], task);
+	// Genuine host references are still flagged: an existing host path, a single-segment name, a home
+	// reference, a relative escape, and a --flag= file argument even when its target does not exist.
+	assert.deepEqual(taskPathIssues("Read /etc/passwd", base).map((issue) => issue.token), ["/etc/passwd"]);
+	assert.deepEqual(taskPathIssues("Check /tmp", base).map((issue) => issue.token), ["/tmp"]);
+	assert.deepEqual(taskPathIssues("Read ~/a/b", base).map((issue) => issue.token), ["~/a/b"]);
+	assert.deepEqual(taskPathIssues("then ../outside/b", base).map((issue) => issue.token), ["../outside/b"]);
+	assert.deepEqual(taskPathIssues("Use --file=/outside/a;", base).map((issue) => issue.token), ["/outside/a"]);
+});
