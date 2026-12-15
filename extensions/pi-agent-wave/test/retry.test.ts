@@ -58,6 +58,14 @@ describe("transient failure policy", () => {
 		expect(classifyFailure("the reviewer said the report unavailable claim was semantic").kind).toBe("permanent");
 	});
 
+	test("a no-edit VM settlement refusal stays permanent, so a worker that did nothing is parked rather than retried", () => {
+		// inventory.missing-owned-edit means the worker changed no owned path (e.g. it only proposed a
+		// placeholder and exited 0). It must park for the operator, not spend the transient budget or
+		// advance the chain (tasks/handoff-task-path-scanner-routes-and-inputs.md, second finding).
+		expect(classifyFailure("VM settlement refused: inventory.missing-owned-edit")).toEqual({ kind: "permanent", reason: "unclassified" });
+		expect(classifyFailure("VM settlement refused: inventory.unowned-change").kind).toBe("permanent");
+	});
+
 	test("ownership failures never advance a model because of infrastructure words in paths", () => {
 		for (const message of [
 			"AgentFS audit error (1 total): /tmp/429 [owned_path_escape] owned path escapes base directory",
