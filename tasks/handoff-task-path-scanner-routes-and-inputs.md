@@ -214,12 +214,20 @@ tool-call proposal rejected, and settlement then raised instead of reporting
 
 ## Why it matters
 
+> **Partly retracted by the author, 15 Dec 2026.** The last sentence below is
+> wrong: `classifyFailure` classifies this refusal as `permanent`, so it parks for
+> the operator and does **not** spend the transient budget. See "Supervisor
+> verification" at the end of this file, and the pin at
+> `extensions/pi-agent-wave/test/retry.test.ts:61-67` (commit `7bdc719`). The
+> remaining point — that a bare traceback is a poor supervisor-facing diagnosis —
+> stands as a usability observation, not a defect.
+
 `inventory.missing-owned-edit` is a legitimate outcome — a worker that changes
 nothing should fail settlement. But the supervisor currently receives a Python
 traceback rather than a diagnosis, and the recovery hint (`op=collect`, then
 `op=retry`) does not distinguish "worker did nothing" from "capture broke".
 Those need different responses: retrying a worker that emitted `placeholder`
-just burns another attempt.
+just burns another attempt. **← this sentence is incorrect; see the retraction above.**
 
 ## Suggested fixes
 
