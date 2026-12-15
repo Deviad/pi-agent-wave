@@ -16,6 +16,7 @@ import { readdirSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
 import { renderStatus } from "../commands.ts";
+import { homeWorkspaceModeNote } from "../contract.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -281,6 +282,8 @@ describe("dispatch of a home run", () => {
 		try {
 			process.env.HOME = home;
 			mkdirSync(join(home, "workspace"));
+			// A home workspace may contain .git; home mode still skips Git checks, and init surfaces the home-mode note.
+			mkdirSync(join(home, "workspace", ".git"));
 			process.env.PI_CODING_AGENT_DIR = join(root, "agent");
 			process.env.PI_WAVE_VM_IMAGES = root;
 			process.env.DELEGATE_GRAPH_DB = join(root, "graph", "graph.db");
@@ -316,6 +319,7 @@ describe("dispatch of a home run", () => {
 
 			const init = await call({ op: "init", story: "home-dispatch", graph: "build", task: "Edit configuration", workspaceRoot: join(home, "workspace") });
 			assert.equal(init.error, undefined, JSON.stringify(init));
+			assert.ok(init.supervisorInstructions.includes("workspaceRoot selects home mode"), `init surfaces the home-mode trap note when the workspace contains .git: ${init.supervisorInstructions.slice(-260)}`);
 			const runId: string = init.state.runId;
 			const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 			let operationId: string;
@@ -349,5 +353,21 @@ describe("dispatch of a home run", () => {
 				if (value === undefined) delete process.env[key]; else process.env[key] = value;
 			}
 		}
+	});
+});
+
+describe("home-mode workspace note", () => {
+	test("names dispatchWorkspaceRoot when a home run targets a directory containing .git", () => {
+		const repo = scratch("home-note-repo-");
+		mkdirSync(join(repo, ".git"));
+		const note = homeWorkspaceModeNote(repo);
+		assert.ok(note.includes("workspaceRoot selects home mode"), note);
+		assert.ok(note.includes("dispatchWorkspaceRoot"), note);
+		assert.ok(note.includes(repo), note);
+	});
+	test("is empty for a home directory without .git and for a repository run", () => {
+		const plain = scratch("home-note-plain-");
+		assert.equal(homeWorkspaceModeNote(plain), "");
+		assert.equal(homeWorkspaceModeNote(null), "");
 	});
 });

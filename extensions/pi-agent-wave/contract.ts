@@ -1,5 +1,7 @@
 import type { FrozenPolicy, GraphKind, ModelPolicyInput } from "./types.ts";
 import type { TaskPathIssue } from "./lib/task-host-paths.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 
 /** Pre-run resource handoff: the supervisor prepares dependencies without another operator picker. */
 export function resourcePreparationContract(request: { story: string; graph: GraphKind; task: string; modelPolicy: ModelPolicyInput; dispatchWorkspaceRoot: string }, pathIssues: readonly TaskPathIssue[]): string {
@@ -22,6 +24,17 @@ const repositoryHandoff = `For repository changes:
 - Before placement, check every manifest entry against ownership, including deletions and mode changes. Verify each delivered file against its original retained SHA-256. Reject duplicate, overlapping or undeclared entries and missing or mismatched content before writing; report the offending paths rather than silently filtering the manifest.
 - If placement of a valid retained candidate is interrupted, use the journal to resume the same integration with op=integrate and the original operationId. Replay retained bytes; do not dispatch a writer to regenerate them. If recovery is blocked, report the journal state rather than bypassing it.
 - Bind independent review and tests to the full Git tree ID of the proposed merge result. Before an authorized merge, compare that tree and the recorded target base again. If the tree or target base has changed, obtain fresh evidence; a matching digest alone does not prove behavior.`;
+
+/**
+ * Home mode gives workers the workspace directory as-is, with no repository clone, so an empty directory is
+ * an empty sandbox. When a home run targets a directory containing `.git`, the supervisor most likely meant a
+ * repository build; surface that at init (informational, never a refusal) and name the repository parameter.
+ * `root` is the resolved home `workspace_root`, or null for a repository run.
+ */
+export function homeWorkspaceModeNote(root: string | null): string {
+	if (!root || !existsSync(join(root, ".git"))) return "";
+	return `\n\nNote: workspaceRoot selects home mode — workers receive ${root} as-is with no repository clone, so an empty directory is an empty sandbox. This directory contains .git; to build or read a repository checkout, re-init with dispatchWorkspaceRoot instead of workspaceRoot.`;
+}
 
 /** Returns the complete supervisor contract injected by the /delegate command. */
 export function supervisorContract(runId: string, graph: GraphKind, task: string, policy?: FrozenPolicy): string {

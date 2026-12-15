@@ -20,7 +20,7 @@ import { parseRuntimeStagingManifest, validateVmAppliedBase } from "./lib/runtim
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
-import { resourcePreparationContract, supervisorContract } from "./contract.ts";
+import { homeWorkspaceModeNote, resourcePreparationContract, supervisorContract } from "./contract.ts";
 import { BUILD_GRAPH, OPERATIONS_GRAPH, RESEARCH_GRAPH, verdictGuidance } from "./graph-core.ts";
 import { cancelRegisteredAgent, closeRunTabs, focusRegisteredAgent, type CommandExecutor, type TabCleanup } from "./herdr.ts";
 import { installDeferredJob, parseDeferredTime, writeDeferredJob } from "./scheduler.ts";
@@ -213,7 +213,7 @@ const GraphParams = Type.Object({
 	graph: Type.Optional(Type.Union([Type.Literal("build"), Type.Literal("research"), Type.Literal("operations")])),
 	task: Type.Optional(Type.String()),
 	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false }))),
-	/** Pins a repository run's initialization cwd; does not select home-mode ownership. */
+	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1 })),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
@@ -225,7 +225,7 @@ const GraphParams = Type.Object({
 	modelPolicy: Type.Optional(ModelPolicySchema),
 	/** op=dispatch: names from the operator's host-services.jsonc to run on the host beside this worker. */
 	hostServices: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
-	/** Home mode: `$HOME` or a directory under it (`~` allowed); every operation runs there and its changes are placed without Git and undoable. */
+	/** Home mode (NOT a repository build): `$HOME` or a directory under it (`~` allowed); workers receive this directory as-is with no repository clone, so an empty directory is an empty sandbox. Changes are placed without Git and undoable. To build a repository checkout use dispatchWorkspaceRoot instead. */
 	workspaceRoot: Type.Optional(Type.String({ minLength: 1 })),
 	policyDigest: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
 	selectedModel: Type.Optional(Type.String({ minLength: 1 })),
@@ -1319,7 +1319,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					progress("run_created", { runId: state.runId, graph: params.graph ?? "build", status: state.status });
 					const review = graphStore.review(state.runId);
 					if (review) return textResult({ state, review: graphStore.reviewStatus(state.runId), revision: review.revision, next: graphStore.next(state.runId), supervisorInstructions: "Dispatch only the independent reviewer. Accept a matching retained PASS or FAIL to close this revision only. No build approval." });
-					return textResult({ state, next: graphStore.next(state.runId), supervisorInstructions: supervisorContract(state.runId, params.graph ?? "build", required(params.task, "task"), graphStore.policy(state.runId)) });
+					return textResult({ state, next: graphStore.next(state.runId), supervisorInstructions: supervisorContract(state.runId, params.graph ?? "build", required(params.task, "task"), graphStore.policy(state.runId)) + homeWorkspaceModeNote(graphStore.getRun(state.runId).workspace_root) });
 				}
 				const runId = required(params.runId, "runId");
 				graphStore.getRun(runId);

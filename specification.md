@@ -1100,6 +1100,16 @@ revision. A home build’s write fix iteration starts from this run’s accepted
 2026-10-03 for a workspace under `$HOME`: an absolute write into the workspace's host path, with or
 without a `cd` into it, is refused inside the sandbox rather than reaching the host.
 
+The two workspace parameters select different ownership models and their names alone do not signal it:
+`workspaceRoot` selects home mode (workers receive that directory as-is, with no repository clone, so an
+empty directory is an empty sandbox), while `dispatchWorkspaceRoot` selects repository mode (a private
+worktree of the actual checkout). Pointing `workspaceRoot` at a repository under `$HOME` therefore silently
+gives workers an empty sandbox instead of the repo. To make that mistake non-silent, `op=init` appends a
+home-mode note to `supervisorInstructions` (via `contract.ts:homeWorkspaceModeNote`) whenever the resolved
+home `workspace_root` contains a `.git` entry, naming `dispatchWorkspaceRoot` as the repository-build
+parameter. The note is informational and never refuses a legitimate home run; the schema descriptions and
+README op table state the same distinction.
+
 ### 5.2 `start` — materialize and launch one attempt
 
 `scripts/delegate_core.py:command_start` validates the run directory and task file (mode must be
