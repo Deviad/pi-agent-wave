@@ -169,3 +169,104 @@ The original "addressing lint is useful and bounded" test is unchanged and still
 
 Gate (run made 2026-12-15): full isolated suite 859 tests, 857 pass, 0 fail, 2 skip; `npm run typecheck`
 and `git diff --check` clean. specification.md addressing-lint paragraph updated to record the exemptions.
+
+---
+
+# Second finding (same session): settlement raises an unhandled ValueError
+
+Distinct from the scanner issue above. An `implement` attempt failed capture with:
+
+```
+reason: VM settlement refused: inventory.missing-owned-edit
+```
+
+The retained diagnostics show the refusal is an **uncaught exception**, not a clean
+verdict. From
+`~/.local/share/delegate-graph/evidence/run_95c8f6a0-c698-437e-91a1-bd0cbcf02216/failure-op_5f4c0aeb-4574-42aa-a5d6-92642fc957c0.json`,
+field `untrustedDebugEvidence.settlement`:
+
+```
+Traceback (most recent call last):
+  File "delegate_core.py", line 2519, in settle_runtime_attempt
+  File "vm_dispatch.py", line 284, in collect
+  File "replay.py", line 59, in recover
+  File "vm_dispatch.py", line 281, in verify
+  File "stopped_tree.py", line 74, in derive_delta
+ValueError: missing…
+```
+
+Other fields from the same file, which together describe what actually happened:
+
+| Field | Value |
+| --- | --- |
+| `workerResult.output.capture.answerBytes` | `11` |
+| `workerResult.output.capture.publicChunks` | `1` |
+| `recentEvents[5].params.update.content.text` | `placeholder` |
+| `recentEvents[6].result.stopReason` | `end_turn` |
+| `workerResult.output.outcome.exitCode` | `0` |
+| `workerExit.exited` | `true` |
+| `untrustedDebugEvidence.proposalRejections[0].shape` | `toolCall+toolCall` |
+| `capture.responseCompleteness` | `unverified` |
+
+So the worker exited **0** having emitted the single word `placeholder`, with a
+tool-call proposal rejected, and settlement then raised instead of reporting
+"this attempt produced no owned edit".
+
+## Why it matters
+
+`inventory.missing-owned-edit` is a legitimate outcome — a worker that changes
+nothing should fail settlement. But the supervisor currently receives a Python
+traceback rather than a diagnosis, and the recovery hint (`op=collect`, then
+`op=retry`) does not distinguish "worker did nothing" from "capture broke".
+Those need different responses: retrying a worker that emitted `placeholder`
+just burns another attempt.
+
+## Suggested fixes
+
+1. Make `stopped_tree.derive_delta` return a typed refusal for the no-edit case
+   instead of raising `ValueError`; surface it as a verdict with the reason.
+2. Include the observed edit inventory (empty) and the answer size in the
+   failure record, so "no work produced" is distinguishable from "capture lost
+   the work" without reading raw ACP events.
+3. Consider treating `exitCode 0` + near-empty answer + rejected tool proposal
+   as a distinct outcome (`worker produced nothing`) rather than a capture
+   failure, so the retry policy can react differently.
+
+## Reproduction context
+
+Run `run_95c8f6a0-c698-437e-91a1-bd0cbcf02216`, operation
+`op_5f4c0aeb-4574-42aa-a5d6-92642fc957c0`, node `implement`, slice `accounts-http`,
+model `alibaba/deepseek-v4.1-flash`, agent `pi`, result contract `runtime-v1`.
+The full retained diagnostics are at the path above.
+
+## Supervisor verification (2026-12-15, clock-verified): already addressed by current code; no defect found
+
+Investigated against the current tree and the actual retained record
+(`~/.local/share/delegate-graph/evidence/run_95c8f6a0-…/failure-op_5f4c0aeb-….json`, present, 9423 bytes).
+The finding's premise does not hold for the current code:
+
+1. **The supervisor-facing reason is a clean typed diagnosis, not a traceback.** The record's top-level
+   `reason` is exactly `"VM settlement refused: inventory.missing-owned-edit"`. `settle_runtime_attempt`
+   (`scripts/delegate_core.py:2519-2528`) catches the `ValueError` from `collect`, maps it via
+   `vm_diagnostic.settlement_code` (`'missing owned edit' -> 'inventory.missing-owned-edit'`), and re-raises
+   `DelegateError(f'VM settlement refused: {code}')`. The traceback the finding quotes lives only in
+   `untrustedDebugEvidence.settlement`, which is bounded, redacted, display-only evidence by design
+   (`scripts/vm_evidence.py:155 settlement_trace`: basename-only frames, <=20 frames, no locals/host
+   paths/argv; the retained string is 311 chars). It is not the diagnosis the supervisor acts on, and per
+   AGENTS.md guest diagnostics never drive retries. Suggested fix 1 is therefore already satisfied at the
+   settlement boundary; `derive_delta` raising `ValueError` is an internal signal the boundary translates.
+2. **The answer size and proposal evidence are already retained.** `workerResult.output.capture.answerBytes`
+   is `11`, `publicChunks` `1`, and `untrustedDebugEvidence.proposalRejections` + `recentEvents` are present
+   (the finding itself cites these). The empty edit inventory is conveyed by the `missing-owned-edit` code.
+3. **The no-edit case is permanent, so retry does not burn attempts.** `classifyFailure("VM settlement
+   refused: inventory.missing-owned-edit")` returns `{kind:"permanent", reason:"unclassified"}` (verified by
+   running `retry.ts:classifyFailure`). A permanent refusal parks the run for the operator; it is not placed
+   on the transient budget and `scheduleReplacements` does not auto-replace it. A worker that emitted
+   `placeholder` and changed nothing therefore does **not** consume retry attempts. Suggested fix 3's concern
+   is already handled by the permanent classification.
+
+Conclusion: no product change is warranted. The only marginal option is clearer human-readable wording for
+the `inventory.missing-owned-edit` reason, but the typed code is already machine-actionable (permanent ->
+park) and the recovery brief is standard; left unchanged to avoid churn against a correct, contract-aligned
+behavior. The finding appears to have mistaken the bounded `untrustedDebugEvidence.settlement` traceback for
+the supervisor-facing reason and assumed the no-edit case is auto-retried.
