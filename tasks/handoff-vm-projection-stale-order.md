@@ -106,16 +106,21 @@ Retry evidence: `agent-output/second-write-live-home-postfix-2026-12-15/resume.l
 
 ## Evidence
 
-- Pre-fix live run root: `/Users/davidepugliese/wave-second-write-live-iyd4lw/run-KT78D8/` (graph.db retained).
-- Post-fix live run root: `/Users/davidepugliese/wave-second-write-live-h1lCDA/run-X9iojp/` (graph.db retained);
-  evidence `agent-output/second-write-live-home-postfix-2026-12-15/`. Run `run_52e0934a-2a73-4afd-9b92-d2e955891579`:
+Live run roots were transient driver scratch under `$HOME` and were reclaimed on 2026-12-15. The
+`vm-second-write-live.ts` driver now scratches to `/tmp` for repository mode and auto-removes its run
+root after writing evidence (`--keep-run-root` to retain). The durable evidence is the JSON under
+`agent-output/`:
+
+- Pre-fix live run `run_ddee10e1…` (blocked, false review FAIL on stale content):
+  `agent-output/second-write-live-home-2026-12-15/second-write-live.json`.
+- Post-fix live run `run_52e0934a-2a73-4afd-9b92-d2e955891579`:
+  `agent-output/second-write-live-home-postfix-2026-12-15/second-write-live.json`.
   thinker_plan READY → implement DONE → review FAIL → implement DONE (fix 1) → review **PASS** (fix 1) →
   test failed (`check.read-only-change`) → `awaiting_user`. Both integrations `applied` (changes 2).
 - Driver: `extensions/pi-agent-wave/test/support/vm-second-write-live.ts` (`--home` mode added this session).
 - 1b live terminal runs (both review PASS / test GREEN / audit PASS, fix 0, complete-first-slice path):
-  `run_24a59268-e367-4b78-b63a-7832487cc657` (run root `/Users/davidepugliese/wave-second-write-live-FxfysG/run-OUoplm/`,
-  evidence `agent-output/second-write-live-home-1b-2026-12-15/`) and `run_21768985-2aaf-47e6-a8f0-991111ff1f08`
-  (run root `/Users/davidepugliese/wave-second-write-live-C533Wh/run-CgTmF5/`, evidence
-  `agent-output/second-write-live-home-1b-full-2026-12-15/`). Test worker `vmProof`: 3 checks, all status 0,
-  read-only audit clean. The driver's `pass` flag stays false on these because its criterion specifically
-  requires a second write, which the complete-first-slice path does not produce; the run itself is terminal PASS.
+  `run_24a59268-e367-4b78-b63a-7832487cc657` (`agent-output/second-write-live-home-1b-2026-12-15/`) and
+  `run_21768985-2aaf-47e6-a8f0-991111ff1f08` (`agent-output/second-write-live-home-1b-full-2026-12-15/`).
+  Test worker `vmProof`: 3 checks, all status 0, read-only audit clean. The driver's `pass` flag stays
+  false on these because its criterion specifically requires a second write, which the complete-first-slice
+  path does not produce; the run itself is terminal PASS.

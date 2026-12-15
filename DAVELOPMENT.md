@@ -68,7 +68,10 @@ extensions/pi-agent-wave/scripts/test-isolated.sh test/store.test.ts   # chosen 
 
 The runner points `HOME` and `TMPDIR` at a throwaway directory and preloads
 `test/support/fs-tripwire.mjs`, which refuses any removal of the real home, the temporary directory, the
-package, or anything above them. It removes nothing itself and prints the scratch path when it ends.
+package, or anything above them. On a clean pass the runner removes its own scratch directory, so repeated
+gate runs do not accumulate throwaway homes. On a failure — or with `PI_TEST_KEEP_SCRATCH=1` — it keeps the
+directory and prints the scratch path so the run can be inspected. The removal targets only the exact
+`mktemp` directory the runner created, never a path derived by walking up from it.
 
 The tests start real launchers, mount AgentFS and remove directories. On 2026-12-04 the bare command,
 run against uncommitted collector changes, removed `/Users`: a fixture registered a cancel script one

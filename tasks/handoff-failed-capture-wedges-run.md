@@ -18,7 +18,7 @@ failed capture on an active run should still be retryable and inspectable.
 
 - Run `run_53b2ecf7-c234-41e0-be92-a2f9c6a92442`, graph `build`, policy `auto`,
   digest `524e808cb6b6d183dd2e23e796c2382a5cf62541fc513ec514ca628062181558`.
-- Workspace `/Users/davidepugliese/wave-probe2-1797340789` (no git repo, create-only VM path).
+- Workspace `/Users/davidepugliese/wave-probe2-1797340789` (no git repo, create-only VM path; transient scratch, reclaimed 2026-12-15).
 - Failing attempt `op_2efef47d-0b5a-4a3d-95db-17509eab23db`, node `implement`, `fixIteration 1`,
   model `alibaba/deepseek-v4.1-flash`, pi transport. Worker exit code 0, 814-byte answer.
 - The run was left **uncancelled** so the state can be inspected live.

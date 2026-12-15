@@ -17,7 +17,7 @@ normal use.
 
 ## Reproduction (scratch, harmless)
 
-- Workspace: `/Users/davidepugliese/wave-probe-1797284954` (git repo, kept for inspection).
+- Workspace: `/Users/davidepugliese/wave-probe-1797284954` (git repo; transient scratch, reclaimed 2026-12-15).
 - Run: `run_30328d32-47cd-4a7c-9e01-e0e50cc94ea7`, graph `build`, policy `auto`,
   digest `524e808cb6b6d183dd2e23e796c2382a5cf62541fc513ec514ca628062181558`.
 - Task: create `src/greeting.py` with `greet(name: str) -> str` returning `Hello, <name>!`, plus one
@@ -208,7 +208,7 @@ reconciliation and pass on the current tree. Focused tests re-run green after th
 
 ## Probe 2 (supervisor retest, run `run_53b2ecf7-c234-41e0-be92-a2f9c6a92442`)
 
-Workspace `/Users/davidepugliese/wave-probe2-1797340789` (no git repo, create-only VM path).
+Workspace `/Users/davidepugliese/wave-probe2-1797340789` (no git repo, create-only VM path; transient scratch, reclaimed 2026-12-15).
 Task: `src/greeting.py` + `tests/test_greeting.py`. Policy `auto`,
 digest `524e808cb6b6d183dd2e23e796c2382a5cf62541fc513ec514ca628062181558`.
 

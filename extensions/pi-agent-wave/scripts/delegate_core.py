@@ -2219,7 +2219,10 @@ def owned_cleanup_directories(run_dir: Path, resource: dict[str, Any]) -> tuple[
     """
     if run_dir.is_symlink():
         return [], ["refusing to remove directories beneath a linked run directory"]
-    root = run_dir
+    # Normalize platform aliases above the run (macOS /tmp -> /private/tmp) so a caller passing the literal
+    # path the resource recorded is contained by the same real path require_run_dir validated. Components
+    # below the run stay literal for the descriptor-relative walk.
+    root = run_dir.resolve()
     targets: list[Path] = []
     refusals: list[str] = []
     for field in ("attempt_dir", "acpx_home"):
@@ -2250,7 +2253,7 @@ def owned_cleanup_directories(run_dir: Path, resource: dict[str, Any]) -> tuple[
 
 def remove_owned_directories(run_dir: Path, resource: dict[str, Any], remove_tree: Any = None) -> tuple[list[Path], list[str]]:
     """Removes the attempt's directories inside `run_dir`; returns what it targeted and what it refused."""
-    root = run_dir
+    root = run_dir.resolve()
     targets, refusals = owned_cleanup_directories(run_dir, resource)
     for target in targets:
         if remove_tree is None:

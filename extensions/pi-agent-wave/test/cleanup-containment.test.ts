@@ -28,6 +28,15 @@ describe("launcher cleanup containment", () => {
 		assert.equal(report.homeIntact, true);
 	});
 
+	test("a run directory reached through a symlink still contains its own attempt", () => {
+		// macOS /tmp is a symlink to private/tmp, so an unresolved run_dir used to falsely refuse every
+		// attempt as outside the run directory. The containment root is resolved before comparison.
+		const report = drive("literal");
+		assert.deepEqual(report.refusals, []);
+		assert.equal(report.attemptRemains, false);
+		assert.equal(report.homeIntact, true);
+	});
+
 	test("resource state naming the home directory removes nothing", () => {
 		const report = drive("remove", JSON.stringify({ attempt_dir: "$HOME", acpx_home: "$HOME/Documents" }));
 		assert.equal(report.homeIntact, true);

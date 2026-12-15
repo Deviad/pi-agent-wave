@@ -14,10 +14,11 @@
  * This file is test-only and is not part of the package `files` list.
  */
 import { spawnSync, execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { RuntimeContentStore } from "../../lib/runtime-content.ts";
+import { makeScratchDir } from "../../lib/agent-paths.mjs";
 
 const flag = (name: string) => process.argv.includes(name);
 const option = (name: string, fallback: string) => { const i = process.argv.indexOf(name); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback; };
@@ -25,7 +26,14 @@ const mode = flag("--execute") ? "execute" : flag("--preflight") ? "preflight" :
 const homeMode = flag("--home");
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const evidenceDir = resolve(option("--evidence", join(process.cwd(), "..", "..", "agent-output", `second-write-live-${stamp}`)));
-const runRootBase = resolve(option("--run-root", mkdtempSync(join(homedir(), "wave-second-write-live-"))));
+// Repository scratch uses the shared SCRATCH_ROOT (/tmp) like the other drivers. A home-mode workspace
+// must be a non-hidden directory under $HOME (delegate_core.py VM home precondition), so only that mode
+// allocates under the home directory. Either way the run root is removed once the evidence is written,
+// unless --keep-run-root or an explicit --run-root is given.
+const keepRunRoot = flag("--keep-run-root");
+const explicitRunRoot = process.argv.includes("--run-root");
+const runRootBase = resolve(option("--run-root", homeMode ? mkdtempSync(join(homedir(), "wave-second-write-live-")) : makeScratchDir("wave-second-write-live-")));
+if (!keepRunRoot && !explicitRunRoot) process.on("exit", () => { try { rmSync(runRootBase, { recursive: true, force: true }); } catch { /* best-effort scratch cleanup */ } });
 const runTimeoutMs = Number.parseInt(option("--timeout-ms", String(20 * 60 * 1000)), 10);
 
 const RUN_TASK = "implement: create src/greeting.py exposing greet(name: str) -> str returning 'Hello, <name>!' AND farewell(name: str) -> str returning 'Goodbye, <name>!'. Also create tests/test_greeting.py with pytest tests covering BOTH greet and farewell. Only src/greeting.py and tests/test_greeting.py may be created or changed.";

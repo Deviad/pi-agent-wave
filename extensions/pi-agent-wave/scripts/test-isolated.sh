@@ -31,6 +31,14 @@ cd "$PACKAGE"
 if [ "$#" -eq 0 ]; then set -- test/*.test.ts; fi
 status=0
 node --experimental-strip-types --test "$@" || status=$?
-# Left in place on purpose: this script removes nothing. It is all scratch; delete it when you are done.
+# Scratch is disposable. A clean pass removes the exact mktemp directory this run created, so repeated gate
+# runs do not accumulate throwaway homes; a failure (or PI_TEST_KEEP_SCRATCH=1) keeps it for inspection. The
+# removal targets only ROOT itself, never a path derived by walking up from it (the 2026-12-04 incident).
 echo "isolated test scratch: $ROOT" >&2
+if [ "$status" -eq 0 ] && [ -z "${PI_TEST_KEEP_SCRATCH:-}" ]; then
+	rm -rf "$ROOT"
+	echo "isolated test scratch removed (pass)" >&2
+else
+	echo "isolated test scratch kept for inspection" >&2
+fi
 exit "$status"

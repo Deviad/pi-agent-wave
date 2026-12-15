@@ -110,6 +110,28 @@ def cli_case() -> dict[str, object]:
     return {"exit": result.returncode, "output": (result.stdout + result.stderr)[-2000:], "homeIntact": home_intact(home)}
 
 
+def literal_run_dir_case() -> dict[str, object]:
+    """A run_dir reached through a symlink (macOS /tmp -> private/tmp) must still contain its own attempt.
+
+    Regression: remove_owned_directories compared a resolved candidate against an UNRESOLVED root, so on
+    macOS every /tmp attempt was falsely refused as outside the run directory. The root is now resolved.
+    """
+    raw_root = Path(tempfile.mkdtemp(prefix="cleanup-containment-")).resolve()
+    home = raw_root / "home"
+    (home / "Documents").mkdir(parents=True)
+    (home / "keep.txt").write_text("keep\n", encoding="utf-8")
+    (home / "Documents" / "keep.txt").write_text("keep\n", encoding="utf-8")
+    alias = raw_root.parent / f"{raw_root.name}-alias"
+    alias.symlink_to(raw_root, target_is_directory=True)
+    run_dir = alias / "graph" / "runs" / f"{core.RUN_PREFIX}run-aaaaaaaa-op-bbbbbbbb.x1"
+    attempt = run_dir / "acpx" / "dg-worker"
+    (attempt / "acpx-home").mkdir(parents=True)
+    (attempt / "prompt.md").write_text("task\n", encoding="utf-8")
+    resource = base(run_dir, attempt)
+    removed, refusals = core.remove_owned_directories(run_dir, resource)
+    return {"refusals": refusals, "removed": [str(path) for path in removed], "homeIntact": home_intact(home), "attemptRemains": attempt.exists()}
+
+
 def main() -> None:
     case = sys.argv[1]
     if case == "remove":
@@ -122,6 +144,8 @@ def main() -> None:
         print(json.dumps(abort_case()))
     elif case == "cli":
         print(json.dumps(cli_case()))
+    elif case == "literal":
+        print(json.dumps(literal_run_dir_case()))
     else:
         raise SystemExit(f"unknown case {case}")
 
