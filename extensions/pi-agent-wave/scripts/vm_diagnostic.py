@@ -103,5 +103,5 @@ PROVIDER_FAILURE = re.compile(
     r'|VM execution invalid JSON'
 )
 TERMINAL_FAILURE = re.compile(
-    PROVIDER_FAILURE.pattern + r'|VM execution failed: (?:' + '|'.join(map(re.escape, sorted(_EXECUTION))) + ')'
+    PROVIDER_FAILURE.pattern + r'|VM proposal deadline exceeded|VM execution failed: (?:' + '|'.join(map(re.escape, sorted(_EXECUTION))) + ')'
 )

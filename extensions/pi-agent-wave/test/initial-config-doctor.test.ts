@@ -39,9 +39,14 @@ function seedHealthy(agentDir) {
 }
 
 function runDoctor(args, env = {}) {
+	// The doctor requires the pinned VM images before launch; a healthy fixture must supply them,
+	// or the isolated home (no operator cache) fails the vm-images check for every case.
+	const images = mkdtempSync(join(tmpdir(), "pi-agent-wave-doctor-images-"));
+	writeFileSync(join(images, "Image"), "kernel");
+	writeFileSync(join(images, "noble-server-cloudimg-arm64-root.tar.xz"), "root");
 	const result = spawnSync(process.execPath, [join(ROOT, DOCTOR_BIN), ...args], {
 		encoding: "utf8",
-		env: { ...process.env, ...env },
+		env: { ...process.env, PI_WAVE_VM_IMAGES: images, ...env },
 	});
 	let json;
 	try {

@@ -10,6 +10,7 @@ test('Claude rejection categories expose neither server detail nor credentials',
 	const binding = route('claude-code/claude-opus-5-5');
 	for (const [detail, category] of [['400 invalid billing header secret', '400 check Claude headers'], ['403 private', '403 access denied'], ['400 private', '400']]) {
 		await assert.rejects(propose(binding, '', '', 'synthetic', 'off', () => ({
+			[Symbol.asyncIterator]: async function* () {},
 			result: async () => ({ stopReason: 'error', errorMessage: detail }),
 		})), { message: `VM provider HTTP ${category}` });
 	}
@@ -18,6 +19,7 @@ test('Claude rejection categories expose neither server detail nor credentials',
 test('VM keeps Codex HTTP status when the SDK strips the prefix', async () => {
 	const binding = route('openai-codex/gpt-5.6-luna');
 	await assert.rejects(propose(binding, '', '', 'synthetic', 'off', (_, __, options) => ({
+		[Symbol.asyncIterator]: async function* () {},
 		result: async () => {
 			await options.onResponse({ status: 400 });
 			return { stopReason: 'error', errorMessage: 'The model secret is not supported for your account' };
@@ -50,12 +52,13 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			assert.equal(context.tools, undefined);
 			assert.equal(options.apiKey, 'synthetic');
 			assert.equal(options.reasoning, 'high');
-			return { result: async () => ({ role: 'assistant', provider: model.provider, model: model.id, stopReason: 'stop', content: [{ type: 'text', text: 'ok' }] }) };
+			return { [Symbol.asyncIterator]: async function* () {}, result: async () => ({ role: 'assistant', provider: model.provider, model: model.id, stopReason: 'stop', content: [{ type: 'text', text: 'ok' }] }) };
 		});
 		assert.equal(response.content[0].text, 'ok');
 		await assert.rejects(propose(binding, '', '', '', 'off'));
 		for (const [detail, expected] of [['429 rate_limit_error secret', 'VM provider HTTP 429 rate limited'], ['401 sensitive body', 'VM provider HTTP 401'], ['token 401 secret', 'VM provider stream failed']]) {
 			await assert.rejects(propose(binding, '', '', 'synthetic', 'off', () => ({
+				[Symbol.asyncIterator]: async function* () {},
 				result: async () => ({ stopReason: 'error', errorMessage: detail }),
 			})), { message: expected });
 		}

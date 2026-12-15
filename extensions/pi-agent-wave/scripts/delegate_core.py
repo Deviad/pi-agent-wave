@@ -2282,7 +2282,6 @@ def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: 
                 resource["session_closure"] = "cancel-proved"
         except Exception as error:
             failures.append(f"ACPX cancel/close error: {without_target_paths(str(error))}")
-    failures.extend(release_agentfs_session(resource))
     remaining_links = [Path(str(link.get("link") if isinstance(link, dict) else link)) for link in resource.get("provider_links", []) if str(link)]
     # Absence is the desired teardown end state, so integrity is only verified while a link is still there.
     if any(os.path.lexists(link) for link in remaining_links):
@@ -2307,46 +2306,11 @@ def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: 
     return failures
 
 
-def agentfs_mount_points(resource: dict[str, Any]) -> list[str]:
-    """Mount points whose path lies under this attempt's private AgentFS home."""
-    home = str(resource.get("agentfs_home", "")).strip()
-    if not home:
-        return []
-    points: list[str] = []
-    for line in run(["mount"], check=False).stdout.splitlines():
-        if " on " not in line or home not in line:
-            continue
-        point = line.split(" on ", 1)[1].rsplit(" (", 1)[0].strip()
-        if point:
-            points.append(point)
-    return points
-
-
-def release_agentfs_session(resource: dict[str, Any]) -> list[str]:
-    """Unmount the AgentFS mount a cancelled or killed worker leaves behind.
-
-    ``agentfs run`` unmounts on a clean exit, but a worker that is cancelled or killed leaves an NFS
-    mount to 127.0.0.1 that outlives its run directory: the path then hangs every read and macOS
-    reports ``Server connections interrupted``. ``agentfs prune mounts`` refuses to run off Linux, so
-    the mount is located from ``mount`` output and released with the host's own force unmount.
-    """
-    if resource.get('execution') == 'acpx-vm':
-        return []
-    failures: list[str] = []
-    for point in agentfs_mount_points(resource):
-        result = run(["umount", "-f", point], check=False)
-        if result.returncode != 0 and Path(point).is_mount():
-            failures.append(f"AgentFS mount release failed: {without_target_paths(str(result.stderr or result.stdout).strip())}")
-    return failures
-
-
-def cleanup_absence_inventory(resource: dict[str, Any], tabs_output: str, pane_exists: bool, agent_exists: bool, process_output: str, mount_output: str) -> dict[str, Any]:
+def cleanup_absence_inventory(resource: dict[str, Any], tabs_output: str, pane_exists: bool, agent_exists: bool, process_output: str) -> dict[str, Any]:
     tab_id = str(resource.get("tab", ""))
     session_name = str(resource.get("acpx_session", ""))
     attempt_dir = Path(str(resource.get("attempt_dir", "")))
     acpx_home = Path(str(resource.get("acpx_home", "")))
-    agentfs_home = Path(str(resource.get("agentfs_home", "")))
-    agentfs_db = Path(str(resource.get("agentfs_db_path", "")))
     process_lines = [line.strip() for line in process_output.splitlines()]
     def owned_process(line: str) -> bool:
         # Identify the Python entry point, not filenames in a worker's arbitrary arguments.
@@ -2370,7 +2334,6 @@ def cleanup_absence_inventory(resource: dict[str, Any], tabs_output: str, pane_e
 
     owned_processes = [line for line in process_lines if owned_process(line)]
     queue_owner = [line for line in owned_processes if "acpx" in line and ("queue" in line or session_name in line)]
-    agentfs_servers = [line for line in owned_processes if "agentfs" in line]
     repair_children = [line for line in owned_processes if "repair" in line or "report" in line]
     provider_links = [Path(str(link.get("link") if isinstance(link, dict) else link)) for link in resource.get("provider_links", [])]
     return {
@@ -2379,10 +2342,6 @@ def cleanup_absence_inventory(resource: dict[str, Any], tabs_output: str, pane_e
         "agentAbsent": not agent_exists,
         "queueOwnerAbsent": not queue_owner,
         "acpxSessionFilesAbsent": not acpx_home.exists(),
-        "agentFsMountAbsent": session_name not in mount_output and str(agentfs_home) not in mount_output,
-        "agentFsServerAbsent": not agentfs_servers,
-        "agentFsDatabaseAbsent": not agentfs_db.exists(),
-        "agentFsHomeAbsent": not agentfs_home.exists(),
         "providerLinksAbsent": all(not os.path.lexists(link) for link in provider_links),
         "reportRepairChildAbsent": not repair_children,
         "attemptDirectoryAbsent": not attempt_dir.exists(),
@@ -2410,8 +2369,7 @@ def verify_cleanup_absence(run_dir: Path, resource: dict[str, Any], evidence_wri
         pane_exists = False
         agent_exists = False
     processes = run(["ps", "-axo", "pid=,command="], check=False)
-    mounts = run(["mount"], check=False)
-    inventory = cleanup_absence_inventory(resource, tabs_output, pane_exists, agent_exists, processes.stdout, mounts.stdout)
+    inventory = cleanup_absence_inventory(resource, tabs_output, pane_exists, agent_exists, processes.stdout)
     # Closure is only ever recorded from an observation: a structured cancellation that proved
     # no-session, a verified session close, or a session that is gone from both files and processes.
     closure = resource.get("session_closure")
@@ -2424,7 +2382,7 @@ def verify_cleanup_absence(run_dir: Path, resource: dict[str, Any], evidence_wri
         "sessionClosed": closure in ("cancel-proved", "close-proved", "files-and-processes-absent"),
         "sessionClosureEvidence": closure,
     }
-    required = ["tabAbsent", "paneAbsent", "agentAbsent", "queueOwnerAbsent", "acpxSessionFilesAbsent", "agentFsMountAbsent", "agentFsServerAbsent", "agentFsDatabaseAbsent", "agentFsHomeAbsent", "providerLinksAbsent", "reportRepairChildAbsent", "attemptDirectoryAbsent", "ownedProcessesAbsent", "sessionClosed"]
+    required = ["tabAbsent", "paneAbsent", "agentAbsent", "queueOwnerAbsent", "acpxSessionFilesAbsent", "providerLinksAbsent", "reportRepairChildAbsent", "attemptDirectoryAbsent", "ownedProcessesAbsent", "sessionClosed"]
     failures = [key for key in required if evidence.get(key) is not True]
     if failures:
         raise DelegateError("cleanup absence audit failed: " + "; ".join(failures))
@@ -2618,7 +2576,6 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
         post_settlement_failures.append(str(error))
     cleanup_evidence: Path | None = None
     try:
-        post_settlement_failures.extend(release_agentfs_session(resource))
         digest = None
         if session_closed and provider_links_verified and not post_settlement_failures and not cleanup_failures:
             try:

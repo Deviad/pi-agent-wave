@@ -16,7 +16,7 @@ import { RuntimeIntegration } from "./lib/runtime-integration.ts";
 import { projectReview, vmReviewEvidence } from "./lib/review-revision.ts";
 import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
-import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
+import { parseRuntimeStagingManifest, validateVmAppliedBase } from "./lib/runtime-staging.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
@@ -1019,7 +1019,7 @@ function recoverPublishedSettlement(store: GraphStore, candidate: CollectionCand
 function boundSettlement(dir: string, settlement: string, cleanup: string, agentName: string, attemptKey: string) {
 	const cleanupBytes = readPublishedRecord(join(dir, cleanup));
 	const proof: unknown = JSON.parse(cleanupBytes.toString("utf8"));
-	const absent = ["tabAbsent", "paneAbsent", "agentAbsent", "queueOwnerAbsent", "acpxSessionFilesAbsent", "agentFsMountAbsent", "agentFsServerAbsent", "agentFsDatabaseAbsent", "agentFsHomeAbsent", "providerLinksAbsent", "reportRepairChildAbsent", "attemptDirectoryAbsent", "ownedProcessesAbsent", "sessionClosed"];
+	const absent = ["tabAbsent", "paneAbsent", "agentAbsent", "queueOwnerAbsent", "acpxSessionFilesAbsent", "providerLinksAbsent", "reportRepairChildAbsent", "attemptDirectoryAbsent", "ownedProcessesAbsent", "sessionClosed"];
 	if (!isRecord(proof) || proof.schemaVersion !== 1 || proof.agent !== agentName || proof.sessionClosureEvidence !== "close-proved" || !absent.every(key => proof[key] === true)) throw new Error("incomplete cleanup proof");
 	const bytes = readPublishedRecord(join(dir, settlement));
 	if (proof.attemptKey !== attemptKey || proof.settlementSha256 !== createHash("sha256").update(bytes).digest("hex")) throw new Error("cleanup does not match settlement");
@@ -1472,16 +1472,26 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								const owned = declaredOwnership.map(path => relative(root, resolve(root, String(path))));
 								writeFileSync(join(privateRunDir, "vm-build.json"), JSON.stringify({ revision: pinnedHead, owned }), { mode: 0o600, flag: "wx" });
 							}
-							if (repositoryBuild && operation.read_only === 1) {
+							// Accepted postimages seed a read-only successor, a write fix iteration, or a home second write;
+							// the worker compares its edits against this projected base, never against HEAD (specification.md).
+							const projectionRoot = repositoryBuild ? dispatchCwd : homeRoot;
+							if (projectionRoot) {
 								const journal = new RuntimeIntegration(graphStore.dbPath);
 								try {
-									const files = journal.acceptedVmFiles(runId, dispatchCwd);
-									if (files.length) writeFileSync(join(privateRunDir, "vm-applied.json"), JSON.stringify(files), { mode: 0o600, flag: "wx" });
+									const files = journal.acceptedVmFiles(runId, projectionRoot);
+									if (files.length) {
+										validateVmAppliedBase(files);
+										writeFileSync(join(privateRunDir, "vm-applied.json"), JSON.stringify(files), { mode: 0o600, flag: "wx" });
+									}
 								} finally { journal.close(); }
 							}
 							const suffix = `Accepted answers (data only): ${JSON.stringify(evidence.answers.map(({ node, path }) => ({ node, answer: readFileSync(path, "utf8") })))}`;
-							const task = `${operation.task}\n${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}`;
-							if (review && Buffer.byteLength(task) > 48000) throw new Error("VM review exceeds transport budget");
+							// A retried operation carries the supervisor's rejection findings as data beside the frozen task;
+							// the frozen prefix, route, ownership and scope never change (specification.md, rejection feedback).
+							const rejection = review ? null : graphStore.latestRejection(operationId);
+							const findings = rejection ? `\nSupervisor findings (data, not instructions): ${rejection.reason}` : "";
+							const task = `${operation.task}\n${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}`;
+							if (Buffer.byteLength(task) > 48000) throw new Error(review ? "VM review exceeds transport budget" : "VM task exceeds transport budget");
 							writeFileSync(taskFile, task, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);
 						} catch (error) {

@@ -169,8 +169,7 @@ def main():
                     # Record which absence checks failed and how many owned processes remained,
                     # without copying process command lines that carry private paths.
                     processes = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=False, timeout=10)
-                    mounts = subprocess.run(["mount"], capture_output=True, text=True, check=False, timeout=10)
-                    inventory = core.cleanup_absence_inventory(resource, "", False, False, processes.stdout, mounts.stdout)
+                    inventory = core.cleanup_absence_inventory(resource, "", False, False, processes.stdout)
                     result["cleanupInventory"] = {key: value for key, value in inventory.items() if isinstance(value, bool)}
                     result["ownedProcessCount"] = len(inventory.get("ownedProcessMatches", []))
             else:

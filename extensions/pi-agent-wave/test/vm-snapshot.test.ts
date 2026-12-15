@@ -172,6 +172,29 @@ test("build admission excludes unrelated edits but protects the complete owned s
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a repository second write admits the accepted applied preimage but still refuses unrelated files", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-second-write-repo-"));
+	const options = { cwd: root, encoding: "utf8" as const, stdio: "pipe" as const };
+	const git = (...args: string[]) => execFileSync("git", args, options).trim();
+	try {
+		git("init", "-q");
+		writeFileSync(join(root, "README.md"), "base\n");
+		git("add", "."); git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+		const head = git("rev-parse", "HEAD");
+		mkdirSync(join(root, "src"));
+		// An applied-but-uncommitted first write sits in the checkout, untracked against the original HEAD.
+		writeFileSync(join(root, "src/greeting.py"), "first\n");
+		const owned = (payload: unknown) => execFileSync("python3", ["-ISB", snapshot, head, "--owned"], { ...options, input: JSON.stringify(payload) });
+		// Without the accepted projection that preimage is a local conflict (the reported live failure).
+		assert.throws(() => owned(["src/greeting.py"]), /conflict/);
+		// With the accepted projection the same preimage is admitted: this is the second write.
+		assert.doesNotThrow(() => owned({ owned: ["src/greeting.py"], applied: [{ revision: head, path: "src/greeting.py", text: "first\n" }] }));
+		// An unrelated untracked file under the owned subtree is still refused.
+		writeFileSync(join(root, "src/other.py"), "unrelated\n");
+		assert.throws(() => owned({ owned: ["src"], applied: [{ revision: head, path: "src/greeting.py", text: "first\n" }] }), /conflict/);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("VM admission checks raw tracked bytes, index and extra files without running host filters", () => {
 	const root = mkdtempSync(join(tmpdir(), "wave-admission-"));
 	const options = { cwd: root, env: { ...process.env, HOME: root, GIT_CONFIG_NOSYSTEM: "1" }, encoding: "utf8" as const };

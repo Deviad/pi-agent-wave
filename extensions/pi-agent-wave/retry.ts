@@ -1,4 +1,4 @@
-import { APPROVAL_BLOCK_PATTERN, NEVER_LAUNCHED_PATTERN, OWNERSHIP_FAILURE, isInvalidProposal } from "./lib/model-failover-native.mjs";
+import { APPROVAL_BLOCK_PATTERN, NEVER_LAUNCHED_PATTERN, OWNERSHIP_FAILURE, isInvalidProposal, isProposalDeadline } from "./lib/model-failover-native.mjs";
 
 export interface FailureClassification {
 	kind: "transient" | "permanent";
@@ -56,6 +56,7 @@ export function classifyFailure(message: string, semanticVerdict = false): Failu
 	// Ownership failures stay permanent even when their path names resemble provider errors.
 	if (OWNERSHIP_FAILURE.test(message)) return { kind: "permanent", reason: "unclassified" };
 	if (APPROVAL_BLOCK_PATTERN.test(message)) return { kind: "permanent", reason: "approval-block" };
+	if (isProposalDeadline(message)) return { kind: "transient", reason: "timeout" };
 	if (isInvalidProposal(message)) return { kind: "transient", reason: "provider-proposal-invalid" };
 	for (const [pattern, reason] of TRANSIENT_PATTERNS) {
 		if (pattern.test(message)) return { kind: "transient", reason };

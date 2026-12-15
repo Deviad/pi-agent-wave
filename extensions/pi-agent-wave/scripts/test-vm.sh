@@ -16,6 +16,6 @@ scripts/test-isolated.sh test/acpx-doctor.test.ts test/claude-vm-oauth.test.mjs 
     test/dispatch-workspace-preparation.test.ts test/runtime-settle.test.ts \
     test/build-worktree.test.ts test/runtime-integration.test.ts test/auto-collect.test.ts
 python3 -I -B -m unittest discover -s test/support/vm -p test_service.py -v
-for suite in test_prepared test_tools_probe test_language_profiles test_replay test_transfer test_dispatch; do
+for suite in test_prepared test_tools_probe test_language_profiles test_replay test_transfer test_dispatch test_bootcache; do
     python3 -I -B "test/support/vm/$suite.py" -v
 done

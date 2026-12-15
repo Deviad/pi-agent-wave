@@ -1584,6 +1584,18 @@ export class GraphStore {
 		return row ? this.runtimeAttempt(row.attempt_key) : undefined;
 	}
 
+	/**
+	 * The most recent rejected decision for an operation, including superseded attempts: the findings
+	 * a retried worker must receive. Derived and read-only; never an input to a gate.
+	 */
+	latestRejection(operationId: string): { reason: string; decidedAt: string } | null {
+		const row = this.db.query<{ reason: string; decided_at: string }, [string]>(
+			`SELECT d.reason,d.decided_at FROM runtime_decisions d JOIN runtime_attempts a ON a.attempt_key=d.attempt_key
+			 WHERE a.operation_id=? AND d.decision='rejected' ORDER BY d.decided_at DESC,d.rowid DESC LIMIT 1`,
+		).get(operationId);
+		return row ? { reason: row.reason, decidedAt: row.decided_at } : null;
+	}
+
 	runtimeAttempt(attemptKey: string): RuntimeAttempt {
 		const row = this.db.query<RuntimeAttemptRow, [string]>("SELECT * FROM runtime_attempts WHERE attempt_key=?").get(attemptKey);
 		if (!row) throw new Error("unknown runtime attempt");

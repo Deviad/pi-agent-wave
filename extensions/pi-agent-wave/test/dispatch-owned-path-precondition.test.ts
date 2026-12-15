@@ -1,6 +1,6 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -11,7 +11,8 @@ import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
 import { renderStatus } from "../commands.ts";
 import { classifyFailure } from "../retry.ts";
-import { agentFsAuditErrorMessage, auditAgentFsChanges, buildAgentFsInvocation, expectedAgentFsDb, ownedRelativePaths } from "../lib/agentfs-sandbox.ts";
+import { agentFsAuditErrorMessage, auditAgentFsChanges, ownedRelativePaths } from "../lib/agentfs-sandbox.ts";
+import { buildAgentFsDelta } from "./support/agentfs-delta.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -259,24 +260,18 @@ describe("settlement-side classification of the same defect", () => {
 
 // AC6. The refusal is only worth anything if it agrees with the audit that would have run at
 // settlement; a disagreement in either direction is a false block or a missed one. Both verdicts
-// are read from a real AgentFS delta here rather than from a hand-built fixture.
+// come from the single shared containment implementation; the audited delta is a synthetic closed
+// snapshot (the worker wrote nothing), so the parity proof does not depend on a live mount.
 describe("the dispatch precondition and the settlement audit classify containment identically", () => {
 	test("the same path set produces the same escaping subset at dispatch and at audit", () => {
 		const root = mkdtempSync(join(tmpdir(), "owned-agreement-"));
 		dirs.push(root);
 		const base = join(root, "base");
-		const home = join(root, "home");
-		const privateDir = join(root, "private");
-		for (const path of [base, home, privateDir]) mkdirSync(path, { mode: 0o700 });
+		mkdirSync(base, { mode: 0o700 });
 		writeFileSync(join(base, "owned.txt"), "original\n");
-		const script = join(privateDir, "noop.sh");
-		writeFileSync(script, "#!/bin/sh\n:\n", { mode: 0o700 });
-		chmodSync(script, 0o700);
-		const sessionId = "dg-owned-agreement";
-		const invocation = buildAgentFsInvocation({ sessionId, baseDir: base, homeDir: home, privateDir, command: script, args: [] });
-		const run = spawnSync(invocation.executable, invocation.args, { cwd: invocation.cwd, env: invocation.env, encoding: "utf8", shell: false, timeout: 120_000 });
-		assert.equal(run.status, 0, run.stderr);
-		const db = expectedAgentFsDb(home, sessionId);
+		// The worker wrote nothing: an empty closed delta is all the audit needs to classify the candidates.
+		const db = join(root, "delta.db");
+		buildAgentFsDelta(db, {});
 		const realBase = realpathSync(base);
 		const candidates = [join(realBase, "owned.txt"), join(realBase, "nested", "deep.txt"), join(root, "outside.txt"), join(realBase, "..", "sibling.txt"), realBase];
 		const dispatchErrors = ownedRelativePaths(realBase, candidates, "owned", false).errors.map((error) => error.path).sort();

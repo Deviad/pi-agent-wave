@@ -3,9 +3,13 @@ import json
 import os
 import time
 from pathlib import Path
-from subprocess import SubprocessError, run
+from subprocess import SubprocessError, TimeoutExpired, run
 
 from vm_diagnostic import HINTS
+
+
+class ProposalDeadline(TimeoutError):
+    """The shared proposal budget elapsed, not an arbitrary I/O timeout."""
 
 
 class Rejection(ValueError):
@@ -23,7 +27,7 @@ class Rejection(ValueError):
 def schema(spec, deadline, **request):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError('VM proposal deadline exceeded')
+        raise ProposalDeadline()
     try:
         payload = json.dumps(request, allow_nan=False)
     except (ValueError, RecursionError):
@@ -33,6 +37,8 @@ def schema(spec, deadline, **request):
                      input=payload, text=True, capture_output=True, timeout=remaining, check=True,
                      env={'PATH': os.environ.get('PATH', '')})
         value = json.loads(result.stdout)
+    except TimeoutExpired:
+        raise
     except (OSError, SubprocessError, ValueError, RecursionError):
         raise Rejection('validator-failure') from None
     if 'call' not in request:

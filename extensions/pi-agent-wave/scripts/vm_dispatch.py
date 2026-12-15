@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 from stopped_tree import POLICY, check_paths, derive_delta, parents, source_bytes
-from vm_snapshot import MAX_SOURCE, snapshot
+from vm_snapshot import MAX_SOURCE, projected_create_only, snapshot
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS.parent / 'lib'))
@@ -148,7 +148,7 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     else:
         checked(Path(images) / 'Image', KERNEL)
         checked(Path(images) / 'noble-server-cloudimg-arm64-root.tar.xz', ROOTFS)
-    if applied is not None and (not resource['read_only'] or config['noTerminal'] or not isinstance(applied, list)):
+    if applied is not None and (config['noTerminal'] or not isinstance(applied, list)):
         raise ValueError('invalid VM integration projection')
     protected = []
     owned = [Path(p).relative_to(repo).as_posix() for p in resource['owned_paths']]
@@ -161,9 +161,9 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
             raise ValueError('VM evidence review cannot own paths')
         source = {}
     elif resource['base_revision'] == 'vm-create-only':
-        if applied is not None or (not resource['read_only'] and not resource['owned_paths']):
+        if not resource['read_only'] and not resource['owned_paths']:
             raise ValueError('explicit VM output ownership required')
-        source = {}
+        source = {} if applied is None else projected_create_only(applied, resource['base_revision'])
     else:
         source = snapshot(repo, resource['base_revision'], clean=True, applied=applied, protected=protected,
                           build_owned=owned if build is not None else None)

@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vm_diagnostic import HINTS, PROVIDER_FAILURE, broker_code
 from vm_progress import mark, tracking, provider_call
-from vm_draft import begin, preview
-from vm_proposal import Rejection, schema, decode
+from vm_draft import begin, preview, publish
+from vm_proposal import ProposalDeadline, Rejection, schema, decode
 from vm.replay import recover
 from vm.transfer import boot, prepare, node_runtime
 from vm_evidence import record, record_broker_failure, record_rejection
@@ -67,7 +67,7 @@ def native_catalog(spec, env, deadline):
     if 'catalogTransport' not in spec:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError('VM proposal deadline exceeded')
+            raise ProposalDeadline()
         command = [spec['providerNode'], '--experimental-strip-types', str(Path(__file__).with_name('vm-provider.mjs')),
                    '--catalog-transport', spec['model']]
         result = subprocess.run(command, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=remaining, env=env)
@@ -100,16 +100,23 @@ def ask(spec, payload, system, deadline, policy=None):
                 spec['model'], system, spec['thinking'] or 'off', json.dumps(policy)]
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError('VM proposal deadline exceeded')
+        raise ProposalDeadline()
     mark('provider')
     draft = begin(provider_call(), native, env)
+    try:
+        request_value = json.loads(payload)
+    except (ValueError, TypeError):
+        request_value = payload
+    publish('request', json.dumps({'system': system, 'payload': request_value}))
     result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, **draft)
     if result.returncode and native:
         message = result.stderr.removesuffix('\n')
         raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
     result.check_returncode()
     mark('returned')
-    return decode(spec, deadline, policy, assistant_message(result.stdout, provider, model), native)
+    message = assistant_message(result.stdout, provider, model)
+    publish('proposal', json.dumps(message.get('content')))
+    return decode(spec, deadline, policy, message, native)
 
 
 CHECK = ''' Before your final answer you may request up to three checks with run_check.
@@ -203,6 +210,8 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
                           reads=remaining_reads, check=bool(check and len(checks) < 3),
                           services=spec['interactive'] if exchange and len(exchanges) < 3 else [])
             content = ask(spec, request, system + hint, deadline, policy)
+        except (ProposalDeadline, subprocess.TimeoutExpired):
+            raise ProviderFailure('VM proposal deadline exceeded') from None
         except Rejection as error:
             reason = error.reason
             if error.shape:
@@ -257,7 +266,10 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
             if content['service'] not in spec['interactive'] or len(content['message'].encode()) > 4096 or len(exchanges) >= 3:
                 raise ValueError('exhausted interactive service exchanges')
             mark('service')
-            exchanges.append(dict(content, response=exchange(content['service'], content['message'])))
+            publish('service', json.dumps(content))
+            response = exchange(content['service'], content['message'])
+            exchanges.append(dict(content, response=response))
+            publish('service_return', json.dumps(response))
             mark('service_return')
             continue
         if check and set(content) == {'check'}:
@@ -265,7 +277,10 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
             if len(checks) >= 3 or not isinstance(program, str) or not 0 < len(program.encode()) <= 32768:
                 raise ValueError('invalid or exhausted check')
             mark('check')
-            checks.append(dict(check(program), program=program))
+            publish('check', program)
+            observation = check(program)
+            checks.append(dict(observation, program=program))
+            publish('check_return', json.dumps(observation))
             mark('check_return')
             continue
         break

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { renderStatus } from '../commands.ts';
 import { watchRun } from '../index.ts';
 import { readProgress, renderProgress } from '../lib/vm-progress.ts';
+import { draftLines } from '../lib/vm-draft.ts';
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { resolveFixtureModel } from "./support/isolated-routing.ts";
@@ -119,9 +120,9 @@ describe("headless live view", () => {
 			const row = watchRun(store, run.runId).agents[0];
 			assert.equal(row.vmProgress?.at, 18000);
 			const show = () => attemptDetail(store, { ...run, number: 1, attemptKey }).liveOutput.join('\n');
-			const draft = (sequence: number, text: string, call = 2) => writeFileSync(join(folder, 'vm-draft.json'), JSON.stringify({ attempt: data.attempt, sequence, text, call, truncated: false, finalOnly: false }), { mode: 0o600 });
+			const draft = (sequence: number, text: string, call = 2) => writeFileSync(join(folder, 'vm-draft.json'), JSON.stringify({ attempt: data.attempt, sequence, call, entries: text ? [{ kind: 'text', text: text + '\n' }] : [], truncated: false }), { mode: 0o600 });
 			draft(1, 'old', 1);
-			assert.match(show(), /No public text yet/);
+			assert.match(show(), /No activity yet/);
 			draft(2, 'First line 🌊');
 			assert.match(show(), /First line 🌊/);
 			draft(1, 'obsolete');
@@ -143,7 +144,7 @@ describe("headless live view", () => {
 					viewer.once('exit', () => reject(new Error('viewer exited without a frame')));
 				});
 				assert.match(first, /running check .*8\/8 reads used, 1 repeated/);
-				assert.match(first, /Live draft .*call 2[\s\S]*First line 🌊/);
+				assert.match(first, /Live transcript .*call 2[\s\S]*First line 🌊/);
 				assert.doesNotMatch(first, /Second line/);
 				const second = new Promise<string>((resolve, reject) => {
 					viewer.stdout.once('data', chunk => resolve(String(chunk)));
@@ -151,12 +152,12 @@ describe("headless live view", () => {
 				});
 				draft(3, 'First line 🌊\nSecond line');
 				assert.match(show(), /First line 🌊[\s\S]*Second line/);
-				assert.match(await second, /Live draft .*call 2[\s\S]*First line 🌊[\s\S]*Second line/);
+				assert.match(await second, /Live transcript .*call 2[\s\S]*First line 🌊[\s\S]*Second line/);
 			} finally { viewer.kill(); }
 			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', error: 'test', exitCode: 1 } });
 			publish({ sequence: 7, phase: 'submitted' });
 			draft(4, 'late');
-			assert.doesNotMatch(show(), /Live draft|late/);
+			assert.doesNotMatch(show(), /Live transcript|late/);
 			assert.doesNotMatch(renderStatus(store, run.runId), /proposal submitted/);
 			assert.equal(watchRun(store, run.runId).agents.length, 0);
 		} finally { store.close(); }
@@ -229,5 +230,35 @@ describe("headless live view", () => {
 			assert.equal(detail.liveOutputNote, LIVE_VIEW_UNAVAILABLE);
 			assert.equal(JSON.stringify(detail).includes("FILE ONLY"), false, "the capture file is never a display source");
 		} finally { store.close(); }
+	});
+
+	test('the transcript renders every frame kind and labels truncation', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'live-transcript-')); dirs.push(dir);
+		const name = 'dg-transcript';
+		const folder = join(dir, 'acpx', name); mkdirSync(folder, { recursive: true });
+		const key = 'transcript-key';
+		const attempt = createHash('sha256').update(key).digest('hex');
+		writeFileSync(join(folder, 'vm-progress.json'), JSON.stringify({ attempt, sequence: 1, phase: 'provider', at: 1, calls: 2, snapshot: 'indexed', reads: 0, repeats: 0, correction: false, reason: null }), { mode: 0o600 });
+		const progress = readProgress(dir, name, key);
+		const write = (entries: object[], truncated = false, sequence = 1) => writeFileSync(join(folder, 'vm-draft.json'), JSON.stringify({ attempt, sequence, call: 2, entries, truncated }), { mode: 0o600 });
+		const show = () => draftLines(dir, name, key, progress, 80).join('\n');
+		write([
+			{ kind: 'request', text: '{"task":"build"}' },
+			{ kind: 'reasoning', text: 'thinking\n' },
+			{ kind: 'tool', text: '{"name":"run_check","arguments":{"check":"print(1)"}}' },
+			{ kind: 'text', text: 'safe\n' },
+			{ kind: 'proposal', text: '{"answer":"ok","program":""}' },
+		]);
+		const out = show();
+		assert.match(out, /Live transcript · untrusted · call 2/);
+		assert.match(out, /→ request[\s\S]*\{"task":"build"\}/);
+		assert.match(out, /· reasoning[\s\S]*thinking/);
+		assert.match(out, /→ tool call[\s\S]*run_check[\s\S]*print\(1\)/);
+		assert.match(out, /· text[\s\S]*safe/);
+		assert.match(out, /← proposal[\s\S]*"answer":"ok"/);
+		write([], false, 2);
+		assert.match(show(), /No activity yet/);
+		write([{ kind: 'text', text: 'x\n' }], true, 3);
+		assert.match(show(), /truncated/);
 	});
 });

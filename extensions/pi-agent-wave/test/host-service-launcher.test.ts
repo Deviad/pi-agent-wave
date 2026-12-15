@@ -136,7 +136,7 @@ describe("host service launcher", () => {
 	});
 
 	test("the absence audit reports a leaked service as an owned process", () => {
-		const script = "import json, sys\nsys.path.insert(0, sys.argv[1])\nimport delegate_core as core\nattempt = sys.argv[2]\nresource = {'tab': '', 'acpx_session': 'dg-session', 'attempt_dir': attempt, 'acpx_home': attempt + '/acpx-home', 'agentfs_home': attempt + '/agentfs-home', 'agentfs_db_path': attempt + '/delta.db', 'provider_links': []}\nleaked = '4242 /opt/browser/headless_shell --user-data-dir=' + attempt + '/host-services/browser'\nprint(json.dumps(core.cleanup_absence_inventory(resource, '', False, False, leaked, '')['ownedProcessesAbsent']))";
+		const script = "import json, sys\nsys.path.insert(0, sys.argv[1])\nimport delegate_core as core\nattempt = sys.argv[2]\nresource = {'tab': '', 'acpx_session': 'dg-session', 'attempt_dir': attempt, 'acpx_home': attempt + '/acpx-home', 'agentfs_home': attempt + '/agentfs-home', 'agentfs_db_path': attempt + '/delta.db', 'provider_links': []}\nleaked = '4242 /opt/browser/headless_shell --user-data-dir=' + attempt + '/host-services/browser'\nprint(json.dumps(core.cleanup_absence_inventory(resource, '', False, False, leaked)['ownedProcessesAbsent']))";
 		const result = spawnSync(PYTHON, ["-c", script, SCRIPTS, join(scratch("dg-hs-audit-"), "acpx", "worker")], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(JSON.parse(result.stdout), false);

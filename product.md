@@ -1,10 +1,12 @@
 # pi-agent-wave — Product Description
 
+A rejected implementation retried by the operator carries the supervisor's rejection findings into the next worker's task, labelled as data beside the unchanged frozen task. Retrying without feedback repeats the same defect; oversized findings fail explicitly instead of truncating.
+
 Named inputs are runtime-only: inspect them with `run_check` inside the guest, not snapshot reads. Exhausted proposal-format corrections qualify for bounded retries on the frozen route. Failure evidence identifies namespaces and block shapes without exposing rejected content. Keep one shared correction and strict single-block decoding.
 
 New repository builds share one temporary integration worktree per run, not per worker. The operator’s files stay untouched until review, testing and audit pass. Only reviewed changes are published as uncommitted edits. Conflicts preserve local work and allow publication retry without rerunning workers.
 
-VM live draft: show eligible public assistant prose as it arrives, separately labelled as untrusted below the trusted milestone in the worker tab and inline detail. Permit scrolling and returning to the tail in the tab. No text is expected for tool-only calls; the CLI JSON proposal route is final-only. Never substitute draft text for a result or generate extra narration.
+VM live transcript: show everything the worker sends to and receives from the model as it happens — the request, reasoning, public text, tool calls with their arguments, the proposal envelope, and check/service exchanges with their outputs — labelled by kind and marked untrusted below the trusted milestone in the worker tab and inline detail. Redact credentials, secret shapes and host paths; strip terminal controls; structured content is shown, not hidden. Permit scrolling and returning to the tail. The CLI route shows its request immediately and its proposal at call end; a rejected proposal is still visible. Never substitute transcript content for a result, feed it to decisions or telemetry, or generate extra narration.
 
 An indexed snapshot miss should let the worker correct the batch using the supplied inventory or proceed without that read. Share the existing single correction and read budgets; never guess a path or consult the host.
 
@@ -48,7 +50,7 @@ Recover abandoned private prepared-VM allocations on the next allocation or expl
 
 Adopt a common Python/Node core plus operator-selected modular toolchain profiles. Compose only verified offline packs into a new immutable generation before dispatch; test each as an unprivileged user in a separate disposable guest. Mixed profiles must coexist without replacing core tools. New runs may explicitly pin a tested composition. Keep automatic selection off until the toolchain and crash-recovery gates pass.
 
-Build from pinned Git content and explicitly frozen inputs, not unrelated staged, unstaged or untracked edits. Never stash or overwrite local work. Check owned paths before launch and placement; conflicts require the operator to preserve or move the conflicting work. Only accepted journaled outputs may augment read-only successors. Report the exclusion to supervisors.
+Build from pinned Git content and explicitly frozen inputs, not unrelated staged, unstaged or untracked edits. Never stash or overwrite local work. Check owned paths before launch and placement; conflicts require the operator to preserve or move the conflicting work. Only accepted journaled outputs may augment a successor, read-only or a write fix iteration: a later implement, test or audit sees this run’s accepted, applied files as its starting state, and a second write pass may overwrite a destination that byte-for-byte equals that run’s accepted postimage. Unrelated local work is never absorbed; an existing destination the run did not accept still fails closed. Report the exclusion to supervisors.
 
 Target lifecycle: explicitly prepare and verify an immutable toolchain generation, pin it per run, allocate fresh private guests, retain leased generations across explicit updates and rollback. No silent provisioning or shared writable caches. Operators can opt new runs into the verified Python/Node profile with `PI_WAVE_VM_GENERATION` set to the independently recorded preparation digest. Changing or clearing the selection affects new runs only; select a previous digest for rollback. Explicit retirement must refuse leased images. Measure cold allocation before considering idle guests.
 

@@ -5,8 +5,20 @@ import { wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import type { VmProgress } from './vm-progress.ts';
 import { terminalText } from './worker-view.ts';
 
-type Draft = { call: number; sequence: number; text: string; truncated: boolean; finalOnly: boolean };
+type Entry = { kind: string; text: string };
+type Draft = { call: number; sequence: number; entries: Entry[]; truncated: boolean };
 const cache = new Map<string, Draft>();
+const KINDS = new Set(['request', 'reasoning', 'text', 'tool', 'proposal', 'check', 'check_return', 'service', 'service_return']);
+const LABELS: Record<string, string> = {
+	request: '→ request', reasoning: '· reasoning', text: '· text', tool: '→ tool call',
+	proposal: '← proposal', check: '→ check', check_return: '← check output',
+	service: '→ service', service_return: '← service response',
+};
+const CAPS: Record<string, number> = {
+	request: 16384, proposal: 16384, tool: 16384, text: 8192, reasoning: 8192,
+	check: 4096, check_return: 4096, service: 4096, service_return: 4096,
+};
+const TOTAL = 48000;
 
 function snapshot(file: string, digest: string, calls: number): Draft | undefined {
 	const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -18,10 +30,19 @@ function snapshot(file: string, digest: string, calls: number): Draft | undefine
 		const value: unknown = JSON.parse(bytes.toString());
 		if (!value || typeof value !== 'object' || !('attempt' in value) || value.attempt !== digest ||
 			!('call' in value) || value.call !== calls || !('sequence' in value) || typeof value.sequence !== 'number' ||
-			!Number.isSafeInteger(value.sequence) || value.sequence < 1 || !('text' in value) || typeof value.text !== 'string' ||
-			value.text.length > 16384 || !('truncated' in value) || typeof value.truncated !== 'boolean' ||
-			!('finalOnly' in value) || typeof value.finalOnly !== 'boolean') return;
-		return { call: calls, sequence: value.sequence, text: terminalText(value.text), truncated: value.truncated, finalOnly: value.finalOnly };
+			!Number.isSafeInteger(value.sequence) || value.sequence < 1 || !('truncated' in value) || typeof value.truncated !== 'boolean' ||
+			!('entries' in value) || !Array.isArray(value.entries)) return;
+		const raw: unknown[] = value.entries;
+		const entries: Entry[] = [];
+		let total = 0;
+		for (const item of raw) {
+			if (!item || typeof item !== 'object' || !('kind' in item) || typeof item.kind !== 'string' || !KINDS.has(item.kind) ||
+				!('text' in item) || typeof item.text !== 'string' || item.text.length > CAPS[item.kind]) return;
+			total += item.text.length;
+			if (total > TOTAL) return;
+			entries.push({ kind: item.kind, text: terminalText(item.text) });
+		}
+		return { call: calls, sequence: value.sequence, entries, truncated: value.truncated };
 	} finally { closeSync(fd); }
 }
 
@@ -41,8 +62,13 @@ export function draftLines(directory: string, name: string, key: string, progres
 			draft = next;
 		}
 	} catch { /* Missing preview never affects authoritative output. */ }
-	const heading = `── Live draft · untrusted · call ${progress.calls}${progress.phase === 'failed' ? ' · incomplete' : ''}${draft?.truncated ? ' · truncated' : ''} ──`;
-	if (draft?.finalOnly) return [heading, 'Final-only · CLI proposal'];
-	if (!draft?.text.trim()) return [heading, 'No public text yet'];
-	return [heading, ...wrapTextWithAnsi(draft.text.trimEnd(), Math.max(8, width - 2)).map(line => `│ ${line}`)];
+	const heading = `── Live transcript · untrusted · call ${progress.calls}${progress.phase === 'failed' ? ' · incomplete' : ''}${draft?.truncated ? ' · truncated' : ''} ──`;
+	if (!draft || !draft.entries.length) return [heading, 'No activity yet'];
+	const lines = [heading];
+	for (const entry of draft.entries) {
+		lines.push(LABELS[entry.kind]);
+		const text = entry.text.trimEnd();
+		if (text) lines.push(...wrapTextWithAnsi(text, Math.max(8, width - 2)).map(line => `│ ${line}`));
+	}
+	return lines;
 }

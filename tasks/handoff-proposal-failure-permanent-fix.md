@@ -1,6 +1,6 @@
 # P0 handoff: stop `snapshot.unknown-key then blocks` from killing implementation attempts
 
-**Status: steps 1–3 and supervisor guidance implemented locally on `5e2c163`; live acceptance pending.** Step 4 is not approved. The incident analysis below describes the pre-fix behavior. Two separate runs died with the identical error on the same model. This is a recurring class, not bad luck.
+**Status: steps 1–3 and supervisor guidance committed in `51d1b65`; proposal deadline follow-up implemented locally; live acceptance pending.** Step 4 is not approved. The incident analysis below describes the pre-fix behavior. Two separate runs died with the identical error on the same model. This is a recurring class, not bad luck.
 
 - `run_671ba9e0-4951-4b5b-8b56-cef8efa9ace4` / `op_80b264ac-8082-4ef1-8df6-a434d5fd6b64`
 - `run_65568024-06f2-480f-8508-eef101982464` / `op_790121b4-89f5-46d2-8ec8-2b8489f47d94` (Legal Assistant US-006, `alibaba/deepseek-v4.1-flash`)
@@ -46,6 +46,7 @@ Fix the cause and the routing first. Neither requires weakening a recorded invar
 - Add a bounded transient class (e.g. `provider-proposal-invalid`) for `VM provider invalid proposal (...)` in `retry.ts`, matched before the permanent fallthrough. Keep ownership escapes, approval denials and unlaunched-command rules ahead of it and unchanged.
 - Keep the frozen same-model budget, then allow chain fallback per the existing rules. Never infinite retry, never a host fallback, never a picker during resume.
 - Pin that both classification lanes agree (`retry.ts` and `lib/model-failover-native.mjs`), as `test/approval-block-routing.test.ts` already does for denials.
+- **Fixed locally — proposal deadline.** Before the fix, verified by calling `classifyFailure` directly: `VM proposal deadline exceeded` (`vm_broker.py:70,103`) returns `{kind: "permanent", reason: "unclassified"}`, while `worker timeout` returns transient `timeout`. A slow provider therefore gets no bounded retry and no chain fallback. The proposal deadline is 3300 s (`vm_broker.py:157`), so one slow call can hold an attempt for most of an hour and then fail permanently. Classify it as a bounded transient timeout.
 
 ### 3. Retain diagnosable failure metadata
 
@@ -68,8 +69,18 @@ Stop writing "Read `/inputs/<name>`" in worker tasks; say "inspect with `run_che
 - [x] A task whose only extra reading is a declared input completes without spending a correction: the targeted hint or the pre-stated affordance prevents the invalid `read_files` call. Assert no input content appears in any hint, mark or retained record.
 - [x] A `provider-proposal-invalid` failure advances the frozen chain within budget and never loops; ownership, approval and unlaunched-command classifications are unchanged.
 - [x] Retained metadata distinguishes input-namespace misses from unknown keys and records block shape, with a redaction test proving no draft text or credentials survive.
+- [x] `VM proposal deadline exceeded` classifies as a bounded transient timeout and advances the frozen chain, asserted through `classifyFailure` rather than by reading the pattern list.
 - [ ] If decision 4 is approved: `text+toolCall` accepted, two tool calls rejected, JSON path unchanged, and the amended invariant updated in both records and the locking test in the same change.
 - [ ] Offline VM gate per [AGENTS.md](../AGENTS.md) reported separately from the full suite, then one real Legal Assistant US-006 dispatch with retained evidence of worker start, proposal acceptance, settlement and integration. Dispatch alone is not success.
+
+## Deadline follow-up evidence
+
+Working tree on `51d1b65`, logs `/tmp/wave-timeout.mGrG2hGl/`. The broker now reports a fixed deadline signal for exhausted time or a proposal subprocess timing out. The terminal reader preserves it without exposing argv. Direct classifier tests cover both lanes and graph-store tests verify bounded retries, fallback, then parking. No new unattended launch grants. Red tests: `red`, `redpy`; focused reruns: `green`, `greenpy`.
+
+Combined gate with the rejection-feedback change and the concurrent boot-cache work (logs `/tmp/wave-feedback.mxkKuXVY/`): full `scripts/test-isolated.sh` (`full2`) 859 tests, 857 passed, 0 failed, 2 opt-in skips (live preflight, real Herdr); offline `scripts/test-vm.sh` (`vm4`) typecheck clean, 103 Node passed, all 8 Python suites OK including 46 dispatch tests with one network opt-in skip; `git diff --check` clean. The install rehearsal now supplies placeholder `PI_WAVE_VM_IMAGES` files to the doctor probe because the isolated home has no image cache; digest verification stays at dispatch. No live US-006 dispatch.
+
+- Full `scripts/test-isolated.sh` with pinned `PI_WAVE_VM_IMAGES` (`full2`): 853 passed, 0 failed, 2 skipped (live preflight and Herdr). The first run exceeded the existing 30-second wrapper bound; matching URL credentials from the delimiter instead of rescanning long prefixes fixed the slowdown without extending that bound.
+- Offline `scripts/test-vm.sh` (`vm`): typecheck passed, 103 Node passed, 70 Python passed, 1 network opt-in skip. No live US-006 dispatch.
 
 ## Implementation evidence
 

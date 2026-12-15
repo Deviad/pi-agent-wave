@@ -4,6 +4,8 @@ Status: implemented locally on `0d2f2c4`; focused offline verification passed, b
 
 ## Open follow-up — read the model’s output while it is being written
 
+> Superseded in part by `tasks/handoff-vm-full-transcript.md` (operator decision 2026-12-14): the display-only channel now carries requests, reasoning, tool arguments and proposal envelopes with redaction, instead of public text only. The trusted-milestone, bounded-snapshot and never-route-to-decisions invariants below remain in force.
+
 **Local implementation on `0d2f2c4`, focused verification only.** Native text deltas travel over a bounded nonblocking pipe. The viewer shows complete eligible lines from the current call only; unfinished lines and structured or sensitive material are withheld. CLI JSON is final-only. The independent tab offers scroll and resume; inline detail shows the tail. No preview in status or ACP.
 
 Offline proof from `extensions/pi-agent-wave/`: `PI_TEST_SCRATCH="$HOME" scripts/test-isolated.sh test/{vm-snapshot,vm-catalog,runtime-watch,live-view,herdr-worker-liveness,worker-view,package-artifact,package-docs,vm-providers,vm-tools}.test.ts` (82 passed, zero failed/skipped), `python3 -I -B test/support/vm/test_dispatch.py -v -k MandatoryVM` (21 passed, also wrapped by Node), `npm run typecheck`, `git diff --check` passed. A first CLI comparison test raced its temporary directory cleanup against the separate progress writer; isolated the provider call counter in that fixture.

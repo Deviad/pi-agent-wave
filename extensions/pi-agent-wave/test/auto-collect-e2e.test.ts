@@ -187,8 +187,7 @@ describe("automatic collection, end to end", () => {
 				store.retainRunEvidence(runId, "runtime-settlement-dg-dead-thinker.json", bytes);
 				store.retainRunEvidence(runId, "cleanup-dg-dead-thinker.json", JSON.stringify({ schemaVersion: 1, agent: "dg-dead-thinker", sessionClosureEvidence: "close-proved",
 					attemptKey, settlementSha256: createHash("sha256").update(bytes).digest("hex"),
-					tabAbsent: true, paneAbsent: true, agentAbsent: true, queueOwnerAbsent: true, acpxSessionFilesAbsent: true, agentFsMountAbsent: true,
-					agentFsServerAbsent: true, agentFsDatabaseAbsent: true, agentFsHomeAbsent: true, providerLinksAbsent: true, reportRepairChildAbsent: true,
+					tabAbsent: true, paneAbsent: true, agentAbsent: true, queueOwnerAbsent: true, acpxSessionFilesAbsent: true, providerLinksAbsent: true, reportRepairChildAbsent: true,
 					attemptDirectoryAbsent: true, ownedProcessesAbsent: clean, sessionClosed: true }));
 				rmSync(join(dir, "run-private"), { recursive: true });
 				if (link === "attempt") {
@@ -231,8 +230,7 @@ describe("automatic collection, end to end", () => {
 				writeFileSync(join(privateDir, "cleanup-dg-dead-thinker.json"), JSON.stringify({ schemaVersion: 1, agent: "dg-dead-thinker", sessionClosureEvidence: "close-proved",
 					attemptKey: scenario === "stale-cleanup" ? "previous" : run.attemptKey,
 					settlementSha256: createHash("sha256").update(scenario === "altered-record" ? evidence + "\n" : evidence).digest("hex"),
-					tabAbsent: true, paneAbsent: true, agentAbsent: true, queueOwnerAbsent: true, acpxSessionFilesAbsent: true, agentFsMountAbsent: true,
-					agentFsServerAbsent: true, agentFsDatabaseAbsent: true, agentFsHomeAbsent: true, providerLinksAbsent: true, reportRepairChildAbsent: true,
+					tabAbsent: true, paneAbsent: true, agentAbsent: true, queueOwnerAbsent: true, acpxSessionFilesAbsent: true, providerLinksAbsent: true, reportRepairChildAbsent: true,
 					attemptDirectoryAbsent: true, ownedProcessesAbsent: scenario !== "incomplete-cleanup", sessionClosed: true }), { mode: 0o600 });
 				const resumed = await harness(dir, "restart");
 				resumed.startSession("restart");

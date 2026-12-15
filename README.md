@@ -1,10 +1,10 @@
 # pi-agent-wave
 
-Named inputs are guest files, not repository snapshot keys. Ask workers to inspect them with `run_check` at `/inputs/<name>`. Malformed provider proposals can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
+Named inputs are guest files, not repository snapshot keys. Ask workers to inspect them with `run_check` at `/inputs/<name>`. Malformed provider proposals and expired proposal deadlines can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
 
 Failed VM work can leave [private debugging evidence](extensions/pi-agent-wave/README.md#failed-vm-debugging-evidence) for the supervisor. Inspect the retained failure bundle before retrying. Never run its contents on the host or apply them as a candidate.
 
-During a VM run, `/graph status`, `/graph watch`, `/graph agents` and dedicated worker tabs report the last confirmed broker step. A waiting phase describes the last request, not proof of a stalled worker. No separate monitor is needed. Worker tabs and inline agent detail also show a separate untrusted live draft when native providers emit eligible public lines. Tool-only calls may have none. In a tab, use ↑/↓ to scroll and G to resume following.
+During a VM run, `/graph status`, `/graph watch`, `/graph agents` and dedicated worker tabs report the last confirmed broker step. A waiting phase describes the last request, not proof of a stalled worker. No separate monitor is needed. Worker tabs and inline agent detail also show a separate untrusted **live transcript** of the current call — the request, reasoning, public text, tool calls with their arguments and the proposal envelope, streamed as the provider produces them, with credentials and host paths redacted and the whole transcript byte-bounded. It is display-only, never a result. In a tab, use ↑/↓ to scroll and G to resume following.
 
 VM workers use typed proposals for snapshot reads, checks, service requests and final results. Claude Code, Codex and configured OpenAI Chat Completions models (including Alibaba) receive native tools; the Pi CLI uses the same schemas through JSON. Neither path gives a model host shell access.
 

@@ -1,8 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { buildAgentFsInvocation, expectedAgentFsDb } from "../lib/agentfs-sandbox.ts";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "../sqlite.ts";
@@ -10,6 +9,7 @@ import { CURRENT_SCHEMA_VERSION, GraphStore } from "../store.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { parseRuntimeCandidate } from "../lib/runtime-results.ts";
 import { parseRuntimeSettleConfig, settleRuntimeWorker } from "../scripts/runtime-settle.ts";
+import { buildAgentFsDelta } from "./support/agentfs-delta.ts";
 
 const scripts = new URL("../scripts", import.meta.url).pathname;
 const policy = { input: { kind: "model" as const, model: "openai-codex/gpt-5.6-sol", reason: "test" }, routes: ["searcher", "thinker", "auditor"].map((role) => ({ role, tier: "exact", chain: ["openai-codex/gpt-5.6-sol"], thinking: "high", session: true, capabilityFloor: "planning", selectionSource: "model", promoted: false, promotionReason: null })) };
@@ -103,21 +103,15 @@ for (const verdict of ["DONE", "BLOCKED"] as const) test(`operational settlement
 		const base = join(root, "base"); mkdirSync(join(base, "runs", "linkedin"), { recursive: true });
 		writeFileSync(join(base, "search.mjs"), "// fixture source script\n");
 		const home = join(root, "home"); mkdirSync(home, { mode: 0o700 });
-		const env = { ...process.env, HOME: home, AGENTFS_HOME: home };
 		const store = new GraphStore({ dbPath: join(home, "graph.db") }); stores.push(store);
 		const run = store.initRun("ops", "operations", "Run sources", policy as never, command(base, "runs/linkedin/checkpoint.json"), "runtime-v1");
 		const operation = store.next(run.runId).operations[0];
 		const identity = createHeadlessAcpxAttemptIdentity({ runId: run.runId, operationId: operation.id, role: "searcher", modelAttempt: 0, transientAttempt: 0, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
 		store.beginRuntimeAttempt({ identity, sessionId: "dg-session", requestId: null, policyDigest: store.policy(run.runId).digest });
-		// The source script runs inside a mounted AgentFS session, exactly as a worker's command would, and writes its checkpoint and results.
-		const privateDir = join(root, "private"); mkdirSync(privateDir, { mode: 0o700 });
-		const script = join(privateDir, "source.sh");
-		writeFileSync(script, `#!/bin/sh\nprintf '%s' '${JSON.stringify({ jobsSaved: 2, status: "completed", runId: "linkedin-1" })}' > runs/linkedin/checkpoint.json\nprintf '%s' '[{"id":1},{"id":2}]' > runs/linkedin/results.json\n`, { mode: 0o700 }); chmodSync(script, 0o700);
-		const invocation = buildAgentFsInvocation({ sessionId: "candidate", baseDir: base, homeDir: home, privateDir, command: script, args: [] }, env);
-		const ran = spawnSync(invocation.executable, invocation.args, { cwd: invocation.cwd, env: invocation.env, encoding: "utf8", shell: false, timeout: 120_000 });
-		assert.equal(ran.status, 0, ran.stderr);
-		const source = expectedAgentFsDb(home, "candidate"); const snapshotPath = join(root, "closed.db");
-		execFileSync("python3", ["-c", "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); t=sqlite3.connect(sys.argv[2]); s.backup(t); t.execute('PRAGMA journal_mode=DELETE'); t.close(); s.close()", source, snapshotPath]);
+		// The worker's command wrote its checkpoint and results through the overlay, exactly as a worker's
+		// command would; the closed synthetic delta records those two new files and their parent directories.
+		const snapshotPath = join(root, "closed.db");
+		buildAgentFsDelta(snapshotPath, { files: { "runs/linkedin/checkpoint.json": JSON.stringify({ jobsSaved: 2, status: "completed", runId: "linkedin-1" }), "runs/linkedin/results.json": "[{\"id\":1},{\"id\":2}]" } });
 		const answer = `Ran node search.mjs; two candidates saved.\n\nVERDICT: ${verdict}\n`;
 		const evidence = settleRuntimeWorker(parseRuntimeSettleConfig({ schemaVersion: 1, attemptKey: identity.attemptKey, workerResultPath: workerResult(root, identity.attemptKey, answer), kind: "operational", baseDir: base, baseRevision: "none", checkpointPath: join(base, "runs", "linkedin", "checkpoint.json"), ownedPaths: [join(base, "runs", "linkedin")], readOnly: false, snapshotPath, agentFsExecutable: "agentfs", evidencePath: join(root, "runtime-settlement.json"), dbPath: join(home, "graph.db") }));
 		assert.equal(evidence.candidate?.kind, "operational");
@@ -192,21 +186,16 @@ test("a checkpoint that appears on the host without an overlay change fails sett
 	try {
 		const base = join(root, "base"); mkdirSync(join(base, "runs", "linkedin"), { recursive: true });
 		const home = join(root, "home"); mkdirSync(home, { mode: 0o700 });
-		const env = { ...process.env, HOME: home, AGENTFS_HOME: home };
 		const store = new GraphStore({ dbPath: join(home, "graph.db") }); stores.push(store);
 		const run = store.initRun("ops", "operations", "Run sources", policy as never, command(base, "runs/linkedin/checkpoint.json"), "runtime-v1");
 		const operation = store.next(run.runId).operations[0];
 		const identity = createHeadlessAcpxAttemptIdentity({ runId: run.runId, operationId: operation.id, role: "searcher", modelAttempt: 0, transientAttempt: 0, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
 		store.beginRuntimeAttempt({ identity, sessionId: "dg-session", requestId: null, policyDigest: store.policy(run.runId).digest });
-		const privateDir = join(root, "private"); mkdirSync(privateDir, { mode: 0o700 });
-		const script = join(privateDir, "source.sh"); writeFileSync(script, "#!/bin/sh\ntrue\n", { mode: 0o700 }); chmodSync(script, 0o700);
-		const invocation = buildAgentFsInvocation({ sessionId: "bypass", baseDir: base, homeDir: home, privateDir, command: script, args: [] }, env);
-		const ran = spawnSync(invocation.executable, invocation.args, { cwd: invocation.cwd, env: invocation.env, encoding: "utf8", shell: false, timeout: 120_000 });
-		assert.equal(ran.status, 0, ran.stderr);
+		// The delta records no checkpoint edit: the worker wrote nothing through the overlay.
+		const snapshotPath = join(root, "closed.db");
+		buildAgentFsDelta(snapshotPath, { dirs: ["runs/linkedin"] });
 		// The "worker" wrote the checkpoint straight to the host, as a process using an absolute host path does.
 		writeFileSync(join(base, "runs", "linkedin", "checkpoint.json"), JSON.stringify({ jobsSaved: 1, status: "completed" }));
-		const source = expectedAgentFsDb(home, "bypass"); const snapshotPath = join(root, "closed.db");
-		execFileSync("python3", ["-c", "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); t=sqlite3.connect(sys.argv[2]); s.backup(t); t.execute('PRAGMA journal_mode=DELETE'); t.close(); s.close()", source, snapshotPath]);
 		assert.throws(() => settleRuntimeWorker(parseRuntimeSettleConfig({ schemaVersion: 1, attemptKey: identity.attemptKey, workerResultPath: workerResult(root, identity.attemptKey, "Ran it.\n\nVERDICT: DONE\n"), kind: "operational", baseDir: base, baseRevision: "none", checkpointPath: join(base, "runs", "linkedin", "checkpoint.json"), ownedPaths: [join(base, "runs", "linkedin")], readOnly: false, snapshotPath, agentFsExecutable: "agentfs", evidencePath: join(root, "runtime-settlement.json"), dbPath: join(home, "graph.db") })), /exists on the host but was not written through the sandbox overlay/);
 		assert.equal(existsSync(join(root, "runtime-settlement.json")), false);
 	} finally { for (const store of stores) store.close(); rmSync(root, { recursive: true, force: true }); }

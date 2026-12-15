@@ -17,6 +17,23 @@ function observe(caseName: string): { case: string; raised: string | null; exitC
 
 const CHAIN = ["openai-codex/gpt-6-astra", "anthropic/some-other-model"] as const;
 
+test("proposal deadlines are bounded timeouts, not automatic launch grants", () => {
+	const deadline = "VM proposal deadline exceeded";
+	for (const errorMessage of [deadline, `${deadline}\nretained worker diagnostics: /tmp/example`]) {
+		assert.deepEqual(classifyFailure(errorMessage), { kind: "transient", reason: "timeout" });
+		const native = classifyFailoverError({ role: "assistant", stopReason: "error", errorMessage });
+		assert.equal(native.kind, "ordinary");
+		assert.equal(native.category, "timeout");
+		assert.equal(automaticTransportFailure(errorMessage), false);
+	}
+	assert.equal(selectModelFallback(CHAIN, 0, deadline).advance, true);
+	assert.equal(selectModelFallback(CHAIN, 0, deadline, { exactLock: true }).advance, false);
+	assert.equal(classifyFailure(deadline, true).kind, "permanent");
+	for (const prefix of ["diagnostic:", "[owned_path_escape]", "approval denied", "command never started"]) {
+		assert.equal(classifyFailure(`${prefix} ${deadline}`).kind, "permanent");
+	}
+});
+
 test("both retry lanes recognize invalid proposals without overriding permanent failures", () => {
 	const error = "VM provider invalid proposal (snapshot.unknown-key then blocks)";
 	const native = (errorMessage: string) => classifyFailoverError({ role: "assistant", stopReason: "error", errorMessage });

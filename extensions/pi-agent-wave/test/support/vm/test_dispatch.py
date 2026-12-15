@@ -16,7 +16,7 @@ import delegate_core as core
 
 
 class MandatoryVM(unittest.TestCase):
-    def test_draft_is_lossy_private_and_line_gated(self):
+    def test_transcript_is_lossy_private_and_redacted(self):
         import io
         import vm_draft as draft
         with tempfile.TemporaryDirectory() as tmp:
@@ -25,19 +25,38 @@ class MandatoryVM(unittest.TestCase):
             auth = root / 'providers/pi-agent/auth.json'
             auth.parent.mkdir(parents=True)
             auth.write_text(json.dumps({'test': {'key': 'synthetic-canary'}}))
-            def replay(*chunks):
-                events = [[1, 'native', '']] + [[1, 'text', chunk] for chunk in chunks]
-                draft._listen(io.BytesIO(b''.join(json.dumps(event).encode() + b'\n' for event in events)), target, 'digest')
+            def replay(*frames):
+                events = [[1, 'native', '']] + [list(f) for f in frames]
+                draft._listen(io.BytesIO(b''.join(json.dumps(e).encode() + b'\n' for e in events)), target, 'digest')
                 self.assertEqual(target.stat().st_mode & 0o777, 0o600)
                 return json.loads(target.read_text())
-            for parts in [('synthetic-', 'canary\n'), ('\x1b', '[31mred\n'), ('  {', '"arguments":1}\n'), ('Bearer ', 'abc\n')]:
-                self.assertEqual(replay('safe\n', *parts, 'more\n')['text'], 'safe\n')
-            self.assertEqual(replay('Caf', 'é\nunfinished')['text'], 'Café\n')
-            self.assertTrue(replay('x' * 8193)['truncated'])
-            draft._listen(io.BytesIO(b'[2,"cli",""]\n[1,"text","late"]\n'), target, 'digest')
-            self.assertTrue(json.loads(target.read_text())['finalOnly'])
+            state = replay([1, 'request', '{"task":'], [1, 'request', ' "build"}'], [1, 'request', ''],
+                           [1, 'reasoning', 'think'], [1, 'reasoning', 'ing\n'],
+                           [1, 'text', 'safe\n'], [1, 'text', 'synthetic-'], [1, 'text', 'canary\n'],
+                           [1, 'text', '\x1b[31mred\n'], [1, 'text', '\u202eoverride\n'],
+                           [1, 'tool', '{"name":"run_check","arguments":{"check":"print(1)"}}'], [1, 'tool', ''],
+                           [1, 'proposal', '{"answer":"ok","program":""}'], [1, 'proposal', ''])
+            self.assertEqual([e['kind'] for e in state['entries']], ['request', 'reasoning', 'text', 'tool', 'proposal'])
+            by = {e['kind']: e['text'] for e in state['entries']}
+            self.assertEqual(by['request'], '{"task": "build"}')
+            self.assertEqual(by['reasoning'], 'thinking\n')
+            self.assertIn('safe\n', by['text'])
+            self.assertIn('[redacted]', by['text'])
+            self.assertNotIn('synthetic-canary', by['text'])
+            self.assertNotIn('\x1b', by['text'])
+            self.assertNotIn('\u202e', by['text'])
+            self.assertIn('run_check', by['tool'])
+            self.assertIn('print(1)', by['tool'])
+            self.assertEqual(by['proposal'], '{"answer":"ok","program":""}')
+            self.assertFalse(state['truncated'])
+            self.assertEqual(replay([1, 'text', 'Caf'], [1, 'text', 'é\nunfinished'])['entries'][0]['text'], 'Café\n')
+            self.assertTrue(replay([1, 'text', 'x' * 8193])['truncated'])
+            draft._listen(io.BytesIO(b'[2,"native",""]\n[1,"text","late"]\n'), target, 'digest')
+            state = json.loads(target.read_text())
+            self.assertEqual((state['call'], state['entries']), (2, []))
             with draft.preview(root / 'request', 'digest'), patch('vm_draft.os.write', side_effect=BlockingIOError):
                 self.assertEqual(draft.begin(1, True, {}), {})
+                draft.publish('request', 'x')
 
     def test_private_failed_program_evidence(self):
         import base64
@@ -117,8 +136,9 @@ class MandatoryVM(unittest.TestCase):
                     self.assertEqual(reasons[-1], expected)
                     self.assertFalse((root / 'runtime-settlement-worker.json').exists())
 
-    def test_cli_preview_final_only_and_request_parity(self):
+    def test_cli_transcript_request_and_proposal_parity(self):
         import threading
+        import time
         import vm_broker as broker
         import vm_draft as draft
         received = threading.Event()
@@ -126,24 +146,92 @@ class MandatoryVM(unittest.TestCase):
         def publish(_, state):
             states.append(state)
             received.set()
+        def kinds(state):
+            return [e['kind'] for e in state['entries']]
         def cli(argv, **kwargs):
             requests.append((argv, kwargs))
             if len(requests) == 2:
                 self.assertTrue(received.wait(2))
-                self.assertTrue(states[-1]['finalOnly'])
-                self.assertEqual(states[-1]['text'], '')
+                self.assertIn('request', kinds(states[-1]))
             return subprocess.CompletedProcess(argv, 0, 'private-envelope', '')
         spec = dict(model='fixture/model', pi='pi', thinking=None)
+        message = {'content': [{'type': 'text', 'text': '{"answer":"a","program":""}'}]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(draft, '_write', publish), \
+                patch.object(draft, 'provider_call', return_value=1), \
                 patch.object(broker, 'native_catalog', return_value=False), patch.object(broker, 'schema', return_value=[]), \
-                patch.object(broker, 'assistant_message', return_value={}), patch.object(broker, 'decode', return_value='same'), \
+                patch.object(broker, 'assistant_message', return_value=message), patch.object(broker, 'decode', return_value='same'), \
                 patch.object(broker.subprocess, 'run', cli), patch.object(broker.time, 'monotonic', return_value=1):
             path = Path(tmp) / 'vm.json'
             for enabled in (False, True):
                 with patch.object(broker, 'provider_call', return_value=1), draft.preview(path, 'digest') if enabled else nullcontext():
                     self.assertEqual(broker.ask(spec, 'prompt', 'system', 50), 'same')
             self.assertEqual(requests[0], requests[1])
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not any('proposal' in kinds(s) for s in states):
+                time.sleep(0.01)
+            self.assertTrue(any('proposal' in kinds(s) for s in states))
             self.assertNotIn('private-envelope', json.dumps(states))
+
+    def test_rejected_proposal_stays_visible(self):
+        import time
+        import vm_broker as broker
+        import vm_draft as draft
+        from vm_proposal import Rejection
+        states = []
+        def publish(_, state):
+            states.append(state)
+        def kinds(state):
+            return [e['kind'] for e in state['entries']]
+        def cli(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, 'rejected-envelope', '')
+        spec = dict(model='fixture/model', pi='pi', thinking=None)
+        message = {'content': [{'type': 'text', 'text': '{"answer":"bad"}'}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(draft, '_write', publish), \
+                patch.object(draft, 'provider_call', return_value=1), \
+                patch.object(broker, 'native_catalog', return_value=False), patch.object(broker, 'schema', return_value=[]), \
+                patch.object(broker, 'assistant_message', return_value=message), \
+                patch.object(broker, 'decode', side_effect=Rejection('syntax')), \
+                patch.object(broker.subprocess, 'run', cli), patch.object(broker.time, 'monotonic', return_value=1), \
+                patch.object(broker, 'provider_call', return_value=1):
+            path = Path(tmp) / 'vm.json'
+            with draft.preview(path, 'digest'):
+                with self.assertRaises(Rejection):
+                    broker.ask(spec, 'prompt', 'system', 50)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not any('proposal' in kinds(s) for s in states):
+                time.sleep(0.01)
+            self.assertTrue(any('proposal' in kinds(s) for s in states))
+            self.assertTrue(any('answer' in e['text'] and 'bad' in e['text'] for s in states for e in s['entries'] if e['kind'] == 'proposal'))
+            self.assertNotIn('rejected-envelope', json.dumps(states))
+
+    def test_transcript_redacts_credential_shapes_and_bounds_total(self):
+        import io
+        import vm_draft as draft
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'vm-draft.json'
+            (root / 'providers/pi-agent').mkdir(parents=True)
+            (root / 'providers/pi-agent/auth.json').write_text(json.dumps({'test': {'key': 'unused'}}))
+            def replay(*frames):
+                events = [[1, 'native', '']] + [list(f) for f in frames]
+                draft._listen(io.BytesIO(b''.join(json.dumps(e).encode() + b'\n' for e in events)), target, 'digest')
+                return json.loads(target.read_text())
+            secret_text = ('-----BEGIN PRIVATE KEY-----\nkey-canary\n-----END PRIVATE KEY-----\n'
+                           'Authorization: Bearer bearer-canary\n'
+                           'sk-ant-canary0123456789\n'
+                           'https://user:pass@example.invalid/x\n'
+                           '/Users/davidepugliese/secret.py\n'
+                           'password=hunter2\n')
+            text = replay([1, 'text', secret_text], [1, 'text', ''])['entries'][0]['text']
+            for leak in ('key-canary', 'bearer-canary', 'sk-ant-canary', 'user:pass', '/Users/davidepugliese', 'hunter2'):
+                self.assertNotIn(leak, text)
+            self.assertIn('[redacted]', text)
+            self.assertIn('[host-path]', text)
+            code = replay([1, 'tool', '{"name":"run_check","arguments":{"check":"print(1)"}}'], [1, 'tool', ''])
+            self.assertIn('print(1)', code['entries'][0]['text'])
+            big = replay(*[[1, 'proposal', 'x' * 16384], [1, 'proposal', '']] * 4)
+            self.assertTrue(big['truncated'])
+            self.assertLessEqual(sum(len(e['text']) for e in big['entries']), 48000)
 
     def test_progress_counters_and_slow_or_broken_observer(self):
         import threading
@@ -217,6 +305,16 @@ class MandatoryVM(unittest.TestCase):
                 with patch('vm_broker.subprocess.run', return_value=failure), self.assertRaises(ProviderFailure) as caught:
                     ask(spec, '{}', 'system', time.monotonic() + 10)
                 self.assertEqual(str(caught.exception), 'VM provider ' + expected)
+
+    def test_proposal_deadline_survives_broker_without_subprocess_arguments(self):
+        import vm_broker as broker
+        spec = dict(model='fixture/model', pi='pi', thinking=None, source={}, owned=[], readOnly=True)
+        expired = subprocess.TimeoutExpired(['private-argument'], 1)
+        for boundary in (patch('vm_proposal.run', side_effect=expired),
+                         patch.object(broker.subprocess, 'run', side_effect=expired),
+                         patch.object(broker.time, 'monotonic', side_effect=[0, 4000])):
+            with boundary, self.assertRaisesRegex(broker.ProviderFailure, '^VM proposal deadline exceeded$'):
+                broker.proposal(spec, 'task')
 
     def test_broker_json_boundaries(self):
         import vm_broker as broker
@@ -610,7 +708,7 @@ class MandatoryVM(unittest.TestCase):
             path = Path(tmp) / 'worker.stdout.ndjson'
             resource = {'attempt_dir': tmp}
             for message in ('VM provider HTTP 429 rate limited', 'VM provider HTTP 400 unsupported model', 'VM provider stream failed',
-                            'VM provider invalid event stream', 'VM provider invalid proposal JSON',
+                            'VM proposal deadline exceeded', 'VM provider invalid event stream', 'VM provider invalid proposal JSON',
                             'VM provider invalid proposal JSON (empty then object)', 'VM provider invalid proposal JSON (object then object)',
                             'VM provider invalid proposal (argument-integrity then blocks)', 'VM execution invalid JSON',
                             'VM execution failed: ValueError', 'VM execution failed: guest.program-failed'):
@@ -749,10 +847,11 @@ class MandatoryVM(unittest.TestCase):
             self.assertNotIn('INITIAL_AGENT_MODE', env)
             self.assertEqual(len(links), 1)
 
-    def test_vm_never_inspects_host_mounts_or_downgrades_settlement(self):
+    def test_vm_settlement_refuses_missing_request_without_host_operations(self):
+        # The AgentFS mount-release machinery is sunset; a VM attempt must still refuse a missing VM
+        # request before any host operation, and nothing inspects host mounts anymore.
         resource = {'execution': 'acpx-vm', 'agentfs_home': 'unused'}
         with patch.object(core, 'run', side_effect=AssertionError('unexpected host operation')):
-            self.assertEqual(core.release_agentfs_session(resource), [])
             with self.assertRaisesRegex(core.DelegateError, 'missing VM request'):
                 core.settle_runtime_attempt(Path('.'), resource)
 

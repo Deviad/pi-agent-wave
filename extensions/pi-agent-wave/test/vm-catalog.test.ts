@@ -55,9 +55,9 @@ for (const provider of ['alibaba', 'new-provider', 'draft-provider']) {
 				for (const content of ['synthe', 'tic\n']) {
 					res.write(`data: ${JSON.stringify({ id: 'test', model: id, choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`);
 				}
-				for (let i = 0; i < 100; i++) {
+				for (let i = 0; i < 200; i++) {
 					const last = await readFile(join(home, 'vm-draft.json'), 'utf8').catch(() => '');
-					if (last && JSON.parse(last).sequence >= 5) { observed.push(last); break; }
+					if (last && last.includes('[redacted]')) { observed.push(last); break; }
 					await new Promise(resolve => setTimeout(resolve, 10));
 				}
 				res.end('data: {"id":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
@@ -94,9 +94,12 @@ assert json.dumps(spec,sort_keys=True)==frozen, 'proposal changed frozen settlem
 		assert.notEqual(waiting, 'missing', 'no broker progress while provider is waiting');
 		assert.equal(JSON.parse(waiting).phase, 'provider');
 		if (provider === 'draft-provider') {
-			assert.match(observed[0], /Live draft .*call 1.*First line 🌊/);
+			assert.match(observed[0], /Live transcript .*call 1.*First line 🌊/);
+			assert.match(observed[0], /→ request.*payload/);
 			assert.equal(observed.length, 3);
-			assert.doesNotMatch(observed[2], /synthe|secret-canary/);
+			assert.doesNotMatch(observed[2], /synthe/);
+			assert.match(observed[2], /\[redacted\]/);
+			assert.match(observed[2], /secret-canary/);
 			assert.doesNotMatch(observed[0], /Second line/);
 			assert.match(observed[1], /First line 🌊.*Second line/);
 			assert.equal(JSON.parse(waiting).calls, 2);

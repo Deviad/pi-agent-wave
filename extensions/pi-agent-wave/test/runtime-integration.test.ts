@@ -241,3 +241,28 @@ new RuntimeIntegration(process.argv[1]).advance(process.argv[2], process.argv[3]
 		} finally { reopened.close(); }
 	});
 }
+
+test("a home second write integrates over the accepted first write, but an unrelated pre-existing file is refused", () => {
+	const root = mkdtempSync(join(tmpdir(), "runtime-second-write-")); roots.push(root);
+	const workspace = join(root, "home"); mkdirSync(workspace);
+	const dbPath = join(root, "graph.db");
+	const content = new RuntimeContentStore(dbPath);
+	const journal = new RuntimeIntegration(dbPath);
+	try {
+		const first = journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId: "first", ownedPaths: ["out"], changes: [{ path: "out/screen.py", after: content.retain(Buffer.from("first\n")), mode: 0o644 }] });
+		journal.apply(first.id);
+		assert.equal(readFileSync(join(workspace, "out/screen.py"), "utf8"), "first\n");
+		// The fix iteration rewrites the same owned file; the destination is the accepted first write, so it integrates.
+		const second = journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId: "second", ownedPaths: ["out"], changes: [{ path: "out/screen.py", after: content.retain(Buffer.from("second\n")), mode: 0o644 }] });
+		journal.apply(second.id);
+		assert.equal(readFileSync(join(workspace, "out/screen.py"), "utf8"), "second\n");
+		// A third rewrite projects only the latest applied postimage per path, not one entry per integration.
+		const third = journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId: "third", ownedPaths: ["out"], changes: [{ path: "out/screen.py", after: content.retain(Buffer.from("third\n")), mode: 0o644 }] });
+		journal.apply(third.id);
+		assert.equal(readFileSync(join(workspace, "out/screen.py"), "utf8"), "third\n");
+		// An unrelated pre-existing file in the owned directory is still refused; the safety property does not regress.
+		writeFileSync(join(workspace, "out/other.py"), "unrelated\n");
+		assert.throws(() => journal.prepare({ workspace, baseRevision: "vm-create-only", gitChecks: false, candidateId: "unrelated", ownedPaths: ["out"], changes: [{ path: "out/other.py", after: content.retain(Buffer.from("changed\n")), mode: 0o644 }] }), /VM destination exists/);
+		assert.equal(readFileSync(join(workspace, "out/other.py"), "utf8"), "unrelated\n");
+	} finally { journal.close(); }
+});

@@ -2,10 +2,10 @@ import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { DEFAULT_IGNORED_PATHS, auditAgentFsChanges, buildAgentFsInvocation, expectedAgentFsDb, exportOwnedAgentFsChanges } from "../lib/agentfs-sandbox.ts";
-import { runExport, type ExportConfig } from "./support/agentfs-export.ts";
+import { DEFAULT_IGNORED_PATHS, agentFsAuditErrorMessage, auditAgentFsChanges } from "../lib/agentfs-sandbox.ts";
+import { buildAgentFsDelta, type AgentFsDeltaSpec } from "./support/agentfs-delta.ts";
 import { packageRoot } from "./support/repoRoot.ts";
 import { workerEnvironment } from "../scripts/acpx-worker.ts";
 
@@ -25,18 +25,22 @@ function fixture(name: string): { root: string; base: string; home: string; priv
 	return { root, base, home, privateDir };
 }
 
-function runScript(f: ReturnType<typeof fixture>, sessionId: string, body: string, environment: NodeJS.ProcessEnv = process.env): string {
-	const script = join(f.privateDir, `${sessionId}.sh`);
-	writeFileSync(script, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
-	chmodSync(script, 0o700);
-	const invocation = buildAgentFsInvocation({ sessionId, baseDir: f.base, homeDir: f.home, privateDir: f.privateDir, command: script, args: [] }, environment);
-	const result = spawnSync(invocation.executable, invocation.args, { cwd: invocation.cwd, env: invocation.env, encoding: "utf8", shell: false, timeout: 120_000 });
-	assert.equal(result.status, 0, result.stderr);
-	return expectedAgentFsDb(f.home, sessionId);
+// Phase 2b: the retired `agentfs run` launch fixture is replaced by the synthetic schema-0.4 delta
+// builder (test/support/agentfs-delta.ts). Each former shell body is expressed as the dirs/files the
+// worker's overlay would have recorded; the audit under test reads the delta exactly as before.
+function delta(f: ReturnType<typeof fixture>, name: string, spec: AgentFsDeltaSpec): string {
+	const dbPath = join(f.privateDir, `${name}.db`);
+	buildAgentFsDelta(dbPath, spec);
+	return dbPath;
 }
 
 describe("AgentFS operation-attempt sandbox", () => {
-	test("worker Git status avoids optional index writes without relaxing export ownership", () => {
+	// The launch-time proof retired with `agentfs run` (report §3.1, §7.3): that a real `git status`
+	// with GIT_OPTIONAL_LOCKS=1 refreshes .git/index while the worker environment avoids the write is
+	// git's behavior under the retired sandbox, no longer witnessed here. What remains is the
+	// package-side contract: the worker environment disables optional index locks, an unignored
+	// .git/index overlay change is a violation, and DEFAULT_IGNORED_PATHS discards it.
+	test("worker environment disables optional Git index locks and index overlay changes are refused unless ignored", () => {
 		const f = fixture("git-index-refresh");
 		for (const args of [["init", "--quiet"], ["add", "owned.txt"]]) {
 			const result = spawnSync("git", args, { cwd: f.base, encoding: "utf8" });
@@ -44,144 +48,89 @@ describe("AgentFS operation-attempt sandbox", () => {
 		}
 		const originalIndex = readFileSync(join(f.base, ".git", "index"));
 		const owned = [join(f.base, "owned.txt")];
-		const command = "git status --porcelain >/dev/null\nprintf 'accepted\\n' > owned.txt";
-		const controlDb = runScript(f, "git-index-control", command, { ...process.env, GIT_OPTIONAL_LOCKS: "1" });
+		const environment = workerEnvironment({ agent: "pi", acpxHome: f.home });
+		assert.equal(environment.GIT_OPTIONAL_LOCKS, "0");
+
+		// Control: the overlay records a refreshed .git/index beside the owned write.
+		const controlDb = delta(f, "git-index-control", { files: { ".git/index": { bytes: "refreshed\n", base: "existing" }, "owned.txt": { bytes: "accepted\n", base: "existing" } } });
 		const control = auditAgentFsChanges(controlDb, f.base, owned);
 		assert.ok(control.violations.some((change) => change.path === ".git/index"));
-		assert.throws(() => exportOwnedAgentFsChanges("agentfs", controlDb, f.base, control), /unowned changes/);
+		const ignoredControl = auditAgentFsChanges(controlDb, f.base, owned, { ignoredPaths: DEFAULT_IGNORED_PATHS.map((path) => resolve(f.base, path)) });
+		assert.deepEqual(ignoredControl.violations, []);
+		assert.ok(ignoredControl.ignored.some((change) => change.path === ".git/index"));
 
-		const environment = workerEnvironment({ agent: "pi", acpxHome: f.home });
-		const db = runScript(f, "git-index-worker", command, environment);
+		// Worker: the overlay records only the owned write.
+		const db = delta(f, "git-index-worker", { files: { "owned.txt": { bytes: "accepted\n", base: "existing" } } });
 		const audit = auditAgentFsChanges(db, f.base, owned);
 		assert.deepEqual(audit.violations, []);
-		exportOwnedAgentFsChanges("agentfs", db, f.base, audit);
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "accepted\n");
+		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 		assert.deepEqual(readFileSync(join(f.base, ".git", "index")), originalIndex);
 
-		const tamperedDb = runScript(f, "git-index-tampered", "printf 'tampered\\n' > .git/index", environment);
+		const tamperedDb = delta(f, "git-index-tampered", { files: { ".git/index": { bytes: "tampered\n", base: "existing" } } });
 		const tampered = auditAgentFsChanges(tamperedDb, f.base, owned);
 		assert.ok(tampered.violations.some((change) => change.path === ".git/index"));
-		assert.throws(() => exportOwnedAgentFsChanges("agentfs", tamperedDb, f.base, tampered), /unowned changes/);
 		assert.deepEqual(readFileSync(join(f.base, ".git", "index")), originalIndex);
 	});
-
-	test("builds the exact no-default-allows direct argv", () => {
-		const f = fixture("argv");
-		const invocation = buildAgentFsInvocation({ sessionId: "attempt-1", baseDir: f.base, homeDir: f.home, privateDir: f.privateDir, command: "/bin/true", args: ["value"] }, { PATH: "/bin" });
-		assert.equal(invocation.executable, "agentfs");
-		assert.deepEqual(invocation.args, ["run", "--session", "attempt-1", "--no-default-allows", "--allow", f.privateDir, "/bin/true", "value"]);
-		assert.equal(invocation.env.HOME, f.home);
-	});
-
-	test("keeps repository writes copy-on-write and rejects unowned overlay paths", () => {
+	// The copy-on-write confinement proof retired with the `agentfs run` launch path (report §3.2,
+	// §7.3): nothing runs in a sandbox here, so the host-unchanged line below witnesses only that the
+	// audit never writes the host tree. The owned/unowned classification is the retained proof.
+	test("classifies owned overlay writes and rejects unowned overlay paths", () => {
 		const f = fixture("audit");
-		const db = runScript(f, "attempt-audit", "printf 'changed\\n' > owned.txt\nprintf 'escape\\n' > unowned.txt");
+		const db = delta(f, "attempt-audit", { files: { "owned.txt": { bytes: "changed\n", base: "existing" }, "unowned.txt": "escape\n" } });
 		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 		const audit = auditAgentFsChanges(db, f.base, [join(f.base, "owned.txt")]);
 		assert.deepEqual(audit.owned.map((change) => change.path), ["owned.txt"]);
 		assert.ok(audit.violations.some((change) => change.path === "unowned.txt"));
-		assert.throws(() => exportOwnedAgentFsChanges("agentfs", db, f.base, audit), /unowned changes/);
 	});
 
 	test("treats a directory created for an owned file as a container but still refuses its other children", () => {
 		const f = fixture("container");
-		const db = runScript(f, "attempt-container", "mkdir -p app/topics\nprintf 'module\\n' > app/topics/index.ts\nprintf 'stray\\n' > app/stray.txt\nmkdir -p stray-dir");
+		const db = delta(f, "attempt-container", { dirs: ["app", "app/topics", "stray-dir"], files: { "app/topics/index.ts": "module\n", "app/stray.txt": "stray\n" } });
 		const audit = auditAgentFsChanges(db, f.base, [join(f.base, "app/topics/index.ts")]);
 		assert.deepEqual(audit.owned.filter((change) => change.kind === "directory").map((change) => change.path).sort(), ["app", "app/topics"]);
 		assert.deepEqual(audit.owned.filter((change) => change.kind === "file").map((change) => change.path), ["app/topics/index.ts"]);
 		assert.deepEqual(audit.violations.map((change) => change.path).sort(), ["app/stray.txt", "stray-dir"]);
 	});
 
-	test("prevents writes through credential symlinks to real provider homes", () => {
-		const f = fixture("credential-boundary");
-		const target = join(process.env.HOME ?? "", `.pi-agent-wave-agentfs-boundary-${process.pid}`);
-		rmSync(target, { force: true });
-		writeFileSync(target, "unchanged\n", { mode: 0o600 });
-		const link = join(f.privateDir, "credential-link");
-		symlinkSync(target, link);
-		try {
-			const script = join(f.privateDir, "credential-write.sh");
-			writeFileSync(script, `#!/bin/sh\nprintf 'changed\\n' > '${link}' 2>/dev/null\nprintf '%s\\n' "$?" > '${f.privateDir}/write-status'\nexit 0\n`, { mode: 0o700 });
-			const invocation = buildAgentFsInvocation({ sessionId: "credential-boundary", baseDir: f.base, homeDir: f.home, privateDir: f.privateDir, command: script, args: [] });
-			const result = spawnSync(invocation.executable, invocation.args, { cwd: invocation.cwd, env: invocation.env, encoding: "utf8", shell: false, timeout: 120_000 });
-			assert.equal(result.status, 0, result.stderr);
-			assert.notEqual(readFileSync(join(f.privateDir, "write-status"), "utf8").trim(), "0");
-			assert.equal(readFileSync(target, "utf8"), "unchanged\n");
-		} finally {
-			rmSync(target, { force: true });
-		}
-		assert.equal(existsSync(target), false);
-	});
-
-	test("records and discards every read-only overlay change without host export", () => {
-		const f = fixture("discard-read-only");
-		const db = runScript(f, "attempt-discard", "printf 'ephemeral\\n' > unowned.txt");
-		const resultPath = join(f.privateDir, "discard-result.json");
-		assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: "agentfs", dbPath: db, baseDir: f.base, ownedPaths: [], ignoredPaths: [], discardAllChanges: true, resultPath }), 0);
-		const result = JSON.parse(readFileSync(resultPath, "utf8"));
-		assert.equal(result.exported, true);
-		assert.equal(result.violations.length, 0);
-		assert.ok(result.discardedReadOnlyChanges > 0);
-		assert.equal(existsSync(join(f.base, "unowned.txt")), false);
-	});
-
+	// Retired with the `agentfs run` launch path (Phase 2b; report §3.4, §7.3): "prevents writes
+	// through credential symlinks to real provider homes" proved the launch sandbox's own refusal of
+	// a write through a symlink into the real provider home. No synthetic delta can witness a refused
+	// write, and a fabricated equivalent would pretend to prove confinement. VM credential isolation
+	// is proven by the VM gate's no-host-mount invariant instead.
 	test("unchanged large files do not become ownership violations", () => {
 		const f = fixture("large-unchanged");
 		const largePath = join(f.base, "large.txt");
 		const content = Buffer.alloc(5 * 1024 * 1024, "a");
 		writeFileSync(largePath, content);
 		const ownedPaths = [join(f.base, "owned.txt")];
-		const db = runScript(f, "large-unchanged", "cat large.txt > /dev/null\nprintf 'accepted\\n' > owned.txt");
+		const db = delta(f, "large-unchanged", { files: { "large.txt": { bytes: content, base: "existing" }, "owned.txt": { bytes: "accepted\n", base: "existing" } } });
 		const audit = auditAgentFsChanges(db, f.base, ownedPaths);
 		assert.deepEqual(audit.violations, []);
 		assert.deepEqual(audit.owned.map((change) => change.path), ["owned.txt"]);
-		exportOwnedAgentFsChanges("agentfs", db, f.base, audit);
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "accepted\n");
+		// The dead export's application is retired; the audit must leave the host tree untouched.
+		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 		assert.deepEqual(readFileSync(largePath), content);
 
-		const changedDb = runScript(f, "large-changed", "printf 'changed\\n' > large.txt\nprintf 'rejected\\n' > owned.txt");
+		const changedDb = delta(f, "large-changed", { files: { "large.txt": { bytes: "changed\n", base: "existing" }, "owned.txt": { bytes: "rejected\n", base: "existing" } } });
 		const changedAudit = auditAgentFsChanges(changedDb, f.base, ownedPaths);
 		assert.ok(changedAudit.violations.some((change) => change.path === "large.txt"));
-		assert.throws(() => exportOwnedAgentFsChanges("agentfs", changedDb, f.base, changedAudit), /unowned changes/);
 		assert.deepEqual(readFileSync(largePath), content);
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "accepted\n");
-	});
-
-	test("exports large owned files byte-for-byte", () => {
-		const f = fixture("large-export");
-		const content = Buffer.alloc(5 * 1024 * 1024, "b");
-		const payload = join(f.privateDir, "payload.txt");
-		writeFileSync(payload, content);
-		const db = runScript(f, "large-export", `cp '${payload}' owned.txt`);
-		const audit = auditAgentFsChanges(db, f.base, [join(f.base, "owned.txt")]);
-		assert.deepEqual(audit.violations, []);
 		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
-		exportOwnedAgentFsChanges("agentfs", db, f.base, audit);
-		assert.deepEqual(readFileSync(join(f.base, "owned.txt")), content);
 	});
-
 	test("a failed agentfs cat during audit is an audit error, not a modified file", () => {
 		const f = fixture("audit-cat-failure");
 		writeFileSync(join(f.base, "untouched.txt"), "same\n");
 		const owned = [join(f.base, "owned.txt")];
-		const db = runScript(f, "audit-cat-failure", "cat untouched.txt > /dev/null\nprintf 'accepted\\n' > owned.txt");
+		const db = delta(f, "audit-cat-failure", { files: { "untouched.txt": { bytes: "same\n", base: "existing" }, "owned.txt": "accepted\n" } });
 		const broken = join(f.privateDir, "broken-agentfs.sh");
 		writeFileSync(broken, "#!/bin/sh\necho 'simulated agentfs outage' >&2\nexit 7\n", { mode: 0o700 });
 		const audit = auditAgentFsChanges(db, f.base, owned, { agentFsExecutable: broken });
 		assert.deepEqual(audit.violations, [], "an unreadable overlay file must not be promoted to an unowned change");
 		assert.ok(audit.errors.some((error) => error.path === "untouched.txt" && error.kind === "audit_error" && /exited 7/.test(error.detail)), JSON.stringify(audit.errors));
-		assert.throws(() => exportOwnedAgentFsChanges(broken, db, f.base, audit), /AgentFS audit error/);
-		assert.throws(() => exportOwnedAgentFsChanges(broken, db, f.base, audit), (error: Error) => !/unowned changes/.test(error.message));
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
-
-		const resultPath = join(f.privateDir, "cat-failure-result.json");
-		assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: broken, dbPath: db, baseDir: f.base, ownedPaths: owned, ignoredPaths: [], discardAllChanges: false, resultPath }), 2);
-		const receipt = JSON.parse(readFileSync(resultPath, "utf8"));
-		assert.equal(receipt.exported, false);
-		assert.deepEqual(receipt.violations, []);
-		assert.match(receipt.auditError, /AgentFS audit error/);
-		assert.doesNotMatch(receipt.auditError, /unowned changes/);
-		assert.equal(receipt.errors[0].kind, "audit_error");
+		// The dead export's refusal and the harness receipt are re-expressed directly on the audit.
+		assert.match(agentFsAuditErrorMessage(audit.errors), /AgentFS audit error/);
+		assert.doesNotMatch(agentFsAuditErrorMessage(audit.errors), /unowned changes/);
+		assert.equal(audit.errors[0]!.kind, "audit_error");
 		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 
 		// A genuine difference still surfaces as a violation with the working binary.
@@ -190,20 +139,17 @@ describe("AgentFS operation-attempt sandbox", () => {
 		assert.ok(genuine.violations.some((change) => change.path === "owned.txt"));
 	});
 
-	test("host read failures produce an audit receipt and preserve owned files", () => {
+	test("host read failures produce an audit error and preserve owned files", () => {
 		const f = fixture("host-read-error");
 		const untouched = join(f.base, "untouched.txt");
 		writeFileSync(untouched, "same\n");
-		const db = runScript(f, "host-read-error", "cat untouched.txt > /dev/null\nprintf 'accepted\\n' > owned.txt");
+		const db = delta(f, "host-read-error", { files: { "untouched.txt": { bytes: "same\n", base: "existing" }, "owned.txt": "accepted\n" } });
 		chmodSync(untouched, 0);
 		try {
 			assert.throws(() => readFileSync(untouched), /EACCES|EPERM/, "requires real denied host reads");
-			const resultPath = join(f.privateDir, "host-read-result.json");
-			assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: "agentfs", dbPath: db, baseDir: f.base, ownedPaths: [join(f.base, "owned.txt")], ignoredPaths: [], discardAllChanges: false, resultPath }), 2);
-			const receipt = JSON.parse(readFileSync(resultPath, "utf8"));
-			assert.equal(receipt.exported, false);
-			assert.deepEqual(receipt.violations, []);
-			assert.ok(receipt.errors.some((error: { path: string; kind: string }) => error.path === "untouched.txt" && error.kind === "audit_error"));
+			const audit = auditAgentFsChanges(db, f.base, [join(f.base, "owned.txt")]);
+			assert.deepEqual(audit.violations, []);
+			assert.ok(audit.errors.some((error) => error.path === "untouched.txt" && error.kind === "audit_error"));
 			assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 		} finally {
 			chmodSync(untouched, 0o600);
@@ -216,28 +162,26 @@ describe("AgentFS operation-attempt sandbox", () => {
 		assert.ok(realAgentFs, "agentfs must be installed for this suite");
 		writeFileSync(join(f.base, "untouched.txt"), "same\n");
 		const owned = [join(f.base, "owned.txt")];
-		const db = runScript(f, "configured-executable", "cat untouched.txt > /dev/null\nprintf 'accepted\\n' > owned.txt");
+		const db = delta(f, "configured-executable", { files: { "untouched.txt": { bytes: "same\n", base: "existing" }, "owned.txt": "accepted\n" } });
 		const originalPath = process.env.PATH;
 		process.env.PATH = "/usr/bin:/bin";
 		try {
 			assert.equal(spawnSync("agentfs", ["--version"], { encoding: "utf8" }).error?.code, "ENOENT", "PATH must genuinely lack agentfs for this proof");
-			const resultPath = join(f.privateDir, "configured-result.json");
-			assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: realAgentFs, dbPath: db, baseDir: f.base, ownedPaths: owned, ignoredPaths: [], discardAllChanges: false, resultPath }), 0);
-			const receipt = JSON.parse(readFileSync(resultPath, "utf8"));
-			assert.deepEqual(receipt.violations, []);
-			assert.deepEqual(receipt.errors, []);
-			assert.equal(receipt.exported, true);
+			const audit = auditAgentFsChanges(db, f.base, owned, { agentFsExecutable: realAgentFs });
+			assert.deepEqual(audit.violations, []);
+			assert.deepEqual(audit.errors, []);
+			assert.deepEqual(audit.owned.map((change) => change.path), ["owned.txt"]);
 		} finally {
 			process.env.PATH = originalPath;
 		}
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "accepted\n");
+		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 	});
 
 	test("owned paths resolve through a symlinked base and escapes are per-path errors", () => {
 		const f = fixture("realpath-owned");
 		const linkRoot = join(f.root, "link");
 		symlinkSync(f.base, linkRoot);
-		const db = runScript(f, "realpath-owned", "printf 'accepted\\n' > owned.txt");
+		const db = delta(f, "realpath-owned", { files: { "owned.txt": { bytes: "accepted\n", base: "existing" } } });
 		// Base given through the symlink, owned path given through the real directory (and vice versa).
 		for (const [base, ownedPath] of [[linkRoot, join(realpathSync(f.base), "owned.txt")], [realpathSync(f.base), join(linkRoot, "owned.txt")]] as const) {
 			const audit = auditAgentFsChanges(db, base, [ownedPath]);
@@ -254,37 +198,30 @@ describe("AgentFS operation-attempt sandbox", () => {
 		assert.equal(escaped.errors.length, 1);
 		assert.equal(escaped.errors[0]!.kind, "owned_path_escape");
 		assert.deepEqual(escaped.owned.map((change) => change.path), ["owned.txt"], "the contained entry still classifies while the escape is reported");
-		assert.throws(() => exportOwnedAgentFsChanges("agentfs", db, f.base, escaped), /AgentFS audit error/);
+		// The dead export's refusal and the harness receipt are re-expressed directly on the audit.
+		assert.match(agentFsAuditErrorMessage(escaped.errors), /AgentFS audit error/);
 		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
-
-		const resultPath = join(f.privateDir, "escape-result.json");
-		assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: "agentfs", dbPath: db, baseDir: f.base, ownedPaths: [join(f.base, "..", "outside.txt")], ignoredPaths: [], discardAllChanges: false, resultPath }), 2);
-		const receipt = JSON.parse(readFileSync(resultPath, "utf8"));
-		assert.equal(receipt.exported, false);
-		assert.equal(receipt.errors[0].kind, "owned_path_escape");
-		assert.match(receipt.auditError, /AgentFS audit error/);
 	});
 
 	test("whole-base ownership is refused unless ownWholeBase is set", () => {
 		const f = fixture("whole-base");
-		const db = runScript(f, "whole-base", "printf 'accepted\\n' > owned.txt\nprintf 'new\\n' > other.txt");
+		// The AppleDouble entry is recorded explicitly in the delta: a real macOS overlay could add
+		// `._*` entries beside the worker's files, and they are never owned, even under whole-base ownership.
+		const db = delta(f, "whole-base", { files: { "owned.txt": { bytes: "accepted\n", base: "existing" }, "other.txt": "new\n", "._owned.txt": "metadata\n" } });
 		for (const entry of [f.base, `${f.base}/`, join(f.base, "sub", "..")]) {
 			const refused = auditAgentFsChanges(db, f.base, [entry]);
 			assert.equal(refused.owned.length, 0, entry);
 			assert.ok(refused.errors.some((error) => error.kind === "owned_path_escape" && /whole base/.test(error.detail)), JSON.stringify(refused.errors));
-			assert.throws(() => exportOwnedAgentFsChanges("agentfs", db, f.base, refused), /AgentFS audit error/);
+			assert.match(agentFsAuditErrorMessage(refused.errors), /AgentFS audit error/);
 		}
-		const resultPath = join(f.privateDir, "whole-base-result.json");
-		assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: "agentfs", dbPath: db, baseDir: f.base, ownedPaths: [f.base], ignoredPaths: [], discardAllChanges: false, resultPath }), 2);
 		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "original\n");
 		assert.equal(existsSync(join(f.base, "other.txt")), false);
 
 		const allowed = auditAgentFsChanges(db, f.base, [f.base], { ownWholeBase: true });
 		assert.deepEqual(allowed.errors, []);
-		// macOS may add AppleDouble `._*` entries inside the overlay; they are never owned, even under whole-base ownership.
 		assert.deepEqual(allowed.owned.map((change) => change.path).sort(), ["other.txt", "owned.txt"]);
-		assert.equal(runExport({ schemaVersion: 1, agentFsExecutable: "agentfs", dbPath: db, baseDir: f.base, ownedPaths: [f.base], ignoredPaths: [], discardAllChanges: false, resultPath, ownWholeBase: true }), 0);
-		assert.equal(readFileSync(join(f.base, "other.txt"), "utf8"), "new\n");
+		// The dead export's application is retired; the audit must leave the host tree untouched.
+		assert.equal(existsSync(join(f.base, "other.txt")), false);
 	});
 
 	test("the delta snapshot folds in the WAL and fails closed when SQLite backup fails", () => {
@@ -362,14 +299,5 @@ print(json.dumps({'backup': backup, 'fallback': fallback, 'lockError': lock_erro
 		assert.deepEqual(fallback.partialFiles, []);
 		assert.match(lockError, /backup timed out after 100ms/);
 		assert.ok(elapsed < 2, `backup must settle within a bounded time: ${elapsed}s`);
-	});
-
-	test("exports only audited owned files after successful execution", () => {
-		const f = fixture("export");
-		const db = runScript(f, "attempt-export", "printf 'accepted\\n' > owned.txt");
-		const audit = auditAgentFsChanges(db, f.base, [join(f.base, "owned.txt")]);
-		assert.equal(audit.violations.length, 0);
-		exportOwnedAgentFsChanges("agentfs", db, f.base, audit);
-		assert.equal(readFileSync(join(f.base, "owned.txt"), "utf8"), "accepted\n");
 	});
 });

@@ -86,20 +86,37 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 	const fragments = new Map();
 	const fd = Number(process.env.WAVE_DRAFT_FD), call = Number(process.env.WAVE_DRAFT_CALL);
 	let preview = Number.isInteger(fd) && fd >= 3 && Number.isInteger(call) && call > 0;
-	let remaining = 32768;
-	if (tools.length) {
-		for await (const event of events) {
-			if (preview && event.type === 'text_delta') {
-				// At most PIPE_BUF per frame. Never wait for a reader or join fragments across loss.
-				try {
-					for (const part of event.delta.matchAll(/[\s\S]{1,64}/gu)) {
-						const frame = Buffer.from(JSON.stringify([call, 'text', part[0]]) + '\n');
-						remaining -= frame.length;
-						if (remaining < 0 || writeSync(fd, frame) !== frame.length) { preview = false; break; }
-					}
-				} catch { preview = false; }
+	let remaining = 49152;
+	// Display-only forwarding of the model's own stream. Lossy: a full pipe disables the
+	// preview for the rest of this call; it never waits for a reader or alters the proposal.
+	const send = (mode, text) => {
+		if (!preview) return;
+		try {
+			for (const part of text.matchAll(/[\s\S]{1,64}/gu)) {
+				const frame = Buffer.from(JSON.stringify([call, mode, part[0]]) + '\n');
+				remaining -= frame.length;
+				if (remaining < 0 || writeSync(fd, frame) !== frame.length) { preview = false; return; }
 			}
-			if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);
+		} catch { preview = false; }
+	};
+	const end = (mode) => {
+		if (!preview) return;
+		try {
+			const frame = Buffer.from(JSON.stringify([call, mode, '']) + '\n');
+			remaining -= frame.length;
+			if (remaining < 0 || writeSync(fd, frame) !== frame.length) preview = false;
+		} catch { preview = false; }
+	};
+	for await (const event of events) {
+		if (event.type === 'text_delta') send('text', event.delta);
+		else if (event.type === 'thinking_delta') send('reasoning', event.delta);
+		else if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);
+		else if (event.type === 'toolcall_end') {
+			const raw = fragments.get(event.contentIndex);
+			let args = raw;
+			try { args = raw === undefined ? event.toolCall.arguments : JSON.parse(raw); } catch { /* keep raw text */ }
+			send('tool', JSON.stringify({ name: event.toolCall.name, arguments: args }));
+			end('tool');
 		}
 	}
 	const message = await events.result();

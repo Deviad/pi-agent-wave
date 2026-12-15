@@ -453,73 +453,6 @@ def persistence_case() -> dict[str, object]:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def mount_leak_case() -> dict[str, object]:
-    """A killed worker leaves its AgentFS mount behind, and the release step must remove it.
-
-    A clean ``agentfs run`` exit unmounts itself, so the leak only appears when the worker is killed.
-    The case starts a real session, waits for its real mount to appear, kills the process group so
-    nothing can unmount on the way out, and then requires the release step to remove what is left.
-    """
-    root = Path(tempfile.mkdtemp(prefix="acpx-mount-leak-"))
-    owned = resource(root)
-    home = Path(str(owned["agentfs_home"]))
-    home.mkdir(parents=True, mode=0o700)
-    base = root / "base"
-    base.mkdir()
-    session = f"dg-mount-{uuid.uuid4().hex[:10]}"
-    env = {key: value for key, value in os.environ.items() if not key.startswith("HERDR_")}
-    env["HOME"] = str(home)
-    env["AGENTFS_HOME"] = str(home)
-    try:
-        proc = subprocess.Popen(
-            ["agentfs", "run", "--session", session, "--no-default-allows", "--allow", str(root), "/bin/sh", "-c", "sleep 600"],
-            cwd=str(base), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-        )
-    except OSError as error:
-        shutil.rmtree(root, ignore_errors=True)
-        return {"case": "mount-leak", "skipped": True, "reason": f"agentfs unavailable: {error}"}
-    try:
-        mounted: list[str] = []
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            mounted = module.agentfs_mount_points(owned)
-            if mounted:
-                break
-            if proc.poll() is not None:
-                return {"case": "mount-leak", "skipped": True, "reason": "agentfs run exited before mounting"}
-            time.sleep(0.5)
-        if not mounted:
-            return {"case": "mount-leak", "skipped": True, "reason": "agentfs never mounted the session"}
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        proc.wait(timeout=30)
-        time.sleep(1)
-        leaked = module.agentfs_mount_points(owned)
-        # What the audit says while the mount is still there: the field must not read absent yet.
-        mounts_before = module.run(["mount"], check=False).stdout
-        absent_before = module.cleanup_absence_inventory(owned, "", False, False, "", mounts_before)["agentFsMountAbsent"]
-        failures = module.release_agentfs_session(owned)
-        mounts_after = module.run(["mount"], check=False).stdout
-        return {
-            "case": "mount-leak",
-            "mountSeen": len(mounted),
-            "leakedAfterKill": len(leaked),
-            "failures": failures,
-            "remaining": module.agentfs_mount_points(owned),
-            "agentFsMountAbsentBeforeRelease": absent_before,
-            "agentFsMountAbsentAfterRelease": module.cleanup_absence_inventory(owned, "", False, False, "", mounts_after)["agentFsMountAbsent"],
-        }
-    finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except OSError:
-                pass
-        # An unmounted mount outlives its directory, so release on the failure path too: otherwise a
-        # failing assertion leaks exactly the hazard this case exists to catch.
-        module.release_agentfs_session(owned)
-        shutil.rmtree(root, ignore_errors=True)
-
-
 def herdr_unverifiable_case() -> dict[str, object]:
     """A Herdr absence audit with no workspace identity must fail closed by name.
 
@@ -552,17 +485,11 @@ def inventory_case(case: str) -> dict[str, object]:
     pane_exists = False
     agent_exists = False
     processes = ""
-    mounts = ""
     if case == "tab": tabs = "tab-owned"
     elif case == "pane": pane_exists = True
     elif case == "agent": agent_exists = True
     elif case == "queue-owner": processes = "123 acpx queue session-owned"
     elif case == "acpx-session-files": Path(str(owned["acpx_home"])).mkdir(parents=True)
-    elif case == "agentfs-mount": mounts = f"agentfs on {owned['agentfs_home']}"
-    elif case == "agentfs-server": processes = "124 agentfs run session-owned"
-    elif case == "agentfs-database":
-        path = Path(str(owned["agentfs_db_path"])); path.parent.mkdir(parents=True); path.write_text("db")
-    elif case == "agentfs-home": Path(str(owned["agentfs_home"])).mkdir(parents=True)
     elif case == "provider-link":
         target = root / "credential"; target.write_text("x")
         link = root / "provider-link"; link.symlink_to(target)
@@ -589,7 +516,7 @@ def inventory_case(case: str) -> dict[str, object]:
         processes = f"205 node --experimental-strip-types acpx-worker.ts {owned['attempt_dir']}/worker-config.json"
     else: raise ValueError(case)
     try:
-        inventory = module.cleanup_absence_inventory(owned, tabs, pane_exists, agent_exists, processes, mounts)
+        inventory = module.cleanup_absence_inventory(owned, tabs, pane_exists, agent_exists, processes)
         return {"case": case, "falseFields": sorted(key for key, value in inventory.items() if value is False), "ownedProcessMatches": inventory["ownedProcessMatches"]}
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -644,7 +571,6 @@ elif mode == "live": result = live_process_case()
 elif mode == "closure": result = closure_case(case)
 elif mode == "default-cancel": result = default_cancel_case()
 elif mode == "persistence": result = persistence_case()
-elif mode == "mount-leak": result = mount_leak_case()
 elif mode == "herdr-unverifiable": result = herdr_unverifiable_case()
 elif mode == "inventory": result = inventory_case(case)
 else: raise ValueError(mode)

@@ -202,6 +202,29 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
     return source
 
 
+def projected_create_only(applied: list[dict[str, str]], revision: str) -> dict[str, str]:
+    """Project accepted home postimages into an otherwise empty create-only workspace."""
+    if not isinstance(applied, list):
+        raise ValueError('invalid integration projection')
+    source: dict[str, str] = {}
+    total = 0
+    for item in applied:
+        if item['revision'] != revision:
+            continue
+        name, text = item['path'], item['text']
+        data = source_bytes(text)
+        if name in source or encode_file(data) != text or len(data) > 4 * 1024 * 1024:
+            raise ValueError('invalid integration projection')
+        source[name] = text
+        total += len(data)
+    names = set(source)
+    dirs = parents(names)
+    check_paths(names | dirs)
+    if names & dirs or len(names | dirs) > 4096 or total > MAX_SOURCE or len(json.dumps(source)) > MAX_SOURCE:
+        raise ValueError('unsupported projected snapshot')
+    return source
+
+
 if __name__ == '__main__':
     if sys.argv[2:] == ['--materialize-build']:
         root = Path.cwd()
@@ -215,6 +238,8 @@ if __name__ == '__main__':
                 output.write(source_bytes(encoded))
                 os.fchmod(output.fileno(), 0o755 if path in protected_files else 0o644)
     elif sys.argv[2:] == ['--owned']:
-        print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=True, build_owned=json.load(sys.stdin), protected=[])))
+        payload = json.load(sys.stdin)
+        owned, applied = (payload, []) if isinstance(payload, list) else (payload['owned'], payload.get('applied', []))
+        print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=True, build_owned=owned, applied=applied or None, protected=[])))
     else:
         print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=sys.argv[2:] == ['--clean'])))

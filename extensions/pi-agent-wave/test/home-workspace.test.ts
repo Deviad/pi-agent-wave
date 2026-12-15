@@ -4,7 +4,6 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildAgentFsInvocation, expectedAgentFsDb } from "../lib/agentfs-sandbox.ts";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { RuntimeIntegration } from "../lib/runtime-integration.ts";
 import { parseRuntimeStagingManifest, stageRuntimeAgentFs } from "../lib/runtime-staging.ts";
@@ -12,6 +11,7 @@ import { Database } from "../sqlite.ts";
 import { CURRENT_SCHEMA_VERSION, GraphStore } from "../store.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { parseRuntimeSettleConfig, settleRuntimeWorker } from "../scripts/runtime-settle.ts";
+import { buildAgentFsDelta } from "./support/agentfs-delta.ts";
 import { readdirSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
@@ -127,26 +127,6 @@ describe("placement without Git checks", () => {
 	});
 });
 
-/** The sqlite backup plus DELETE journal that scripts/delegate_core.py takes, so the snapshot is self-contained. */
-function snapshotAgentFsDb(dbPath: string, snapshotPath: string): void {
-	rmSync(snapshotPath, { force: true });
-	execFileSync("python3", ["-c", "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); t=sqlite3.connect(sys.argv[2]); s.backup(t); t.execute('PRAGMA journal_mode=DELETE'); t.close(); s.close()", dbPath, snapshotPath]);
-}
-
-/** Runs `body` as a worker inside a real mounted AgentFS session rooted at `base`; returns the delta path. */
-function mountedWorker(root: string, base: string, sessionId: string, body: string): string {
-	const home = join(root, `home-${sessionId}`);
-	const privateDir = join(root, `private-${sessionId}`);
-	mkdirSync(home, { mode: 0o700 });
-	mkdirSync(privateDir, { mode: 0o700 });
-	const script = join(privateDir, "worker.sh");
-	writeFileSync(script, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
-	const invocation = buildAgentFsInvocation({ sessionId, baseDir: base, homeDir: home, privateDir, command: script, args: [] }, { ...process.env, AGENTFS_HOME: home });
-	const run = spawnSync(invocation.executable, invocation.args, { cwd: invocation.cwd, env: invocation.env, encoding: "utf8", shell: false, timeout: 120_000 });
-	assert.equal(run.status, 0, run.stderr);
-	return expectedAgentFsDb(home, sessionId);
-}
-
 describe("staging a home workspace", () => {
 	test("owns every changed path except .git internals and the graph home, and lists them as owned", () => {
 		const root = scratch("home-staging-");
@@ -154,15 +134,16 @@ describe("staging a home workspace", () => {
 		mkdirSync(join(base, "repo", ".git"), { recursive: true });
 		mkdirSync(join(base, "graph"), { recursive: true });
 		writeFileSync(join(base, "existing.txt"), "before");
-		const dbPath = mountedWorker(root, base, "home-stage", [
-			"printf top > top.txt",
-			"printf edited > existing.txt",
-			"mkdir -p .config/newapp && printf 'key = 1' > .config/newapp/config.toml",
-			"printf ref > repo/.git/ORIG_HEAD",
-			"printf store > graph/delegate-graph.db",
-		].join("\n"));
+		// The worker's overlay writes: a new top-level file, an edit of the existing note, a new config in new
+		// directories, plus writes inside .git and the excluded graph home that staging must drop.
 		const snapshot = join(root, "snapshot.db");
-		snapshotAgentFsDb(dbPath, snapshot);
+		buildAgentFsDelta(snapshot, { files: {
+			"top.txt": "top",
+			"existing.txt": { bytes: "edited", base: "existing" },
+			".config/newapp/config.toml": "key = 1",
+			"repo/.git/ORIG_HEAD": "ref",
+			"graph/delegate-graph.db": "store",
+		} });
 		const graphHome = join(root, "graph-home");
 		mkdirSync(graphHome, { mode: 0o700 });
 		const content = new RuntimeContentStore(join(graphHome, "graph.db"));
@@ -252,9 +233,8 @@ describe("end to end: a home run places changes and undoes them after the run en
 			assert.ok(renderStatus(store, run.runId).split("\n")[0]!.endsWith(` | workspace=home:${home}`), "status names the home root");
 			const identity = createHeadlessAcpxAttemptIdentity({ runId: run.runId, operationId: operation.id, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: "codex" });
 			store.beginRuntimeAttempt({ identity, sessionId: "dg-session", requestId: null, policyDigest: store.policy(run.runId).digest });
-			const delta = mountedWorker(root, home, "home-e2e", "printf edited > existing.txt\nmkdir -p .config/newapp && printf 'key = 1' > .config/newapp/config.toml");
 			const snapshotPath = join(root, "snapshot.db");
-			snapshotAgentFsDb(delta, snapshotPath);
+			buildAgentFsDelta(snapshotPath, { files: { "existing.txt": { bytes: "edited", base: "existing" }, ".config/newapp/config.toml": "key = 1" } });
 			const attemptDir = join(root, "attempt");
 			mkdirSync(attemptDir, { mode: 0o700 });
 			const evidence = settleRuntimeWorker(parseRuntimeSettleConfig({

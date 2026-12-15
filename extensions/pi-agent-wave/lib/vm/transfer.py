@@ -13,7 +13,9 @@ from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / 'scripts'))
+sys.path.insert(0, str(HERE.parent))
 from stopped_tree import POLICY, derive_delta, valid
+from vm.bootcache import compiled_boot
 
 KERNEL = 'ce78832564a2705c98d474fe487f11dbd6823eb0c5f5c162ebf1e760089b504f'
 ROOTFS = 'b68ef0444ca56ce4f00ae7e8ccfb0c553ffbc92e4a1b14ed7dd8aa18c6d68652'
@@ -125,9 +127,7 @@ def prepare(root, images, runtime=None):
     for entry in ram.rglob('*'):
         if not entry.is_symlink() and entry.is_dir():
             entry.chmod(0o755)
-    subprocess.run(['swiftc', '-module-cache-path', root / 'modules', '-target', 'arm64-apple-macosx13.0',
-                    HERE / 'OfflineLinux.swift', HERE / 'boot/main.swift', '-o', root / 'boot'], check=True)
-    subprocess.run(['codesign', '-f', '-s', '-', '--entitlements', HERE / 'validation.plist', root / 'boot'], check=True)
+    compiled_boot(root, HERE)
 
 
 def decode(stopped, stream, key, request):

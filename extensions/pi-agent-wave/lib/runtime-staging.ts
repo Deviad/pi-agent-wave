@@ -33,7 +33,34 @@ export function parseRuntimeStagingManifest(value: unknown): RuntimeStagingManif
 	return { version: 1, ...(value.vmRepository === true ? { vmRepository: true } : {}), attemptKey: text(value.attemptKey), workspace: text(value.workspace), baseRevision: text(value.baseRevision), snapshotDigest: value.snapshotDigest, ownedPaths: value.ownedPaths.map(text), changes, readOnly: value.readOnly };
 }
 
-type VmBase = Pick<RuntimeStagingInput, "baseDir" | "baseRevision" | "attemptKey" | "ownedPaths">;
+type VmBase = Pick<RuntimeStagingInput, "baseDir" | "baseRevision" | "attemptKey" | "ownedPaths"> & {
+	/** Accepted postimages projected into this attempt; a second write is compared against them, not HEAD. */
+	readonly vmAppliedBase?: readonly { readonly path: string; readonly revision: string; readonly text: string }[];
+};
+
+function projectedBytes(value: string): Buffer {
+	return value.startsWith("\0") ? Buffer.from(value.slice(1), "base64") : Buffer.from(value);
+}
+
+/** Fail closed before launch if a projected postimage is malformed, unsafe or oversize. */
+export function validateVmAppliedBase(files: readonly { readonly path: string; readonly revision: string; readonly text: string }[]): void {
+	let total = 0;
+	const seen = new Set<string>();
+	for (const { path, text } of files) {
+		if (seen.has(path.toLowerCase())) throw new Error("duplicate projected postimage");
+		seen.add(path.toLowerCase());
+		if (!path || path.length > 256 || path.startsWith("/") || /\.py[co]$/i.test(path)) throw new Error("unsafe projected postimage path");
+		for (const part of path.split("/")) {
+			if (!/^[a-zA-Z0-9_.-]+$/.test(part) || [".", "..", ".git", "__pycache__"].includes(part.toLowerCase())) throw new Error("unsafe projected postimage path");
+		}
+		if (typeof text !== "string" || text.length > 6 * 1024 * 1024) throw new Error("oversize projected postimage");
+		const bytes = projectedBytes(text);
+		if (bytes.length > 4 * 1024 * 1024) throw new Error("oversize projected postimage");
+		if (text.startsWith("\0") ? bytes.toString("base64") !== text.slice(1) : text.includes("\0") || bytes.toString() !== text) throw new Error("invalid projected postimage encoding");
+		total += bytes.length;
+		if (total > 16 * 1024 * 1024) throw new Error("projected postimages exceed budget");
+	}
+}
 
 /** Retain the verified stopped delta without reading any guest-named file from the checkout. */
 export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeContentStore) {
@@ -43,6 +70,7 @@ export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeCont
 		JSON.stringify(delta.ownedPaths) !== JSON.stringify(roots.relative) || !object(delta.edits)) throw new Error("VM snapshot binding mismatch");
 	const entries = Object.entries(delta.edits).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 	if (!entries.length || entries.length > 128) throw new Error("invalid VM edit count");
+	const base = new Map((input.vmAppliedBase ?? []).filter(item => item.revision === input.baseRevision).map(item => [item.path, projectedBytes(item.text)]));
 	const names = new Map<string, string>();
 	const filesSeen = new Set(entries.map(([path]) => path.toLowerCase()));
 	const validated = entries.map(([path, value]) => {
@@ -61,7 +89,9 @@ export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeCont
 			if ((names.has(key) && names.get(key) !== prefix) || (prefix !== path && filesSeen.has(key))) throw new Error("ambiguous VM path");
 			names.set(key, prefix);
 		}
-		if (input.baseRevision === "vm-create-only" && existsSync(join(workspace, path))) throw new Error("VM destination exists");
+		if (input.baseRevision === "vm-create-only" && existsSync(join(workspace, path)) && !base.has(path)) throw new Error("VM destination exists");
+		const projected = base.get(path);
+		if (projected !== undefined && projected.equals(bytes)) throw new Error(`second write leaves ${path} unchanged`);
 		return { path, bytes };
 	});
 	const changes = validated.map(({ path, bytes }) => ({ path, after: content.retain(bytes), mode: 0o644 }));

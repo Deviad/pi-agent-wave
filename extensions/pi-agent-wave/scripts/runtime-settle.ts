@@ -31,6 +31,8 @@ export interface RuntimeSettleConfig {
 	readonly dbPath?: string;
 	readonly vmDelta?: unknown;
 	readonly vmProof?: string;
+	/** Accepted postimages projected into this attempt; staging compares a second write against them. */
+	readonly vmAppliedBase?: readonly { readonly path: string; readonly revision: string; readonly text: string }[];
 	/** A home run (workspace mode `home`) owns its whole working directory; see runtime-staging.ts. */
 	readonly ownWholeBase?: boolean;
 }
@@ -66,6 +68,11 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 	if (value.dbPath !== undefined && typeof value.dbPath !== "string") throw new Error("runtime settle config dbPath must be a string");
 	if (value.ownWholeBase !== undefined && typeof value.ownWholeBase !== "boolean") throw new Error("runtime settle config ownWholeBase must be a boolean");
 	if (value.ownWholeBase === true && value.kind !== "coding") throw new Error("whole-base ownership is only for coding settlement in a home run");
+	let vmAppliedBase: RuntimeSettleConfig["vmAppliedBase"];
+	if (value.vmAppliedBase !== undefined) {
+		if (!Array.isArray(value.vmAppliedBase) || value.vmAppliedBase.some((item: unknown) => !isRecord(item) || typeof item.path !== "string" || typeof item.revision !== "string" || typeof item.text !== "string")) throw new Error("runtime settle config vmAppliedBase must be projected postimages");
+		vmAppliedBase = value.vmAppliedBase.map((item: { path: string; revision: string; text: string }) => ({ path: item.path, revision: item.revision, text: item.text }));
+	}
 	return {
 		schemaVersion: 1, attemptKey: text(value.attemptKey, "attemptKey"), workerResultPath: resolve(text(value.workerResultPath, "workerResultPath")), kind: value.kind,
 		baseDir: resolve(text(value.baseDir, "baseDir")), baseRevision: text(value.baseRevision, "baseRevision"), ownedPaths: value.ownedPaths.map(String), readOnly: value.readOnly,
@@ -75,6 +82,7 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 		evidencePath: resolve(text(value.evidencePath, "evidencePath")), dbPath: value.dbPath === undefined ? undefined : resolve(value.dbPath),
 		ownWholeBase: value.ownWholeBase === true,
 		vmProof: value.vmProof === undefined ? undefined : text(value.vmProof, "vmProof"),
+		...(vmAppliedBase ? { vmAppliedBase } : {}),
 	};
 }
 

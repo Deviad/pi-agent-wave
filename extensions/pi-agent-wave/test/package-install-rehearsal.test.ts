@@ -204,7 +204,13 @@ describe("isolated package installation", () => {
 				const applied = JSON.parse(run(initBin, ["apply", "--agent-dir", initProbeDir, ...tierFlags], { cwd: cell }));
 				expect(applied.ok).toBe(true);
 				expect(existsSync(join(initProbeDir, "model-routing.jsonc"))).toBe(true);
-				const doctorResult = JSON.parse(run(doctorBin, ["--agent-dir", initProbeDir, "--json"], { cwd: cell }));
+				// The doctor requires the pinned VM images; the rehearsal supplies placeholder files because
+				// dispatch-time digest verification is outside this probe and the isolated home has no cache.
+				const probeImages = join(cell, "probe-images");
+				await mkdir(probeImages, { recursive: true });
+				await writeFile(join(probeImages, "Image"), "kernel");
+				await writeFile(join(probeImages, "noble-server-cloudimg-arm64-root.tar.xz"), "root");
+				const doctorResult = JSON.parse(run(doctorBin, ["--agent-dir", initProbeDir, "--json"], { cwd: cell, env: { ...process.env, PI_WAVE_VM_IMAGES: probeImages } }));
 				expect(doctorResult.ok).toBe(true);
 
 				const piRoot = join(npmRoot, "node_modules", "@earendil-works", "pi-coding-agent");

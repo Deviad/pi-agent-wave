@@ -55,8 +55,8 @@ describe("Codex project-trust self-write", () => {
 	});
 
 	test("trust entries added for directories inside the attempt verify and are recorded", () => {
-		const mount = "<attempt>/agentfs-home/.agentfs/run/dg-thinker-0-0-abc/mnt";
-		const appended = verify((attempt) => ORIGINAL + trustTable(mount.replace("<attempt>", attempt)));
+		const workdir = "<attempt>/workspace";
+		const appended = verify((attempt) => ORIGINAL + trustTable(workdir.replace("<attempt>", attempt)));
 		assert.equal(appended.error, null);
 		assert.equal(appended.ok, true);
 		assert.equal(appended.selfWrites.length, 1);
@@ -65,10 +65,10 @@ describe("Codex project-trust self-write", () => {
 		assert.equal(write.contentChanged, true);
 		assert.deepEqual(write.removedKeys, []);
 		assert.equal(write.addedKeys.length, 1);
-		assert.match(write.addedKeys[0], /^projects\.".*\/agentfs-home\/\.agentfs\/run\/dg-thinker-0-0-abc\/mnt"$/);
+		assert.match(write.addedKeys[0], /^projects\.".*\/workspace"$/);
 
 		// Formatting is not compared: the same entry inserted between existing tables, without a blank line, verifies too.
-		const inserted = verify((attempt) => ORIGINAL.replace("[mcp_servers.docs]", `[projects."${attempt}/agentfs-home/m"]\ntrust_level = "trusted"\n[mcp_servers.docs]`));
+		const inserted = verify((attempt) => ORIGINAL.replace("[mcp_servers.docs]", `[projects."${attempt}/workspace-m"]\ntrust_level = "trusted"\n[mcp_servers.docs]`));
 		assert.equal(inserted.ok, true, inserted.error ?? "");
 	});
 

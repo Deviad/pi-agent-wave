@@ -21,7 +21,7 @@ _KEY = re.compile(r'(?i)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END
 _HEADER = re.compile(r'(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)[\'\"]?\s*[:=][^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*')
 _ASSIGN = re.compile(r'''(?ix)\b[\w-]{0,80}(?:password|passwd|secret|token|api[-_]?key|private[-_]?key|session[-_]?id)['"]?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|\Z)|'(?:\\.|[^'\\])*(?:'|\Z)|[^\s,;]+)''')
 _TOKEN = re.compile(r'(?i)\b(?:bearer\s+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w.+/=-]{8,}|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)')
-_URL = re.compile(r'(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@')
+_URL = re.compile(r'(://)[^\s/@]+@')
 _HOST = re.compile(r'/(?:Users|home|private|var/folders|tmp|root|opt|Volumes)/[^\s\'"<>]+')
 
 

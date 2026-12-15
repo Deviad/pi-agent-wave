@@ -48,3 +48,24 @@ test("native VM staging binds the stopped edit to ownership and preserves exact 
 		assert.throws(() => stageVmDelta(input, delta, store));
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a second write is compared against the projected base, not HEAD", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-second-"));
+	try {
+		const store = new RuntimeContentStore(join(root, "graph.db"));
+		const input = { baseDir: root, baseRevision: "revision", attemptKey: "worker", ownedPaths: [join(root, "pkg")] };
+		const projected = [{ path: "pkg/file", revision: "revision", text: "first write\n" }];
+		const delta = { attemptKey: "worker", baseRevision: "revision", ownedPaths: ["pkg"], edits: { "pkg/file": "first write\n" } };
+		// An edit equal to the projected base is unchanged and rejected.
+		assert.throws(() => stageVmDelta({ ...input, vmAppliedBase: projected }, delta, store), /unchanged/);
+		// A genuine second edit is staged even though it differs from HEAD too.
+		const second = stageVmDelta({ ...input, vmAppliedBase: projected }, { ...delta, edits: { "pkg/file": "second write\n" } }, store);
+		assert.deepEqual(store.read(second.files[0]!, 1024), Buffer.from("second write\n"));
+		// Without a projected base the same first-write text is a normal new edit.
+		const fresh = stageVmDelta(input, delta, store);
+		assert.deepEqual(store.read(fresh.files[0]!, 1024), Buffer.from("first write\n"));
+		// A projected base for another revision is ignored.
+		const otherRev = stageVmDelta({ ...input, vmAppliedBase: [{ path: "pkg/file", revision: "other", text: "first write\n" }] }, delta, store);
+		assert.deepEqual(store.read(otherRev.files[0]!, 1024), Buffer.from("first write\n"));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});

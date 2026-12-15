@@ -162,7 +162,7 @@ for (const autoDispatch of [true, false]) test(`research split launches each sea
 			store.beginRuntimeAttempt({ identity, sessionId: "split", requestId: null, policyDigest: store.policy(run.runId).digest });
 			const answer = store.retainRuntimeContent(Buffer.from("split"));
 			store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: "split", requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
-			const call = { ...run, op: "decide", decision: "accepted", reason: "authorized split", autoDispatch, payload: { slices: ["a", "b"].map(id => ({ id, name: id, task: id.repeat(50000) })) } };
+			const call = { ...run, op: "decide", decision: "accepted", reason: "authorized split", autoDispatch, payload: { slices: ["a", "b"].map(id => ({ id, name: id, task: id.repeat(40000) })) } };
 			assert.equal(fx.launches, 0);
 			const result = await fx.execute(call); assert.equal(result.error, undefined, String(result.error));
 			if (!autoDispatch) {
