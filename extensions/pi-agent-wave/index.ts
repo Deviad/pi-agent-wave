@@ -215,6 +215,8 @@ const GraphParams = Type.Object({
 	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false }))),
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1 })),
+	/** Repository build workspace model, frozen at init: 'projection' (default) keeps the detached worktree and journals accepted postimages; 'branch' commits the operator's whole working state as a baseline on a run-owned feature branch and commits each acceptance, so successors start from the tip. */
+	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
 		name: Type.String({ minLength: 1 }),
@@ -449,13 +451,14 @@ interface RunInitializationRequest {
 	readonly commands?: OperationalCommandSpec[];
 	readonly workspaceRoot?: string;
 	readonly dispatchWorkspaceRoot?: string;
+	readonly workspaceModel?: 'projection' | 'branch';
 	readonly inputs?: readonly RunInputDeclaration[];
 	readonly supervisorSessionId?: string;
 }
 
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
-	const options = { reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, supervisorSessionId: request.supervisorSessionId };
+	const options = { reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	const base = validated.root ?? validated.dispatchRoot ?? cwd;
 	const issues = taskPathIssues(request.task, base);
@@ -1320,7 +1323,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const state = initializePreparedRun(graphStore, {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
 						reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
-						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, inputs: params.inputs,
+						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					}, resolved, ctx.cwd ?? process.cwd());
 					rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
@@ -1454,6 +1457,15 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							progress("dispatch_blocked_by_integration", { runId, operationId, workspace: baseDir, paths, reason });
 							return textResult({ runId, operationId, dispatched: false, blocked: "integration", reason, baseDir, paths });
 						}
+						if (graphStore.workspaceModel(runId) === 'branch' && Array.isArray(declaredOwnership)) {
+							// Parallel writers share one branch; overlapping ownership would race the acceptance commit (US-002).
+							const overlap = graphStore.parallelWriteOverlap(runId, operationId, declaredOwnership.map(String));
+							if (overlap.length) {
+								const reason = `[dispatch_precondition] parallel write ownership overlaps a running writer (${overlap.join(", ")}); serialize the overlapping operations. No candidate has been launched.`;
+								progress("dispatch_refused_by_overlap", { runId, operationId, paths: overlap, reason });
+								return textResult({ runId, operationId, dispatched: false, blocked: "precondition", reason, paths: overlap });
+							}
+						}
 					} else if (repositoryBuild) {
 						pinnedHead = (await execute("git", ["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim();
 					}
@@ -1489,7 +1501,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							}
 							// Accepted postimages seed a read-only successor, a write fix iteration, or a home second write;
 							// the worker compares its edits against this projected base, never against HEAD (specification.md).
-							const projectionRoot = repositoryBuild ? dispatchCwd : homeRoot;
+							// Branch-model runs commit each acceptance, so the tip already carries it and no projection is sent.
+							const projectionRoot = repositoryBuild ? (graphStore.workspaceModel(runId) === 'branch' ? null : dispatchCwd) : homeRoot;
 							if (projectionRoot) {
 								const journal = new RuntimeIntegration(graphStore.dbPath);
 								try {
@@ -1842,7 +1855,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				}
 				if (subcommand === "prune") {
 					const days = Number(rest[0] ?? "30");
-					ctx.ui.notify(`pruned ${graphStore.prune(days)} settled runs`, "info");
+					const retained = graphStore.pruneRetentionDiagnostics(days);
+					const pruned = graphStore.prune(days);
+					ctx.ui.notify(`pruned ${pruned} settled runs`, "info");
+					for (const { runId, reason } of retained) ctx.ui.notify(`retained ${runId}: ${reason}`, "warning");
 					return;
 				}
 				ctx.ui.notify("usage: /graph agents|status [--follow]|watch [--follow]|log|focus|resume|ledger|prune", "warning");

@@ -15,6 +15,21 @@ sys.path.insert(0, str(SCRIPTS))
 import delegate_core as core
 
 
+def latest_transcript_with(states, kind, attempts=200):
+    """Wait for the *latest* nonempty snapshot to carry `kind`.
+
+    A historical state must never satisfy this: a request that disappears from a later
+    proposal snapshot is a real defect, not a pass. Bounded by attempt count rather than a
+    monotonic deadline because these tests patch `time.monotonic` to a constant.
+    """
+    import time
+    for _ in range(attempts):
+        if states and kind in [entry['kind'] for entry in states[-1]['entries']]:
+            return states[-1]
+        time.sleep(0.01)
+    raise AssertionError(f'{kind} never became visible in the latest transcript snapshot')
+
+
 class MandatoryVM(unittest.TestCase):
     def test_transcript_is_lossy_private_and_redacted(self):
         import io
@@ -137,22 +152,20 @@ class MandatoryVM(unittest.TestCase):
                     self.assertFalse((root / 'runtime-settlement-worker.json').exists())
 
     def test_cli_transcript_request_and_proposal_parity(self):
-        import threading
-        import time
         import vm_broker as broker
         import vm_draft as draft
-        received = threading.Event()
         states, requests = [], []
         def publish(_, state):
             states.append(state)
-            received.set()
         def kinds(state):
             return [e['kind'] for e in state['entries']]
         def cli(argv, **kwargs):
             requests.append((argv, kwargs))
             if len(requests) == 2:
-                self.assertTrue(received.wait(2))
-                self.assertIn('request', kinds(states[-1]))
+                # The listener thread publishes asynchronously and its first write is the
+                # empty initial state; wait for the latest snapshot to carry the request
+                # instead of accepting any historical state that once did.
+                latest_transcript_with(states, 'request')
             return subprocess.CompletedProcess(argv, 0, 'private-envelope', '')
         spec = dict(model='fixture/model', pi='pi', thinking=None)
         message = {'content': [{'type': 'text', 'text': '{"answer":"a","program":""}'}]}
@@ -166,11 +179,44 @@ class MandatoryVM(unittest.TestCase):
                 with patch.object(broker, 'provider_call', return_value=1), draft.preview(path, 'digest') if enabled else nullcontext():
                     self.assertEqual(broker.ask(spec, 'prompt', 'system', 50), 'same')
             self.assertEqual(requests[0], requests[1])
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline and not any('proposal' in kinds(s) for s in states):
-                time.sleep(0.01)
-            self.assertTrue(any('proposal' in kinds(s) for s in states))
+            latest_transcript_with(states, 'proposal')
+            # Parity is not enough: the request must still be present at the later checkpoint.
+            self.assertIn('request', kinds(states[-1]), 'the request vanished from the proposal snapshot')
             self.assertNotIn('private-envelope', json.dumps(states))
+
+    def test_transcript_request_missing_from_proposal_snapshot_fails(self):
+        """Negative control: a request that disappears must fail, not pass on history."""
+        states = [
+            {'entries': [{'kind': 'request', 'text': 'asked'}]},
+            {'entries': [{'kind': 'proposal', 'text': 'proposed'}]},
+        ]
+        latest = latest_transcript_with(states, 'proposal')
+        self.assertNotIn('request', [entry['kind'] for entry in latest['entries']])
+        with self.assertRaises(AssertionError):
+            self.assertIn('request', [entry['kind'] for entry in latest['entries']],
+                          'the request vanished from the proposal snapshot')
+
+    def test_transcript_never_delivered_request_times_out(self):
+        """A never-delivered request must time out rather than hang or pass."""
+        states = [{'entries': []}]
+        with self.assertRaises(AssertionError):
+            latest_transcript_with(states, 'request', attempts=3)
+
+    def test_transcript_delayed_delivery_after_empty_initial_state_passes(self):
+        """The empty first write is not a failure when the request arrives shortly after."""
+        import threading
+        import time
+        states = [{'entries': []}]
+        def deliver():
+            time.sleep(0.05)
+            states.append({'entries': [{'kind': 'request', 'text': 'asked'}]})
+        thread = threading.Thread(target=deliver)
+        thread.start()
+        try:
+            latest = latest_transcript_with(states, 'request')
+            self.assertIn('request', [entry['kind'] for entry in latest['entries']])
+        finally:
+            thread.join()
 
     def test_rejected_proposal_stays_visible(self):
         import time

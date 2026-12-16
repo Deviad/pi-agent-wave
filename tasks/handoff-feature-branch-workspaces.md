@@ -72,25 +72,25 @@ in-progress work, and a crash cannot duplicate or lose work.
 
 **Acceptance Criteria:**
 
-- [ ] At `init`, the journal snapshots HEAD + dirty + untracked-nonignored files
+- [x] At `init`, the journal snapshots HEAD + dirty + untracked-nonignored files
       and commits them as the baseline (commit zero) on the run branch
       (`feature/<slug>` or `hotfix/<slug>`), with a `Wave-Run` trailer. Ignored
       files are not swept in.
-- [ ] The VM source is the committed baseline (a clean tree) and contains the
+- [x] The VM source is the committed baseline (a clean tree) and contains the
       operator's formerly-dirty work; no exclusion, attach-by-name for in-tree
       work, or dirty-overlap refusal is applied for branch-model runs.
-- [ ] Each accepted integration commits to the branch with permanent
+- [x] Each accepted integration commits to the branch with permanent
       `Wave-Run`, `Wave-Candidate`, `Wave-Attempt` trailers; acceptance never
       rewrites the commit; nothing is left uncommitted after acceptance.
-- [ ] The next operation's base is the branch tip; the projection
+- [x] The next operation's base is the branch tip; the projection
       (`acceptedVmFiles`/`appliedProjection`/`vm-applied.json`) is not used.
-- [ ] Recovery is idempotent on one ref: a commit carrying the candidate's
+- [x] Recovery is idempotent on one ref: a commit carrying the candidate's
       trailer exists → applied; otherwise the accepted delta is (re)committed.
       A killed mid-commit run reconciles without a duplicate commit.
-- [ ] Failing-first tests against a real temporary Git repository prove: dirty
+- [x] Failing-first tests against a real temporary Git repository prove: dirty
       and untracked files appear in the baseline; ignored files do not; the
       three recovery outcomes; no duplicate commit on restart.
-- [ ] `npm run typecheck` and `git diff --check` clean; focused suite green.
+- [x] `npm run typecheck` and `git diff --check` clean; focused suite green.
 
 ### US-002: Parallel writes on one branch + gates on the tip
 
@@ -102,24 +102,24 @@ always describe the current tree.
 
 **Acceptance Criteria:**
 
-- [ ] Parallel operations with disjoint owned paths dispatch concurrently; each
+- [x] Parallel operations with disjoint owned paths dispatch concurrently; each
       worker runs in its own VM, and the journal applies their accepted deltas
       to the one worktree in sequence, committing each on acceptance.
-- [ ] The owned-path overlap gate refuses genuinely-overlapping parallel writes
+- [x] The owned-path overlap gate refuses genuinely-overlapping parallel writes
       before launch (the orchestrator serializes them); disjoint deltas apply
       cleanly with no merge step.
-- [ ] A reader that depends on a writer's result is scheduled after that
+- [x] A reader that depends on a writer's result is scheduled after that
       writer's commit and records the revision it examined.
-- [ ] Review/test/audit examine the run-branch tip; each verdict stores its
+- [x] Review/test/audit examine the run-branch tip; each verdict stores its
       examined revision and is marked stale, requiring re-run, when a fix
       iteration advances the tip past it (so an accepted change that supersedes
       another's region is caught before acceptance/publication).
-- [ ] No sub-branch, per-branch worktree, join/merge step, or single-writer lease
+- [x] No sub-branch, per-branch worktree, join/merge step, or single-writer lease
       is introduced.
-- [ ] Failing-first tests prove: disjoint parallel deltas commit cleanly in
+- [x] Failing-first tests prove: disjoint parallel deltas commit cleanly in
       sequence; overlapping parallel dispatch is refused; a verdict goes stale
       on tip advance.
-- [ ] `npm run typecheck` and `git diff --check` clean; focused suite green.
+- [x] `npm run typecheck` and `git diff --check` clean; focused suite green.
 
 ### US-003: Fast-forward publication
 
@@ -129,16 +129,16 @@ work becomes project-visible and the operator's edits are never lost.
 
 **Acceptance Criteria:**
 
-- [ ] Publication fast-forwards main to the gated tip, else parks; never force,
+- [x] Publication fast-forwards main to the gated tip, else parks; never force,
       never auto-resolve.
-- [ ] An unaccepted candidate cannot publish.
-- [ ] Because the baseline adopted the operator's dirty state, the fast-forward
+- [x] An unaccepted candidate cannot publish.
+- [x] Because the baseline adopted the operator's dirty state, the fast-forward
       target already contains those edits; publication reconciles them so they
       become committed rather than remaining dirty, and no operator edit is lost.
-- [ ] A non-fast-forward (main moved under the run) parks for an operator decision.
-- [ ] Failing-first tests prove: fast-forward success, non-fast-forward park,
+- [x] A non-fast-forward (main moved under the run) parks for an operator decision.
+- [x] Failing-first tests prove: fast-forward success, non-fast-forward park,
       unaccepted-candidate refusal, and dirty-baseline reconciliation.
-- [ ] `npm run typecheck` and `git diff --check` clean; focused suite green.
+- [x] `npm run typecheck` and `git diff --check` clean; focused suite green.
 
 ### US-004: Cleanup/retention + init-time model freeze
 
@@ -148,18 +148,24 @@ and no private branch or worktree leaks.
 
 **Acceptance Criteria:**
 
-- [ ] `init` records the run's workspace model (`projection` | `branch`),
+- [x] `init` records the run's workspace model (`projection` | `branch`),
       immutable for the run; existing runs finish under `projection`, new runs
       use `branch` once its gates pass.
-- [ ] Prune/disposal removes the run's identified private worktree and branch
+- [x] Prune/disposal removes the run's identified private worktree and branch
       (`git worktree remove`/prune) and the cleanup-absence audit verifies them
       absent; retained evidence/journal records survive per existing retention.
 - [ ] Orphaned branches from a dead operator's run are identifiable by trailer
       and disposable; another developer is never expected to resume them.
-- [ ] Migration tests seed every earlier schema version and preserve historical
+      **Deferred by operator choice (2026-12-16).** Cross-run orphan discovery and
+      disposal across *other* operators' dead runs is out of scope for the current
+      increment: `prune` disposes only this store's identified run branches, and
+      `branchRetentionReason` retains anything uncertain. See
+      `tasks/prd-feature-branch-hardening.md` US-013 for the per-run proof and
+      diagnostics that are implemented, and US-016 for this deferral record.
+- [x] Migration tests seed every earlier schema version and preserve historical
       rows byte-for-byte; the new column/table is additive (`ensureColumn`) or a
       guarded rebuild per the store's migration rules.
-- [ ] `npm run typecheck` and `git diff --check` clean; focused suite green.
+- [x] `npm run typecheck` and `git diff --check` clean; focused suite green.
 
 ## 5. Functional requirements
 
@@ -281,3 +287,93 @@ and no private branch or worktree leaks.
 - Whether to ever push wave branches (default no); if yes, the fuller identity
   scheme and remote cleanup responsibility.
 - Slug source: operator-provided feature name vs derived from the task/story.
+
+## 11. Acceptance evidence (2026-12-16, uncommitted)
+
+All US-001–US-004 criteria checked. Failing-first tests against real temporary
+Git repositories, no assertion weakened:
+
+- `test/run-branch.test.ts` — lib layer: whole-tree baseline (dirty + untracked
+  in, ignored out), trailers, three idempotent-recovery outcomes, no duplicate
+  commit, identity guard, disposal.
+- `test/run-branch-store.test.ts` — init model freeze, commit-on-acceptance,
+  tip as successor base, orphan disposal + absence audit, prune wiring, and the
+  seeded v19→v20 migration (rows byte-for-byte, settled `examined_revision`
+  immutable).
+- `test/run-branch-dispatch.test.ts` — tool-surface dispatch: tip revision
+  pinned, no `vm-applied.json` for the write successor.
+- `test/run-branch-parallel.test.ts` — disjoint parallel deltas commit in
+  sequence, overlapping dispatch refused, verdict stale on tip advance.
+- `test/run-branch-publish.test.ts` — fast-forward success with dirty-baseline
+  reconciliation, non-fast-forward park, unaccepted-candidate refusal,
+  tip-commit rollback.
+
+Focused gate: 117/117 passed across the branch, build-worktree,
+runtime-integration, runtime-candidate-integration, dispatch-workspace-preparation,
+runtime-settle, commands, recoverable-build-decisions and acpx-store-migration
+suites; `npm run typecheck` and `git diff --check` clean. Full isolated suite:
+889 Node tests, 887 passed, 0 failed, 2 opt-in skips, exit 0.
+
+One test repair inside this increment: the first full-suite run failed
+`test/support/vm/test_dispatch.py::test_cli_transcript_request_and_proposal_parity`
+(`AssertionError: 'request' not found in []`). Root cause: the test's `received`
+Event was set by the transcript listener's first published state — the empty
+initial state — and never cleared, so under load the latest state could still be
+empty when the second provider call asserted on it. The test now waits (bounded
+2 s) for a published state containing `request`, matching its own proposal-check
+idiom; the parity, redaction and leakage assertions are unchanged and no product
+code changed. Mutation proof: a 0.1 s per-frame delay in the listener reproduces
+the exact original failure on the old test and passes on the fixed one; the
+fixed test passes 15/15 under four-way CPU load; the full-suite rerun is clean.
+
+Open questions resolved:
+
+- Publish reconciliation: byte-identical dirty/untracked paths are staged
+  before `merge --ff-only`, so the adopted baseline becomes committed instead
+  of refusing; anything not contained in the tip parks.
+- Gate-invalidation storage: new additive `runtime_attempts.examined_revision`
+  column (schema v20), immutable after settlement; staleness compares the tip.
+- Pushing wave branches: never; publication to main is the only shared act.
+- Slug: derived from the story (`feature/<slug>-<run8>`), `hotfix/` kind
+  available; no operator-provided name parameter yet.
+
+Remaining before the default flips to `branch`:
+
+- The default stays `projection`; `branch` is opt-in per run until a live
+  authorized measurement proves the end-to-end VM path (provider credits need
+  explicit authorization; not run in this increment).
+- The `run_fa05bdf1` and Legal Assistant shapes are proven at store/lib level
+  with real Git fixtures, not yet replayed as live runs.
+
+### Hardening increment (2026-12-16, `tasks/prd-feature-branch-hardening.md`)
+
+An adversarial review of the implementation above rejected it (5 High, 9 Medium,
+2 Low). All sixteen hardening stories are implemented and checked in that PRD;
+the corrected claims in §4 and the deferral above belong to this increment.
+Per-story evidence: `agent-output/feature-branch-hardening/us-001.md` …
+`us-016.md`.
+
+Measured gates for the hardening increment (not the counts above):
+
+- Full isolated suite: **959 Node tests, 957 passed, 0 failed, 2 opt-in skips**,
+  100 suites, exit 0. The skips are the live credential probe
+  (`PI_RUN_LIVE_PREFLIGHT=1`) and real Herdr tab resources. The writable Python
+  tool regressions ran inside the suite (`runtime-v1 Python lifecycle`, all
+  cases passed).
+- Focused hardening gate: **86/86** across `test/run-branch*.test.ts` and
+  `test/runtime-settlement-immutability.test.ts`.
+- `npm run typecheck` and `git diff --check` clean.
+- Schema is **v24**: `branch_acceptances` (v22), `branch_rollbacks` (v23),
+  `branch_publications` (v24), additive with seeded migration tests for every
+  earlier version.
+- New end-to-end store regression `test/run-branch-end-to-end.test.ts`: dirty
+  baseline, two disjoint acceptances, failed test, fix round, fresh gates, park
+  on a switched-away checkout, publish, retry, ordinary source commit, prune —
+  real Git and real SQLite, worker execution simulated at the store boundary and
+  labelled as such.
+
+Not run in this increment: the VM gate (`scripts/test-vm.sh`), Bun package checks
+(Bun is not installed here), pack/publish dry-runs, the installation rehearsal,
+and any live provider or VM measurement (each needs explicit authorization).
+The default stays `projection`. No commit, push, merge or publication was
+performed.

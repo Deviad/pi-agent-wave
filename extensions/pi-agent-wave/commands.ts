@@ -88,6 +88,12 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		"agent | node | transport | policy | tier | model | attempt | status | current task | last activity",
 	];
 	const publication = state.status === 'terminal' && state.graph === 'build' ? store.buildPublication(runId) : null;
+	const gates = state.graph === 'build' ? store.gateStatus(runId) : null;
+	if (gates) {
+		const rendered = gates.gates.map(gate => `${gate.node}=${gate.state}${gate.examinedRevision ? `@${gate.examinedRevision.slice(0, 12)}` : '@missing'}`).join(' ');
+		const action = gates.blockers.length ? ` | next=fresh run required: ${gates.blockers.join('; ')}` : '';
+		lines.splice(1, 0, `gates tip=${gates.tip.slice(0, 12)} | ${rendered}${action}`);
+	}
 	if (publication) {
 		const retry = ['applied', 'no-changes'].includes(publication.state) ? '' : ` | retry op=integrate runId=${runId} operationId=${publication.operationId}`;
 		lines.splice(1, 0, `checkout publication=${publication.state}${retry}`);

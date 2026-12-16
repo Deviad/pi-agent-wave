@@ -145,6 +145,8 @@ export interface RunInitializationOptions {
 	readonly evidenceOnly?: boolean;
 	readonly workspaceRoot?: string;
 	readonly dispatchWorkspaceRoot?: string;
+	/** Frozen at init for repository builds (tasks/handoff-feature-branch-workspaces.md); absent means projection. */
+	readonly workspaceModel?: 'projection' | 'branch';
 	readonly inputs?: readonly RunInput[];
 	/** The session that owns this run's collection; absent when the caller has no session identity. */
 	readonly supervisorSessionId?: string;

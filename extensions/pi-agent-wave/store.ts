@@ -1,7 +1,8 @@
 import { Database } from "./sqlite.ts";
-import { freezeBuildTree, openBuildTree, removeBuildTree, type BuildTree } from "./lib/build-worktree.ts";
+import { acceptanceCommitReachable, commitBranchAcceptance, freezeBranchTree, freezeBuildTree, isBranchDescendant, openBuildTree, planBranchRollback, publicationProofValid, publishBranchTree, removeBuildTree, runBranchName, undoBranchAcceptance, type BranchRollbackPlan, type BuildTree, type PublishedBranchProof } from "./lib/build-worktree.ts";
 import { generationLease, reconcileGeneration, selectGeneration, type VmGeneration } from "./lib/vm-generation.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -17,7 +18,7 @@ import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { parseRunInputs } from "./lib/run-inputs.ts";
 import { RuntimeIntegration, type IntegrationStatus } from "./lib/runtime-integration.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
-import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
+import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeContent, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import type {
 	CollectionNotificationTarget,
 	CollectionState,
@@ -62,7 +63,7 @@ export const DEFAULT_DB_PATH = join(DEFAULT_GRAPH_HOME, "delegate-graph.db");
  * and `migrate()` refuses a build whose migrations stop short of it, so forgetting to bump it is a
  * loud failure instead of a store that silently reports an older version.
  */
-export const CURRENT_SCHEMA_VERSION = 19;
+export const CURRENT_SCHEMA_VERSION = 24;
 
 export interface StoreOptions {
 	dbPath?: string;
@@ -382,6 +383,47 @@ export class GraphStore {
 		this.migrate();
 		chmodSync(this.dbPath, 0o600);
 		if (existsSync(`${this.dbPath}.vm-link-pending`)) this.transaction(() => this.reconcileVmLink());
+		this.recoverBranchRollbacks();
+	}
+
+	/**
+	 * Finish only the rollback transitions that were already identified and whose placement is
+	 * undone. Anything else keeps its intent and its error: recovery never removes a commit whose
+	 * change is still present, and never touches unrelated work (US-009).
+	 */
+	private recoverBranchRollbacks(): void {
+		if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_rollbacks'").get()) return;
+		const pending = this.db.query<{ integration_id: string; run_id: string; candidate_id: string; attempt_key: string; commit_oid: string; parent_oid: string; manifest_reference: string }, []>(
+			"SELECT integration_id,run_id,candidate_id,attempt_key,commit_oid,parent_oid,manifest_reference FROM branch_rollbacks WHERE state='intent'").all();
+		for (const intent of pending) {
+			const journal = new RuntimeIntegration(this.dbPath);
+			let state: IntegrationStatus['state'] | null;
+			try { state = journal.get(intent.integration_id)?.state ?? null; } finally { journal.close(); }
+			if (state !== 'rolled_back') continue;
+			const tree = this.buildTree(intent.run_id);
+			if (!tree || tree.branch === undefined) continue;
+			try {
+				const manifest = parseRuntimeStagingManifest(JSON.parse(new RuntimeContentStore(this.dbPath).read(parseRuntimeContent(JSON.parse(intent.manifest_reference)), 16 * 1024 * 1024).toString('utf8')));
+				undoBranchAcceptance(tree, intent.run_id, intent.candidate_id, intent.attempt_key, manifest.changes, { commit: intent.commit_oid, parent: intent.parent_oid });
+				this.completeRollbackIntent(intent.integration_id);
+			} catch (error) {
+				this.parkRollbackIntent(intent.integration_id, error instanceof Error ? error.message : String(error));
+			}
+		}
+	}
+
+	private recordRollbackIntent(integrationId: string, runId: string, candidateId: string, attemptKey: string, plan: BranchRollbackPlan, manifestReference: RuntimeContent): void {
+		this.db.query(`INSERT INTO branch_rollbacks(integration_id,run_id,candidate_id,attempt_key,commit_oid,parent_oid,manifest_reference,state,error,created_at) VALUES (?,?,?,?,?,?,?,'intent',NULL,?)
+			ON CONFLICT(integration_id) DO UPDATE SET commit_oid=excluded.commit_oid, parent_oid=excluded.parent_oid, manifest_reference=excluded.manifest_reference, state='intent', error=NULL`)
+			.run(integrationId, runId, candidateId, attemptKey, plan.commit, plan.parent, JSON.stringify(manifestReference), this.iso());
+	}
+
+	private completeRollbackIntent(integrationId: string): void {
+		this.db.query("UPDATE branch_rollbacks SET state='done', error=NULL WHERE integration_id=?").run(integrationId);
+	}
+
+	private parkRollbackIntent(integrationId: string, error: string): void {
+		this.db.query("UPDATE branch_rollbacks SET error=? WHERE integration_id=?").run(error, integrationId);
 	}
 
 	private reconcileVmLink(): void {
@@ -492,6 +534,11 @@ export class GraphStore {
 		this.migrateToV17();
 		this.migrateToV18();
 		this.migrateToV19();
+		this.migrateToV20();
+		this.migrateToV21();
+		this.migrateToV22();
+		this.migrateToV23();
+		this.migrateToV24();
 		if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) {
 			throw new Error(`store migrated to schema v${this.schemaVersion()}, but this build expects v${CURRENT_SCHEMA_VERSION}`);
 		}
@@ -1036,6 +1083,133 @@ export class GraphStore {
 	 * v19 queues supervisor briefs per operation and records the brief sequence each attempt's task
 	 * carried. Additive: existing attempts read zero, meaning their task carried no briefs.
 	 */
+	private migrateToV20(): void {
+		if (this.schemaVersion() >= 20) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 20) return;
+			// The branch tip a dispatched attempt examines; write-once until settlement, then immutable with it.
+			this.ensureColumn("runtime_attempts", "examined_revision", "TEXT");
+			this.db.exec(`
+				DROP TRIGGER IF EXISTS runtime_attempts_settlement_immutable;
+				CREATE TRIGGER runtime_attempts_settlement_immutable
+				BEFORE UPDATE OF outcome_json,candidate_json,candidate_id,finished_at,examined_revision ON runtime_attempts WHEN OLD.outcome_json IS NOT NULL
+				BEGIN SELECT RAISE(ABORT, 'runtime settlement is immutable'); END;
+				INSERT OR REPLACE INTO schema_version(version) VALUES (20);`);
+		});
+	}
+
+	/**
+	 * v22 binds an accepted branch candidate to the private commit that proves it. Additive: a
+	 * historical acceptance has no row, so it authorizes nothing until integration proves it again.
+	 */
+	private migrateToV22(): void {
+		if (this.schemaVersion() >= 22) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 22) return;
+			this.db.exec(`
+				CREATE TABLE IF NOT EXISTS branch_acceptances (
+					integration_id TEXT PRIMARY KEY,
+					run_id TEXT NOT NULL,
+					candidate_id TEXT NOT NULL,
+					attempt_key TEXT NOT NULL,
+					commit_oid TEXT NOT NULL,
+					manifest_sha256 TEXT NOT NULL,
+					created_at TEXT NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS branch_acceptances_run ON branch_acceptances(run_id);
+				INSERT OR REPLACE INTO schema_version(version) VALUES (22);`);
+		});
+	}
+
+	/**
+	 * v23 persists a branch rollback intent across the Git/SQLite boundary: the identified ref
+	 * transition survives an interruption between undoing the placement and moving the ref, so a
+	 * reopen finishes exactly that transition instead of guessing (US-009). Additive; no row is rewritten.
+	 */
+	/**
+	 * v24 binds a branch publication to the ref, tip and branch it actually fast-forwarded, so an
+	 * applied status survives the operator moving on and prune can tell proven work from uncertain
+	 * work (US-012). Additive: a historical run claims no proof and keeps its existing behavior.
+	 */
+	private migrateToV24(): void {
+		if (this.schemaVersion() >= 24) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 24) return;
+			this.db.exec(`
+				CREATE TABLE IF NOT EXISTS branch_publications (
+					run_id TEXT PRIMARY KEY,
+					source_ref TEXT NOT NULL,
+					tip TEXT NOT NULL,
+					branch TEXT NOT NULL,
+					total INTEGER NOT NULL,
+					published_at TEXT NOT NULL
+				);
+				INSERT OR REPLACE INTO schema_version(version) VALUES (24);`);
+		});
+	}
+
+	/** The recorded publication identity, or null when this run never published (or predates v24). */
+	private publicationProof(runId: string): PublishedBranchProof | null {
+		if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_publications'").get()) return null;
+		const row = this.db.query<{ source_ref: string; tip: string; branch: string }, [string]>("SELECT source_ref,tip,branch FROM branch_publications WHERE run_id=?").get(runId);
+		return row ? { sourceRef: row.source_ref, tip: row.tip, branch: row.branch } : null;
+	}
+
+	private recordPublicationProof(runId: string, tree: BuildTree, tip: string, total: number): void {
+		if (tree.branch === undefined || tree.sourceRef === undefined) return;
+		this.db.query("INSERT OR REPLACE INTO branch_publications(run_id,source_ref,tip,branch,total,published_at) VALUES (?,?,?,?,?,?)")
+			.run(runId, tree.sourceRef, tip, tree.branch, total, this.iso());
+	}
+
+	/** Effective accepted, applied, change-bearing candidates of this run: the authority to publish. */
+	private acceptedCandidateTotal(runId: string): number {
+		return this.db.query<{ total: number }, [string]>(`SELECT count(*) AS total FROM runtime_attempts a
+			JOIN runtime_decisions d ON d.attempt_key=a.attempt_key
+			JOIN runtime_integrations i ON i.id=d.integration_id AND i.state='applied'
+			WHERE a.run_id=? AND d.decision='accepted' AND a.superseded_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)`).get(runId)!.total;
+	}
+
+	private migrateToV23(): void {
+		if (this.schemaVersion() >= 23) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 23) return;
+			this.db.exec(`
+				CREATE TABLE IF NOT EXISTS branch_rollbacks (
+					integration_id TEXT PRIMARY KEY,
+					run_id TEXT NOT NULL,
+					candidate_id TEXT NOT NULL,
+					attempt_key TEXT NOT NULL,
+					commit_oid TEXT NOT NULL,
+					parent_oid TEXT NOT NULL,
+					manifest_reference TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('intent','done')),
+					error TEXT,
+					created_at TEXT NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS branch_rollbacks_run ON branch_rollbacks(run_id);
+				INSERT OR REPLACE INTO schema_version(version) VALUES (23);`);
+		});
+	}
+
+	/**
+	 * v21 freezes the stored observation with the rest of the settlement. v20's trigger omitted
+	 * observation_json, so a settled attempt's observation could still be rewritten; installations
+	 * that already ran v20 are repaired here rather than by editing a migration that will not rerun.
+	 */
+	private migrateToV21(): void {
+		if (this.schemaVersion() >= 21) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 21) return;
+			this.db.exec(`
+				DROP TRIGGER IF EXISTS runtime_attempts_settlement_immutable;
+				CREATE TRIGGER runtime_attempts_settlement_immutable
+				BEFORE UPDATE OF outcome_json,candidate_json,candidate_id,observation_json,finished_at,examined_revision ON runtime_attempts WHEN OLD.outcome_json IS NOT NULL
+				BEGIN SELECT RAISE(ABORT, 'runtime settlement is immutable'); END;
+				INSERT OR REPLACE INTO schema_version(version) VALUES (21);`);
+		});
+	}
+
 	private migrateToV19(): void {
 		if (this.schemaVersion() >= 19) return;
 		this.transaction(() => {
@@ -1297,7 +1471,13 @@ export class GraphStore {
 			this.reconcileVmLink();
 			const generation = selectGeneration(this.dbPath, runId, root || graph === "operations" ? null : dispatchRoot);
 			const repository = graph === 'build' && !review && !root ? dispatchRoot : null;
-			const workspace = repository ? { buildTree: existsSync(join(repository, '.git')) ? freezeBuildTree(this.dbPath, runId, repository) : null } : {};
+			// The workspace model is frozen per run at init (US-004): branch-model runs
+			// commit the operator's whole working state as the baseline; projection runs
+			// keep the detached worktree and journal projection.
+			const workspaceModel = options.workspaceModel ?? 'projection';
+			if (options.workspaceModel !== undefined && !repository) throw new Error('workspaceModel applies to repository build runs only');
+			if (workspaceModel === 'branch' && repository && !existsSync(join(repository, '.git'))) throw new Error('branch workspace model requires a Git root');
+			const workspace = repository ? { workspaceModel, buildTree: existsSync(join(repository, '.git')) ? (workspaceModel === 'branch' ? freezeBranchTree(this.dbPath, runId, repository, runBranchName(runId, story)) : freezeBuildTree(this.dbPath, runId, repository)) : null } : {};
 			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace };
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
@@ -1343,6 +1523,11 @@ export class GraphStore {
 		return openBuildTree(tree);
 	}
 
+	/** The workspace model frozen at init; branch runs commit acceptances, so they never project. */
+	workspaceModel(runId: string): 'projection' | 'branch' {
+		return this.buildTree(runId)?.branch !== undefined ? 'branch' : 'projection';
+	}
+
 	private unboundBuild(runId: string): boolean {
 		return Boolean(this.db.query("SELECT 1 FROM graphs WHERE run_id=? AND json_type(definition_json,'$.buildTree')='null'").get(runId));
 	}
@@ -1351,11 +1536,28 @@ export class GraphStore {
 		if (this.getState(runId).status !== 'terminal') return null;
 		const tree = this.buildTree(runId);
 		if (!tree) return null;
-		const audit = this.db.query<{ id: string }, [string]>(`SELECT o.id FROM operations o JOIN runtime_attempts a ON a.operation_id=o.id
+		const audit = this.db.query<{ id: string; examined_revision: string | null }, [string]>(`SELECT o.id, a.examined_revision FROM operations o JOIN runtime_attempts a ON a.operation_id=o.id
 			JOIN runtime_decisions d ON d.attempt_key=a.attempt_key AND d.candidate_id=a.candidate_id
 			WHERE o.run_id=? AND o.node='audit' AND a.superseded_at IS NULL AND d.decision='accepted' AND d.verdict='PASS'
 			AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)`).get(runId);
 		if (!audit) return null;
+		if (tree.branch !== undefined) {
+			// An already-proven publication stays applied after R moves on (US-012). The proof is
+			// re-derived from Git on every read, so a replaced ref or rewritten commit revokes it.
+			const proof = this.publicationProof(runId);
+			if (proof && publicationProofValid(tree, proof)) return { operationId: audit.id, total: this.acceptedCandidateTotal(runId), state: "applied" };
+			// Every required gate must cover the published revision, not just the audit (US-010).
+			const gates = this.gateStatus(runId);
+			if (gates && gates.blockers.length) return null;
+			// A branch acceptance after the audit moved the tip: the PASS no longer covers the published state.
+			const tip = execFileSync("git", ["-C", tree.path, "rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", timeout: 10_000 }).trim();
+			if (audit.examined_revision !== tip) return null;
+			const total = this.acceptedCandidateTotal(runId);
+			// The frozen source ref decides publication, never the currently checked-out branch (US-003).
+			// A historical definition without it cannot claim an applied publication.
+			const published = tree.sourceRef !== undefined && execFileSync("git", ["-C", tree.source, "rev-parse", "--verify", tree.sourceRef], { encoding: "utf8", timeout: 10_000 }).trim() === tip;
+			return { operationId: audit.id, total, state: published ? "applied" : total ? "pending" : "no-changes" };
+		}
 		const { total } = this.db.query<{ total: number }, [string]>(`SELECT count(*) AS total FROM runtime_attempts a
 			JOIN runtime_decisions d ON d.attempt_key=a.attempt_key WHERE a.run_id=? AND d.decision='accepted'
 			AND d.integration_id IS NOT NULL AND a.superseded_at IS NULL`).get(runId)!;
@@ -1367,9 +1569,42 @@ export class GraphStore {
 		const tree = this.buildTree(runId);
 		if (!tree) return null;
 		const publication = this.buildPublication(runId);
-		if (!publication) throw new Error('publication requires terminal audit PASS');
+		if (!publication) {
+			const gates = this.gateStatus(runId);
+			if (gates?.blockers.length) throw new Error(`publication blocked: ${gates.blockers.join('; ')}; a fresh run is required to rerun the gates on the current tip`);
+			throw new Error('publication requires terminal audit PASS');
+		}
 		if (!publication.total) { removeBuildTree(tree); return publication; }
 		if (realpathSync(tree.source) !== tree.source) throw new Error('build source identity changed');
+		if (tree.branch !== undefined) {
+			// A proven publication is already applied: repeating it is a Git-derived no-op, never a
+			// second move, rewind or merge of the operator's checkout (US-012).
+			const existing = this.publicationProof(runId);
+			if (existing && publicationProofValid(tree, existing)) return { id: `publication:${runId}`, state: 'applied' as const, direction: 'apply' as const, error: null, overrideReason: null };
+			// Branch publication fast-forwards the operator's checkout; the worktree and branch survive
+			// until prune so a repeated publication is a git-derived no-op, never a second move.
+			// Effective authority: accepted, applied (never rolled back), change-bearing candidates of this
+			// run, each with the attempt that produced it. A no-change or rolled-back candidate authorizes nothing.
+			const accepted = this.db.query<{ candidate_id: string; attempt_key: string; integration_id: string }, [string]>(`SELECT a.candidate_id, a.attempt_key, i.id AS integration_id FROM runtime_attempts a
+				JOIN runtime_decisions d ON d.attempt_key=a.attempt_key
+				JOIN runtime_integrations i ON i.id=d.integration_id AND i.state='applied'
+				WHERE a.run_id=? AND d.decision='accepted' AND a.superseded_at IS NULL
+				AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)`).all(runId)
+				.map(row => ({ candidateId: row.candidate_id, attemptKey: row.attempt_key, integrationId: row.integration_id }));
+			// Publication rechecks the proof it was authorized by: a decision recorded before the binding
+			// existed, or whose commit left the branch, cannot fast-forward the operator's checkout (US-008).
+			for (const candidate of accepted) {
+				const proof = this.db.query<{ candidate_id: string; attempt_key: string; commit_oid: string }, [string]>("SELECT candidate_id,attempt_key,commit_oid FROM branch_acceptances WHERE integration_id=?").get(candidate.integrationId);
+				if (!proof || proof.candidate_id !== candidate.candidateId || proof.attempt_key !== candidate.attemptKey || !acceptanceCommitReachable(tree, proof.commit_oid)) {
+					return { id: `publication:${runId}`, state: 'needs_reconciliation' as const, direction: null, error: `accepted candidate ${candidate.candidateId} has no reachable acceptance commit proof; retry op=integrate`, overrideReason: null };
+				}
+			}
+			const result = publishBranchTree(tree, runId, accepted);
+			if (result.state === 'published') this.recordPublicationProof(runId, tree, result.tip, publication.total);
+			return result.state === 'published'
+				? { id: `publication:${runId}`, state: 'applied' as const, direction: 'apply' as const, error: null, overrideReason: null }
+				: { id: `publication:${runId}`, state: 'needs_reconciliation' as const, direction: null, error: result.reason, overrideReason: null };
+		}
 		const journal = new RuntimeIntegration(this.dbPath);
 		try {
 			const result = journal.publishAccepted(runId, tree.path, tree.source, tree.revision, publication.total);
@@ -1835,6 +2070,12 @@ export class GraphStore {
 			if (operation.status !== "pending") throw new Error("runtime operation must be pending");
 			const now = this.iso();
 			this.db.query("INSERT INTO runtime_attempts(attempt_key,run_id,operation_id,identity_json,started_at,agent_id,briefs_through_seq) VALUES (?,?,?,?,?,?,?)").run(identity.attemptKey, run.id, operation.id, identityJson, now, input.agentId ?? null, input.briefsThroughSeq ?? 0);
+			const examinedTree = this.buildTree(run.id);
+			if (examinedTree?.branch !== undefined) {
+				// The worker examines the branch tip at registration; record it once so verdict staleness is decidable (US-002).
+				const tip = execFileSync("git", ["-C", examinedTree.path, "rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", timeout: 10_000 }).trim();
+				this.db.query("UPDATE runtime_attempts SET examined_revision=? WHERE attempt_key=?").run(tip, identity.attemptKey);
+			}
 			this.db.query("UPDATE operations SET status='running',started_at=?,selected_model=?,agent_id=COALESCE(?,agent_id) WHERE id=?").run(now, identity.selectedModel, input.agentId ?? null, operation.id);
 			if (input.agentId !== undefined) this.db.query("UPDATE agents SET status='running',policy_digest=?,selected_model=?,model_attempt=?,last_activity_at=? WHERE id=?").run(policy.digest, identity.selectedModel, identity.modelAttempt, now, input.agentId);
 			this.event({ runId: run.id, operationId: operation.id, type: "runtime_attempt_registered", payload: { attemptKey: identity.attemptKey } });
@@ -1898,6 +2139,65 @@ export class GraphStore {
 	}
 
 	/** Only a rollback may touch a superseded attempt's integration: the historical recovery route after replacement. */
+	/** Records the branch tip a dispatched attempt examines; write-once until settlement (branch-model runs). */
+	recordExaminedRevision(attemptKey: string, revision: string): void {
+		this.transaction(() => {
+			const row = this.db.query<{ run_id: string; outcome_json: string | null; examined_revision: string | null }, [string]>("SELECT run_id,outcome_json,examined_revision FROM runtime_attempts WHERE attempt_key=?").get(attemptKey);
+			if (!row) throw new Error("runtime attempt not registered");
+			if (this.buildTree(row.run_id)?.branch === undefined) throw new Error("examined revision applies to branch-model runs only");
+			if (row.outcome_json !== null) throw new Error("runtime attempt already settled");
+			if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error("examined revision must be a full commit hash");
+			if (row.examined_revision !== null && row.examined_revision !== revision) throw new Error("examined revision already recorded");
+			this.db.query("UPDATE runtime_attempts SET examined_revision=? WHERE attempt_key=?").run(revision, attemptKey);
+		});
+	}
+
+	/**
+	 * The build gates that must cover the published revision, each bound to the revision its own
+	 * worker examined. The latest effective accepted decision on the graph path wins, so a
+	 * superseded verdict stays readable history without vetoing a fresh passing chain (US-010).
+	 */
+	gateStatus(runId: string): { tip: string; gates: { node: string; attemptKey: string | null; examinedRevision: string | null; verdict: string | null; state: 'fresh' | 'stale' | 'missing' }[]; blockers: string[] } | null {
+		const tree = this.buildTree(runId);
+		if (!tree || tree.branch === undefined) return null;
+		const tip = execFileSync("git", ["-C", tree.path, "rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", timeout: 10_000 }).trim();
+		const gates = (["review", "test", "audit"] as const).map(node => {
+			const row = this.db.query<{ attempt_key: string; examined_revision: string | null; verdict: string | null }, [string, string]>(`SELECT a.attempt_key, a.examined_revision, d.verdict
+				FROM runtime_attempts a JOIN operations o ON o.id=a.operation_id
+				JOIN runtime_decisions d ON d.attempt_key=a.attempt_key AND d.candidate_id=a.candidate_id
+				WHERE a.run_id=? AND o.node=? AND a.superseded_at IS NULL AND d.decision='accepted' AND d.verdict IS NOT NULL
+				AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)
+				ORDER BY o.round DESC, o.fix_iteration DESC, a.started_at DESC LIMIT 1`).get(runId, node);
+			const examinedRevision = row?.examined_revision ?? null;
+			const state = !row || examinedRevision === null ? 'missing' as const : examinedRevision === tip ? 'fresh' as const : 'stale' as const;
+			return { node, attemptKey: row?.attempt_key ?? null, examinedRevision, verdict: row?.verdict ?? null, state };
+		});
+		const blockers = gates.filter(gate => gate.state !== 'fresh').map(gate => gate.state === 'missing'
+			? `${gate.node} gate has ${gate.attemptKey ? 'no recorded examined revision' : 'no accepted verdict'}`
+			: `${gate.node} gate examined ${gate.examinedRevision!.slice(0, 12)} but the tip is ${tip.slice(0, 12)}`);
+		return { tip, gates, blockers };
+	}
+
+	/** Accepted gate verdicts the branch tip has moved past; each needs a fresh gate before publication (US-002). */
+	staleVerdicts(runId: string): { attemptKey: string; node: string; examinedRevision: string }[] {
+		const tree = this.buildTree(runId);
+		if (!tree || tree.branch === undefined) return [];
+		const tip = execFileSync("git", ["-C", tree.path, "rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", timeout: 10_000 }).trim();
+		return this.db.query<{ attemptKey: string; node: string; examinedRevision: string }, [string, string]>(`SELECT a.attempt_key AS attemptKey, o.node AS node, a.examined_revision AS examinedRevision
+			FROM runtime_decisions d JOIN runtime_attempts a ON a.attempt_key=d.attempt_key JOIN operations o ON o.id=a.operation_id
+			WHERE a.run_id=? AND d.decision='accepted' AND d.verdict IS NOT NULL AND a.superseded_at IS NULL
+			AND a.examined_revision IS NOT NULL AND a.examined_revision != ? AND o.node IN ('review','test','audit','source_search')`).all(runId, tip);
+	}
+
+	/** Owned paths of a proposed write overlapping another running writer in the same run; the supervisor serializes those (US-002). */
+	parallelWriteOverlap(runId: string, operationId: string, ownedPaths: readonly string[]): string[] {
+		const rows = this.db.query<{ owned_paths_json: string }, [string, string]>(`SELECT o.owned_paths_json FROM operations o JOIN runtime_attempts a ON a.operation_id=o.id
+			WHERE o.run_id=? AND o.id!=? AND o.node='implement' AND o.status='running' AND a.superseded_at IS NULL AND a.finished_at IS NULL`).all(runId, operationId);
+		const other = rows.flatMap(row => JSON.parse(row.owned_paths_json) as string[]);
+		const norm = (path: string) => path.replace(/\/+$/, "");
+		return ownedPaths.map(norm).filter(path => other.some(item => { const owned = norm(item); return owned === path || owned.startsWith(`${path}/`) || path.startsWith(`${owned}/`); }));
+	}
+
 	private prepareIntegration(attemptKey: string, manifestReference: RuntimeContent, historicalRollback: boolean, overrideReason?: string): IntegrationStatus {
 		const attempt = this.runtimeAttempt(attemptKey);
 		if (attempt.supersededAt && !historicalRollback) throw new Error("integration refused: the attempt was superseded by a replacement; only rollback remains available");
@@ -1924,14 +2224,15 @@ export class GraphStore {
 		if (manifest.attemptKey !== attemptKey || manifest.baseRevision !== candidate.baseRevision || manifest.readOnly) throw new Error("staging manifest conflicts with candidate identity");
 		if (this.unboundBuild(attempt.runId)) throw new Error('no pinned Git root for build');
 		const tree = this.buildTree(attempt.runId);
-		if (tree && (!manifest.vmRepository || manifest.workspace !== tree.path || manifest.baseRevision !== tree.revision || openBuildTree(tree) !== tree.path)) throw new Error('build staging binding changed');
+		const baseBinding = tree && (tree.branch === undefined ? manifest.baseRevision === tree.revision : isBranchDescendant(tree, manifest.baseRevision));
+		if (tree && (!manifest.vmRepository || manifest.workspace !== tree.path || !baseBinding || openBuildTree(tree) !== tree.path)) throw new Error('build staging binding changed');
 		if (realpathSync(manifest.workspace) !== manifest.workspace) throw new Error("staging workspace identity changed");
 		for (const change of manifest.changes) {
 			if (change.after && !candidate.artifacts.some((item) => canonical(item) === canonical(change.after))) throw new Error("candidate does not retain staged file");
 		}
 		const journal = new RuntimeIntegration(this.dbPath);
 		try {
-			return journal.prepare({ vmRepository: manifest.vmRepository, workspace: manifest.workspace, baseRevision: manifest.baseRevision, candidateId: attempt.candidateId, ownedPaths: manifest.ownedPaths, changes: manifest.changes, gitChecks: candidate.kind === "coding" && this.getRun(attempt.runId).workspace_root === null, overrideReason: override ?? null }, () => {
+			return journal.prepare({ vmRepository: manifest.vmRepository, workspace: manifest.workspace, baseRevision: manifest.baseRevision, candidateId: attempt.candidateId, ownedPaths: manifest.ownedPaths, changes: manifest.changes, gitChecks: candidate.kind === "coding" && this.getRun(attempt.runId).workspace_root === null, branchModel: tree?.branch !== undefined ? true : undefined, overrideReason: override ?? null }, () => {
 				const run = this.getRun(attempt.runId);
 				const operation = this.getOperation(attempt.operationId);
 				// Rollback restores the workspace and writes no candidate into it: like undo, it stays available
@@ -1966,7 +2267,24 @@ export class GraphStore {
 			const found = journal.forCandidate(staging.workspace, attempt.candidateId);
 			if (!found || found.state !== "applied") return null;
 			for (const reference of candidateContents(candidate)) content.verify(reference);
-			const status = journal.undo(found.id);
+			const tree = this.buildTree(attempt.runId);
+			// The impossible rollback is refused here, before the journal or the checkout moves: an
+			// earlier acceptance is still covered by a later one (US-009).
+			const plan = tree?.branch !== undefined
+				? planBranchRollback(tree, attempt.runId, attempt.candidateId, attemptKey, staging.changes)
+				: null;
+			if (plan) this.recordRollbackIntent(found.id, attempt.runId, attempt.candidateId, attemptKey, plan, manifestReference);
+			let status: IntegrationStatus;
+			try {
+				status = journal.undo(found.id);
+			} catch (error) {
+				if (plan) this.parkRollbackIntent(found.id, error instanceof Error ? error.message : String(error));
+				throw error;
+			}
+			if (tree?.branch !== undefined && attempt.candidateId) {
+				undoBranchAcceptance(tree, attempt.runId, attempt.candidateId, attemptKey, staging.changes, plan ?? undefined);
+				if (plan) this.completeRollbackIntent(found.id);
+			}
 			this.transaction(() => this.event({ runId: attempt.runId, type: "integration_undone", operationId: attempt.operationId, payload: { integrationId: found.id, attemptKey, state: status.state } }));
 			return status;
 		} finally { journal.close(); }
@@ -1980,8 +2298,41 @@ export class GraphStore {
 		}
 		const prepared = this.prepareIntegration(attemptKey, manifest, direction === "rollback", overrideReason);
 		const journal = new RuntimeIntegration(this.dbPath);
-		try { return direction === "apply" ? journal.apply(prepared.id) : journal.rollback(prepared.id); }
+		try {
+			const status = direction === "apply" ? journal.apply(prepared.id) : journal.rollback(prepared.id);
+			if (direction === "apply" && status.state === "applied") {
+				const attempt = this.runtimeAttempt(attemptKey);
+				const tree = this.buildTree(attempt.runId);
+				if (tree?.branch !== undefined) {
+					if (!attempt.candidateId) throw new Error('acceptance commit requires a settled candidate');
+					// The commit carries exactly the applied manifest's approved outputs, never whatever else
+					// the worktree happens to hold (US-007).
+					const applied = parseRuntimeStagingManifest(JSON.parse(new RuntimeContentStore(this.dbPath).read(manifest, 16 * 1024 * 1024).toString('utf8')));
+					const commit = commitBranchAcceptance(tree, attempt.runId, attempt.candidateId, attemptKey, applied.changes);
+					// The decision is authorized by this binding, never by the journal row alone: a commit
+					// that failed leaves the placement applied and the acceptance unproved (US-008).
+					this.db.query(`INSERT INTO branch_acceptances(integration_id,run_id,candidate_id,attempt_key,commit_oid,manifest_sha256,created_at) VALUES (?,?,?,?,?,?,?)
+						ON CONFLICT(integration_id) DO UPDATE SET commit_oid=excluded.commit_oid, manifest_sha256=excluded.manifest_sha256`)
+						.run(status.id, attempt.runId, attempt.candidateId, attemptKey, commit, manifest.sha256, this.iso());
+				}
+			}
+			return status;
+		}
 		finally { journal.close(); }
+	}
+
+	/**
+	 * A branch acceptance is authorized only by a recorded commit proof that still sits on the run
+	 * branch. An applied journal row alone proves placement, never the accepted delta (US-008).
+	 */
+	private assertBranchAcceptanceProof(runId: string, candidateId: string, attemptKey: string, integrationId: string): void {
+		const tree = this.buildTree(runId);
+		if (tree?.branch === undefined) return;
+		const proof = this.db.query<{ candidate_id: string; attempt_key: string; commit_oid: string }, [string]>(
+			"SELECT candidate_id,attempt_key,commit_oid FROM branch_acceptances WHERE integration_id=?",
+		).get(integrationId);
+		if (!proof || proof.candidate_id !== candidateId || proof.attempt_key !== attemptKey) throw new Error("branch acceptance requires a recorded acceptance commit proof; retry op=integrate for this candidate");
+		if (!acceptanceCommitReachable(tree, proof.commit_oid)) throw new Error(`acceptance commit proof ${proof.commit_oid} is no longer on the run branch; retry op=integrate for this candidate`);
 	}
 
 	/** An integration that has touched or reserved the workspace for this candidate and has not been rolled back. */
@@ -2049,6 +2400,7 @@ export class GraphStore {
 				if (manifest.changes.length) {
 					const status = this.integrationStatusFor(manifest.workspace, attempt.candidateId);
 					if (!status || status.state !== "applied") throw new Error(`${attempt.candidate.kind} acceptance requires an applied integration (${status?.state ?? "not prepared"})`);
+					this.assertBranchAcceptanceProof(attempt.runId, attempt.candidateId, input.attemptKey, status.id);
 					integrationId = status.id;
 				}
 			}
@@ -2723,13 +3075,27 @@ export class GraphStore {
 		const rows = this.db
 			.query<{ id: string }, [string]>("SELECT id FROM runs WHERE status IN ('terminal','blocked','cancelled') AND updated_at < ?")
 			.all(cutoff).filter(({ id }) => {
+				try {
 				if (!this.db.query('SELECT 1 FROM graphs WHERE run_id=?').get(id)) return true;
 				const tree = this.buildTree(id);
 				if (!tree) return true;
 				const publication = this.buildPublication(id);
 				if (publication && !['applied', 'no-changes'].includes(publication.state)) return false;
+				if (tree.branch !== undefined) {
+					if (this.branchRetentionReason(id, tree, publication) !== null) return false;
+					const proof = this.publicationProof(id);
+					let tip: string;
+					try {
+						tip = proof?.tip ?? execFileSync('git', ['-C', tree.source, 'rev-parse', '--verify', `refs/heads/${tree.branch}`], { encoding: 'utf8', timeout: 10_000 }).trim();
+					} catch { return false; }
+					removeBuildTree(tree);
+					// Compare-and-delete: a moved or absent ref is left alone, never another branch.
+					try { execFileSync('git', ['-C', tree.source, 'update-ref', '-d', `refs/heads/${tree.branch}`, tip], { encoding: 'utf8', timeout: 10_000 }); } catch { /* ref moved or gone */ }
+					return true;
+				}
 				removeBuildTree(tree);
 				return true;
+				} catch { return false; /* an unreadable repository or worktree is uncertain: retain it */ }
 			});
 		const runDirectories = new Set<string>();
 		for (const row of rows) {
@@ -2759,6 +3125,54 @@ export class GraphStore {
 			}
 		}
 		return rows.length;
+	}
+
+	/**
+	 * Why this branch run must survive prune, or null when it is safely reclaimable. Unpublished
+	 * accepted work, an applied claim whose proof no longer verifies, and an unreadable or moved
+	 * branch ref are all retained with a run-specific reason (US-012, US-013).
+	 */
+	private branchRetentionReason(runId: string, tree: BuildTree, publication: ReturnType<GraphStore['buildPublication']>): string | null {
+		const proof = this.publicationProof(runId);
+		if (proof) {
+			let tipNow: string;
+			try { tipNow = execFileSync('git', ['-C', tree.source, 'rev-parse', '--verify', `refs/heads/${tree.branch}`], { encoding: 'utf8', timeout: 10_000 }).trim(); }
+			catch { return `run branch ${tree.branch} is missing or unreadable`; }
+			if (tipNow !== proof.tip) return `run branch ${tree.branch} moved past its published tip`;
+			if (!publicationProofValid(tree, proof)) return `the published tip is no longer contained in ${tree.sourceRef ?? 'the source'}`;
+			return null;
+		}
+		if (publication?.state !== 'no-changes' && this.acceptedCandidateTotal(runId) > 0) return 'accepted work has not been published';
+		if (publication?.state === 'applied') return `the applied publication claim has no proof that verifies against ${tree.sourceRef ?? 'the source'}`;
+		try { execFileSync('git', ['-C', tree.source, 'rev-parse', '--verify', `refs/heads/${tree.branch}`], { encoding: 'utf8', timeout: 10_000 }); }
+		catch { return `run branch ${tree.branch} is missing or unreadable`; }
+		return null;
+	}
+
+	/** Read-only retention report for the runs prune would consider: no mutation, no deletion. */
+	pruneRetentionDiagnostics(days: number): { runId: string; reason: string }[] {
+		if (!Number.isFinite(days) || days < 0) throw new Error("days must be non-negative");
+		const cutoff = new Date(this.now().getTime() - days * 86_400_000).toISOString();
+		const out: { runId: string; reason: string }[] = [];
+		for (const { id } of this.db.query<{ id: string }, [string]>("SELECT id FROM runs WHERE status IN ('terminal','blocked','cancelled') AND updated_at < ?").all(cutoff)) {
+			if (!this.db.query('SELECT 1 FROM graphs WHERE run_id=?').get(id)) continue;
+			let reason: string | null;
+			let branch: string | undefined;
+			try {
+				const tree = this.buildTree(id);
+				if (!tree || tree.branch === undefined) continue;
+				branch = tree.branch;
+				// A broken worktree HEAD must not hide the branch-specific reason: the proof is checked
+				// against the operator repository, which is still readable.
+				let publication: ReturnType<GraphStore['buildPublication']>;
+				try { publication = this.buildPublication(id); } catch { publication = null; }
+				reason = this.branchRetentionReason(id, tree, publication);
+			} catch (error) {
+				reason = `${branch ? `run branch ${branch}: ` : ''}repository or worktree is unreadable: ${error instanceof Error ? error.message : String(error)}`;
+			}
+			if (reason) out.push({ runId: id, reason });
+		}
+		return out;
 	}
 
 	close(): void {

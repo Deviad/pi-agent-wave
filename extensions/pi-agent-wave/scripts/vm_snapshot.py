@@ -117,14 +117,24 @@ def linked_build(repo: Path) -> bool:
 
 
 def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: list[str] | None = None,
-             applied: list[dict[str, str]] | None = None, protected: list[str] | None = None) -> dict[str, str]:
+             applied: list[dict[str, str]] | None = None, protected: list[str] | None = None,
+             allow_ancestor: bool = False) -> dict[str, str]:
     metadata = repo / '.git'
     if metadata.is_symlink() or not (metadata.is_dir() or linked_build(repo)) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', revision):
         raise ValueError('expected a local repository and full revision')
 
     def check_head() -> None:
-        if git(repo, 65, 'rev-parse', '--verify', 'HEAD^{commit}').strip() != revision.encode():
-            raise ValueError('snapshot revision changed')
+        head = git(repo, 65, 'rev-parse', '--verify', 'HEAD^{commit}').strip()
+        if head == revision.encode():
+            return
+        # Branch-model parallel writers examine an earlier tip; the moved tip must descend from it.
+        if allow_ancestor:
+            try:
+                git(repo, 65, 'merge-base', '--is-ancestor', revision, head.decode('ascii'))
+                return
+            except ValueError:
+                pass
+        raise ValueError('snapshot revision changed')
 
     check_head()
     listing = git(repo, MAX_LISTING, 'ls-tree', '-rltz', revision)
@@ -190,7 +200,20 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
         if not clean or not isinstance(build_owned, list):
             raise ValueError('invalid build admission')
         projected = {item['path'] for item in applied or [] if item['revision'] == revision}
-        validate_build(repo, set(build_owned) | projected, source, executables, index,
+        admission = index
+        if allow_ancestor:
+            head = git(repo, 65, 'rev-parse', '--verify', 'HEAD^{commit}').strip().decode('ascii')
+            if head != revision:
+                # A moved tip carries committed acceptances; the clean checkout's index must match the tip, not the examined base.
+                admission = []
+                for entry in git(repo, MAX_LISTING, 'ls-tree', '-rltz', head).split(b'\0'):
+                    if not entry:
+                        continue
+                    header, raw_name = entry.split(b'\t', 1)
+                    mode, kind, oid, size = header.split()
+                    if kind != b'tree':
+                        admission.append(mode + b' ' + oid + b' 0\t' + raw_name + b'\0')
+        validate_build(repo, set(build_owned) | projected, source, executables, admission,
                        git(repo, MAX_LISTING, 'ls-files', '--stage', '-z'))
     elif clean and (git(repo, MAX_LISTING, 'ls-files', '--stage', '-z') != b''.join(index)
                   or set(git(repo, MAX_LISTING, 'ls-files', '--others', '--exclude-standard', '-z').split(b'\0')) - additions - {b''}
@@ -240,6 +263,7 @@ if __name__ == '__main__':
     elif sys.argv[2:] == ['--owned']:
         payload = json.load(sys.stdin)
         owned, applied = (payload, []) if isinstance(payload, list) else (payload['owned'], payload.get('applied', []))
-        print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=True, build_owned=owned, applied=applied or None, protected=[])))
+        allow_ancestor = isinstance(payload, dict) and payload.get('allowAncestor') is True
+        print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=True, build_owned=owned, applied=applied or None, protected=[], allow_ancestor=allow_ancestor)))
     else:
         print(json.dumps(snapshot(Path.cwd(), sys.argv[1], clean=sys.argv[2:] == ['--clean'])))

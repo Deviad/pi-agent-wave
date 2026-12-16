@@ -42,6 +42,16 @@ function projectedBytes(value: string): Buffer {
 	return value.startsWith("\0") ? Buffer.from(value.slice(1), "base64") : Buffer.from(value);
 }
 
+/**
+ * The one guest path grammar (US-011). A path the guest cannot represent must be refused where it
+ * is first adopted, never silently dropped or escaped into a different name. Callers keep their own
+ * diagnostic; the rule itself lives here so init, staging and publication cannot drift apart.
+ */
+export function guestPathSupported(path: string): boolean {
+	if (!path || path.length > 256 || path.startsWith("/") || /\.py[co]$/i.test(path)) return false;
+	return path.split("/").every(part => /^[a-zA-Z0-9_.-]+$/.test(part) && ![".", "..", ".git", "__pycache__"].includes(part.toLowerCase()));
+}
+
 /** Fail closed before launch if a projected postimage is malformed, unsafe or oversize. */
 export function validateVmAppliedBase(files: readonly { readonly path: string; readonly revision: string; readonly text: string }[]): void {
 	let total = 0;
@@ -49,10 +59,7 @@ export function validateVmAppliedBase(files: readonly { readonly path: string; r
 	for (const { path, text } of files) {
 		if (seen.has(path.toLowerCase())) throw new Error("duplicate projected postimage");
 		seen.add(path.toLowerCase());
-		if (!path || path.length > 256 || path.startsWith("/") || /\.py[co]$/i.test(path)) throw new Error("unsafe projected postimage path");
-		for (const part of path.split("/")) {
-			if (!/^[a-zA-Z0-9_.-]+$/.test(part) || [".", "..", ".git", "__pycache__"].includes(part.toLowerCase())) throw new Error("unsafe projected postimage path");
-		}
+		if (!guestPathSupported(path)) throw new Error("unsafe projected postimage path");
 		if (typeof text !== "string" || text.length > 6 * 1024 * 1024) throw new Error("oversize projected postimage");
 		const bytes = projectedBytes(text);
 		if (bytes.length > 4 * 1024 * 1024) throw new Error("oversize projected postimage");
@@ -81,9 +88,9 @@ export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeCont
 		if (bytes.length > 4 * 1024 * 1024 || (binary ? bytes.toString("base64") !== value.slice(1) : value.includes("\0") || bytes.toString() !== value)) {
 			throw new Error("invalid VM edit encoding or size");
 		}
+		if (!guestPathSupported(path)) throw new Error("invalid VM path");
 		let prefix = "";
 		for (const part of path.split("/")) {
-			if (!/^[a-zA-Z0-9_.-]+$/.test(part) || [".", "..", ".git", "__pycache__"].includes(part.toLowerCase())) throw new Error("invalid VM path");
 			prefix = prefix ? `${prefix}/${part}` : part;
 			const key = prefix.toLowerCase();
 			if ((names.has(key) && names.get(key) !== prefix) || (prefix !== path && filesSeen.has(key))) throw new Error("ambiguous VM path");

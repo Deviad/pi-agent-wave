@@ -19,6 +19,8 @@ interface Manifest {
 	readonly entries: readonly Entry[];
 	/** False for operational candidates placed into a working directory that need not be a Git root. */
 	readonly gitChecks: boolean;
+	/** Branch-model worktree: the tip may have moved past the examined base through committed acceptances. Omitted for projection manifests, keeping their digest. */
+	readonly branchModel?: true;
 	/**
 	 * Entry parents absent at `prepare`, deepest first: apply creates them, and rollback removes each one still
 	 * empty. Omitted when there are none, so manifests written before this field keep their digest.
@@ -45,14 +47,16 @@ export interface IntegrationInput {
 	readonly changes: readonly { readonly path: string; readonly after: RuntimeContent | null; readonly mode: number }[];
 	/** Default true. Coding candidates require the Git root, HEAD and clean tracked preimages; operational placement skips only those checks. */
 	readonly gitChecks?: boolean;
+	/** Branch-model runs commit acceptances, so the tip may have moved past the examined revision; an ancestor tip is admitted. */
+	readonly branchModel?: true;
 	/** Recorded verbatim when the caller integrated past a running sibling; never inferred. */
 	readonly overrideReason?: string | null;
 }
 
-function validateVmCheckout(workspace: string, revision: string, owned: readonly string[], applied: readonly { revision: string; path: string; text: string }[] = []): void {
+function validateVmCheckout(workspace: string, revision: string, owned: readonly string[], applied: readonly { revision: string; path: string; text: string }[] = [], allowAncestor = false): void {
 	try {
 		execFileSync("python3", ["-ISB", join(import.meta.dirname, "../scripts/vm_snapshot.py"), revision, "--owned"], {
-			cwd: workspace, input: JSON.stringify({ owned, applied }), stdio: ["pipe", "ignore", "pipe"], timeout: 60_000,
+			cwd: workspace, input: JSON.stringify({ owned, applied, ...(allowAncestor ? { allowAncestor: true } : {}) }), stdio: ["pipe", "ignore", "pipe"], timeout: 60_000,
 		});
 	} catch (error) {
 		const stderr = object(error) && Buffer.isBuffer(error.stderr) ? error.stderr.toString() : "";
@@ -80,11 +84,13 @@ function parseManifest(raw: string): Manifest {
 	const value: unknown = JSON.parse(raw);
 	if (!object(value) || value.version !== 1 || !Array.isArray(value.entries) || !Array.isArray(value.ownedPaths)) throw new Error("invalid integration manifest");
 	if (value.gitChecks !== undefined && typeof value.gitChecks !== "boolean") throw new Error("invalid integration manifest");
+	if (value.branchModel !== undefined && value.branchModel !== true) throw new Error("invalid integration manifest");
 	if (value.newDirectories !== undefined && !Array.isArray(value.newDirectories)) throw new Error("invalid integration manifest");
 	return {
 		...(value.newDirectories === undefined ? {} : { newDirectories: value.newDirectories.map((path: unknown) => relativePath(text(path))) }),
 		version: 1, workspace: text(value.workspace), baseRevision: text(value.baseRevision), candidateId: text(value.candidateId),
 		gitChecks: value.gitChecks !== false,
+		...(value.branchModel === true ? { branchModel: true } : {}),
 		...(value.vmRepository === true ? { vmRepository: true } : {}),
 		ownedPaths: value.ownedPaths.map((path) => relativePath(text(path))),
 		entries: value.entries.map((entry: unknown) => {
@@ -95,6 +101,13 @@ function parseManifest(raw: string): Manifest {
 }
 function git(workspace: string, arg: string): string {
 	return execFileSync("git", ["-C", workspace, "rev-parse", arg], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 }).trim();
+}
+/** Branch-model parallel writers examine an earlier tip; the current tip must descend from the examined revision. */
+function admitsMovedTip(workspace: string, baseRevision: string): boolean {
+	try {
+		execFileSync("git", ["-C", workspace, "merge-base", "--is-ancestor", baseRevision, "HEAD"], { stdio: "ignore", timeout: 10_000 });
+		return true;
+	} catch { return false; }
 }
 function absent(error: unknown): boolean { return error instanceof Error && "code" in error && error.code === "ENOENT"; }
 function notEmpty(error: unknown): boolean { return error instanceof Error && "code" in error && (error.code === "ENOTEMPTY" || error.code === "EEXIST"); }
@@ -391,13 +404,13 @@ export class RuntimeIntegration {
 			this.stagingDirectory(workspace);
 			if (gitChecks) {
 				if (realpathSync(git(workspace, "--show-toplevel")) !== workspace) throw new Error("integration workspace must be the Git root");
-				if (git(workspace, "HEAD") !== input.baseRevision) throw new Error("candidate base revision changed");
+				if (git(workspace, "HEAD") !== input.baseRevision && !(input.branchModel === true && admitsMovedTip(workspace, input.baseRevision))) throw new Error("candidate base revision changed");
 			} else if (!lstatSync(workspace).isDirectory()) throw new Error("integration workspace must be a directory");
 			const active = this.db.query("SELECT id FROM runtime_integrations WHERE workspace=? AND state IN ('prepared','applying','needs_reconciliation')").get(workspace);
 			if (active) throw new Error("workspace has an active integration");
 			const seen: string[] = [];
 			const newDirectories = new Set<string>();
-			if (input.vmRepository) validateVmCheckout(workspace, input.baseRevision, ownedPaths, this.appliedProjection(workspace));
+			if (input.vmRepository) validateVmCheckout(workspace, input.baseRevision, ownedPaths, this.appliedProjection(workspace), input.branchModel === true);
 			const entries = input.changes.map((change): Entry => {
 				const path = relativePath(change.path);
 				if (!ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`))) throw new Error("unowned integration path");
@@ -428,7 +441,7 @@ export class RuntimeIntegration {
 				return { path, before, after };
 			});
 			const created = [...newDirectories].sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : a > b ? 1 : 0));
-			const manifest: Manifest = { version: 1, workspace, baseRevision: input.baseRevision, candidateId: text(input.candidateId), ownedPaths, entries, gitChecks, ...(input.vmRepository ? { vmRepository: true } : {}), ...(created.length ? { newDirectories: created } : {}) };
+			const manifest: Manifest = { version: 1, workspace, baseRevision: input.baseRevision, candidateId: text(input.candidateId), ownedPaths, entries, gitChecks, ...(input.vmRepository ? { vmRepository: true } : {}), ...(input.branchModel === true ? { branchModel: true } : {}), ...(created.length ? { newDirectories: created } : {}) };
 			const id = runtimeDigest(manifest);
 			// The override is not part of the manifest: it records how this integration came to be prepared, not
 			// what it does, so it must not change the digest two identical candidates share.
@@ -498,11 +511,12 @@ export class RuntimeIntegration {
 			}
 			if (row.direction === "rollback" && direction === "apply") throw new Error("integration is rolling back");
 			const manifest = parseManifest(row.manifest_json);
+			const branchTip = manifest.branchModel === true;
 			if (manifest.vmRepository && row.state === "prepared" && direction === "apply") {
-				validateVmCheckout(manifest.workspace, manifest.baseRevision, manifest.ownedPaths, this.appliedProjection(manifest.workspace));
+				validateVmCheckout(manifest.workspace, manifest.baseRevision, manifest.ownedPaths, this.appliedProjection(manifest.workspace), branchTip);
 			}
 			try {
-				if (realpathSync(manifest.workspace) !== manifest.workspace || (manifest.gitChecks && git(manifest.workspace, "HEAD") !== manifest.baseRevision)) throw new Error("integration base revision changed");
+				if (realpathSync(manifest.workspace) !== manifest.workspace || (manifest.gitChecks && git(manifest.workspace, "HEAD") !== manifest.baseRevision && !(branchTip && admitsMovedTip(manifest.workspace, manifest.baseRevision)))) throw new Error("integration base revision changed");
 				const observed = manifest.entries.map((entry) => {
 					this.clearTemporary(this.temporary(manifest, entry));
 					for (const image of [entry.before, entry.after]) if (image) this.content.verify(image.content);
