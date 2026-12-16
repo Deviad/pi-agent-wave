@@ -1,6 +1,6 @@
 # Handoff: feature-branch workspaces (branch-owned, whole-tree, commit-on-acceptance)
 
-Status: proposed 2026-12-16; design approved by the operator (simplified, whole-tree), not implemented.
+Status: proposed 2026-12-16; design approved by the operator (whole-tree; `feature/`/`hotfix/` naming; one branch for all work, gates on the tip), not implemented.
 Plan of record: `specification.md` §"Feature-branch workspaces (target contract)".
 This work order is the requirements record (the repo's PRD-equivalent; standalone
 PRDs were retired 2026-09-21). It supersedes the earlier multi-branch draft of
@@ -30,22 +30,25 @@ operator's whole working state, so the next base is always a clean commit.
 Operator framing (settled): each run owns one branch; **everything in the
 branch is owned by the run's agents, including the dirty files** (whole-tree
 handoff). Parallelism is the exception — genuinely parallel tasks (e.g. one
-frontend, one backend) touch disjoint files and share the one branch; the
-orchestrator schedules agents so they do not collide. The journal is **not
+frontend, one backend) share the one branch: each worker runs in its own VM,
+the journal applies their accepted deltas in sequence, and the gates re-run on
+the tip; the orchestrator schedules agents so they do not collide. The journal is **not
 shared** between developers. The goal is unattended completion: set up a
 working state, hand the feature to Wave, come back to it done.
 
 ## 2. The model in one paragraph
 
-One feature branch per run on the existing single private worktree. At init,
-commit the operator's whole working tree (HEAD + dirty + untracked-nonignored)
-as the baseline. Each accepted integration commits to the branch; the next
-operation's base is the branch tip. Disjoint parallel operations share the
-branch; the overlap gate refuses genuinely-overlapping parallel writes. Gates
-read the tip and re-run when a fix iteration advances it. Publish fast-forwards
-main to the audited tip or parks. Recovery is idempotent on one ref. Safety
-rests on isolation (main untouched until publish), gated publication, and the
-deliberate whole-tree handoff — not on excluding local edits.
+One run branch per run on the existing single private worktree, named
+`feature/<slug>` or `hotfix/<slug>`. At init, commit the operator's whole
+working tree (HEAD + dirty + untracked-nonignored) as the baseline. Each
+accepted integration commits to the branch; the next operation's base is the
+branch tip. Parallel tasks (e.g. frontend + backend) share the one branch: each
+worker runs in its own VM, the journal applies accepted deltas in sequence, and
+the overlap gate refuses overlapping parallel writes. Gates read the run-branch
+tip and re-run when a fix iteration advances it. Publish fast-forwards main to
+the audited tip or parks. Recovery is idempotent on the one ref. Safety rests on
+isolation (main untouched until publish), gated publication, and the deliberate
+whole-tree handoff — not on excluding local edits.
 
 ## 3. Goals
 
@@ -70,8 +73,9 @@ in-progress work, and a crash cannot duplicate or lose work.
 **Acceptance Criteria:**
 
 - [ ] At `init`, the journal snapshots HEAD + dirty + untracked-nonignored files
-      and commits them as the baseline (commit zero) on `wave/<run8>`, with a
-      `Wave-Run` trailer. Ignored files are not swept in.
+      and commits them as the baseline (commit zero) on the run branch
+      (`feature/<slug>` or `hotfix/<slug>`), with a `Wave-Run` trailer. Ignored
+      files are not swept in.
 - [ ] The VM source is the committed baseline (a clean tree) and contains the
       operator's formerly-dirty work; no exclusion, attach-by-name for in-tree
       work, or dirty-overlap refusal is applied for branch-model runs.
@@ -88,29 +92,33 @@ in-progress work, and a crash cannot duplicate or lose work.
       three recovery outcomes; no duplicate commit on restart.
 - [ ] `npm run typecheck` and `git diff --check` clean; focused suite green.
 
-### US-002: Disjoint parallel writes + gates on the tip
+### US-002: Parallel writes on one branch + gates on the tip
 
-**Description:** As the orchestrator, I want genuinely parallel tasks with
-disjoint ownership to share the one branch, and gates to examine the tip and
-re-run when it moves, so frontend/backend parallelism works without
-sub-branches and approvals always describe the current tree.
+**Description:** As the orchestrator, I want genuinely parallel tasks (e.g. a
+frontend and a backend agent) to share the one run branch safely — the journal
+applying their accepted deltas in sequence and gates examining the tip and
+re-running when it moves — so parallelism needs no sub-branches and approvals
+always describe the current tree.
 
 **Acceptance Criteria:**
 
-- [ ] Parallel operations with disjoint owned paths dispatch concurrently on
-      the one branch; their accepted deltas commit sequentially to disjoint
-      files without conflict.
-- [ ] The existing owned-path overlap gate still refuses genuinely-overlapping
-      parallel writes before launch (the orchestrator serializes them).
+- [ ] Parallel operations with disjoint owned paths dispatch concurrently; each
+      worker runs in its own VM, and the journal applies their accepted deltas
+      to the one worktree in sequence, committing each on acceptance.
+- [ ] The owned-path overlap gate refuses genuinely-overlapping parallel writes
+      before launch (the orchestrator serializes them); disjoint deltas apply
+      cleanly with no merge step.
 - [ ] A reader that depends on a writer's result is scheduled after that
       writer's commit and records the revision it examined.
-- [ ] Review/test/audit examine the branch tip; each verdict stores its examined
-      revision and is marked stale, requiring re-run, when a fix iteration
-      advances the tip past it.
-- [ ] No sub-branches, per-branch worktrees, join, or single-writer lease are
-      introduced.
-- [ ] Failing-first tests prove: disjoint parallel commits cleanly; overlapping
-      parallel dispatch is refused; a verdict goes stale on tip advance.
+- [ ] Review/test/audit examine the run-branch tip; each verdict stores its
+      examined revision and is marked stale, requiring re-run, when a fix
+      iteration advances the tip past it (so an accepted change that supersedes
+      another's region is caught before acceptance/publication).
+- [ ] No sub-branch, per-branch worktree, join/merge step, or single-writer lease
+      is introduced.
+- [ ] Failing-first tests prove: disjoint parallel deltas commit cleanly in
+      sequence; overlapping parallel dispatch is refused; a verdict goes stale
+      on tip advance.
 - [ ] `npm run typecheck` and `git diff --check` clean; focused suite green.
 
 ### US-003: Fast-forward publication
@@ -155,26 +163,28 @@ and no private branch or worktree leaks.
 
 ## 5. Functional requirements
 
-- FR-1: The journal must create and advance `wave/<run8>` using host Git; guests
-  propose deltas only and never see host Git or the worktree.
+- FR-1: The journal must create and advance the run branch (`feature/<slug>` or
+  `hotfix/<slug>`) using host Git; guests propose deltas only and never see host
+  Git or the worktree.
 - FR-2: At init the journal must commit the whole working tree (HEAD + dirty +
   untracked-nonignored, excluding ignored files) as the baseline.
 - FR-3: Every acceptance commit must carry permanent `Wave-Run`,
   `Wave-Candidate`, `Wave-Attempt` trailers; acceptance must not rewrite it.
 - FR-4: Acceptance must be a graph decision keyed by commit hash; the next base
   must be the branch tip.
-- FR-5: Disjoint parallel operations must be able to share the branch; the
-  owned-path overlap gate must refuse overlapping parallel writes.
+- FR-5: Parallel tasks with disjoint owned paths must share the one branch, the
+  journal applying their accepted deltas in sequence; the owned-path overlap
+  gate must refuse overlapping parallel writes.
 - FR-6: Readers must examine a frozen commit and record the examined revision; a
   dependent reader must wait for its writer's commit.
 - FR-7: A verdict must invalidate when the tip advances past its examined revision.
 - FR-8: Publication must fast-forward main to the gated tip or park; an
   unaccepted candidate must be unpublishable; the dirty baseline must be
   reconciled without losing operator edits.
-- FR-9: Recovery must be idempotent on one ref via the candidate trailer.
+- FR-9: Recovery must be idempotent on the one ref via the candidate trailer.
 - FR-10: `init` must freeze the run's workspace model; it must not change mid-run.
-- FR-11: Cleanup must remove the identified private worktree and branch and
-  verify absence; retained records survive per existing retention.
+- FR-11: Cleanup must remove the identified private worktree and the run branch
+  and verify absence; retained records survive per existing retention.
 - FR-12: Wave branches must default to operator-local (not pushed); publication
   to main is the shared act. Pushing wave branches is opt-in.
 
@@ -183,7 +193,7 @@ and no private branch or worktree leaks.
 - Home and operations builds (keep their empty-workspace model).
 - Independent revision-aware review (keeps its frozen revision and semantics).
 - Sub-branches, per-branch worktrees, a join/merge step, or a single-writer lease
-  (the earlier multi-branch draft is superseded).
+  (the earlier multi-branch and parallel-sub-branch drafts are superseded).
 - Cross-developer coordination through the journal (operator-local; collaboration
   is through main and normal Git flow).
 - Auto-resolving merge conflicts or forcing publication.
@@ -200,11 +210,18 @@ and no private branch or worktree leaks.
   dirty experiments are swept into the baseline and published with it. The
   operator controls this by the state they hand over. Safety rests on isolation
   (main untouched until publish), gated publication, and the deliberate handoff.
-- **Why one branch, not per-task branches:** overlapping parallel writes conflict
-  whether you branch or not — branching only defers the conflict to a join. The
-  common parallelism (frontend/backend) is disjoint and shares one branch
-  cleanly. Per-task branches added machinery without buying successful
-  overlapping writes, so they are dropped.
+- **No sub-branches (operator decision):** all work — sequential or parallel —
+  uses the one run branch. The accountability reason a human team uses
+  sub-branches (proving which developer broke something) does not apply to
+  agents, and the mechanical isolation is already provided: each worker runs in
+  its own VM (no shared filesystem), the journal is the single serialized writer
+  applying accepted deltas to the one worktree, and commit-on-acceptance means
+  only gated work is on the branch another agent reads. Parallel frontend/backend
+  work therefore shares the branch with disjoint ownership; the overlap gate
+  refuses genuinely-overlapping parallel writes (branching would not make those
+  succeed anyway), and per-commit trailers attribute each change for the fix
+  loop. An accepted overwrite is survivable because gates re-run on the moved
+  tip. The earlier multi-branch and parallel-sub-branch drafts are superseded.
 - **Scope-enforcement trade (explicit):** branch ownership lets an agent edit any
   file in its branch. Cross-area mistakes are caught by review checking task
   scope; the overlap gate still prevents overlapping parallel writes. Hard
@@ -234,9 +251,10 @@ and no private branch or worktree leaks.
   use the commit as the base.
 - Multi-developer / journal locality: the journal is the source of truth for one
   operator's runs; the Git artifact (commits + trailers + branch name) is the
-  shared durable record; main is where work becomes project-visible. `run8` is a
-  local convenience, not a global-uniqueness guarantee; use fuller run identity
-  if wave branches are ever pushed.
+  shared durable record; main is where work becomes project-visible. The slug is
+  a local convenience, disambiguated with the short run id on collision, not a
+  global-uniqueness guarantee; use fuller run identity if wave branches are ever
+  pushed.
 - Spec sections touched: §Repository build isolation (amended for branch-model
   runs), §Disposable execution and host cleanup (projection paragraphs), §The
   store schema and its migrations (model column + acceptance-commit record),
@@ -262,3 +280,4 @@ and no private branch or worktree leaks.
   revision-aware review, or a new column on the build gate record?
 - Whether to ever push wave branches (default no); if yes, the fuller identity
   scheme and remote cleanup responsibility.
+- Slug source: operator-provided feature name vs derived from the task/story.
