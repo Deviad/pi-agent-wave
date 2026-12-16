@@ -146,7 +146,8 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 			const live = liveness.get(operation.id);
 			if (live?.state === "orphaned") orphaned += 1;
 			const shown = live?.state === "orphaned" ? `orphaned (${live.reason})` : operation.status;
-			lines.push(`${operation.id} | ${operation.node} | ${shown}${blocker} | policy=${policy} | tier=${cell(route?.tier)} | chain=${cell(route?.chain.join(","))} | ${taskSummary(operation.task)}`);
+			const briefs = store.operationBriefs(operation.id).length;
+			lines.push(`${operation.id} | ${operation.node} | ${shown}${blocker}${briefs ? ` | briefs=${briefs}` : ""} | policy=${policy} | tier=${cell(route?.tier)} | chain=${cell(route?.chain.join(","))} | ${taskSummary(operation.task)}`);
 		}
 		if (orphaned) lines.push(`orphaned workers: ${orphaned}; ${ORPHAN_RECOVERY}`);
 	}

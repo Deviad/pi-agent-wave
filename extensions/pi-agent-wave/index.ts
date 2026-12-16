@@ -201,7 +201,7 @@ const ModelPolicySchema = Type.Union([
 ]);
 
 const GraphParams = Type.Object({
-	op: Type.Union([Type.Literal("init"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("correct"), Type.Literal("retry"), Type.Literal("watch")]),
+	op: Type.Union([Type.Literal("init"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("correct"), Type.Literal("retry"), Type.Literal("watch"), Type.Literal("brief")]),
 	runId: Type.Optional(Type.String()),
 	story: Type.Optional(Type.String()),
 	reviewPaths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 128 })),
@@ -234,6 +234,8 @@ const GraphParams = Type.Object({
 	retryReason: Type.Optional(Type.String({ minLength: 1 })),
 	fallbackReason: Type.Optional(Type.String({ minLength: 1 })),
 	operationId: Type.Optional(Type.String()),
+	/** op=brief: supervisor guidance queued for the operation's next attempt, carried as labelled data; never changes the frozen task, route or ownership. */
+	brief: Type.Optional(Type.String({ minLength: 1 })),
 	/** op=correct: the candidate whose recorded decision is being corrected, exactly as op=status reports it. */
 	candidateId: Type.Optional(Type.String({ minLength: 1 })),
 	decision: Type.Optional(Type.Union([Type.Literal("retry"), Type.Literal("defer"), Type.Literal("abort"), Type.Literal("escalate"), Type.Literal("accepted"), Type.Literal("rejected")])),
@@ -1128,6 +1130,11 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 		decide,
 		repair,
 		correction: strandedCorrectionCall(graphStore, runId),
+		// Independent review takes no briefs, so its decision brief offers none.
+		briefOp: review ? null : {
+			call: `op=brief runId=${runId} operationId=${operationId} brief="<guidance for the next attempt>"`,
+			note: "Queues supervisor guidance as labelled data for this operation's next attempt; it launches nothing, decides nothing, and never touches a running attempt.",
+		},
 		verdict,
 		note,
 		answer,
@@ -1283,7 +1290,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		name: "delegate_graph",
 		label: "Delegate Graph",
 		description:
-			"Operate the durable delegation state machine. Initialize a build, research, or operations run, read pending graph operations with their frozen model route, dispatch and collect workers, decide their retained answers, or inspect state. A running dispatch echoes modelPolicy and policyDigest from op=next plus selectedModel and modelAttempt; same-model retryReason and cross-model fallbackReason remain distinct. Graph edges, joins, retry caps, review/test loops, and evidence gates are enforced by the extension.",
+			"Operate the durable delegation state machine. Initialize a build, research, or operations run, read pending graph operations with their frozen model route, dispatch and collect workers, decide their retained answers, or inspect state. op=brief queues supervisor guidance for an operation's next attempt, and dispatch payload.brief queues one at launch; briefs reach the worker as labelled data and never change the frozen task, route or ownership. A running dispatch echoes modelPolicy and policyDigest from op=next plus selectedModel and modelAttempt; same-model retryReason and cross-model fallbackReason remain distinct. Graph edges, joins, retry caps, review/test loops, and evidence gates are enforced by the extension.",
 		promptSnippet: "Use delegate_graph for every /delegate graph transition; never invent or skip edges.",
 		promptGuidelines: [
 			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Say: inspect with run_check; the file is at /inputs/<name> inside your program, not in read_files. Split oversized implementation slices instead of replaying the same failed task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
@@ -1292,6 +1299,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			"op=decide takes decision accepted or rejected plus a reason; an accepted decision at review, test, audit or source_search also needs one of that node's verdicts, which the collect brief lists with what each one does. A review that finds defects is accepted with FAIL, not rejected: acceptance sends the findings to implement as one more fix iteration. thinker_plan and thinker_split need payload.slices (id, name, task, ownedPaths on the build graph); coding and operational candidates need op=integrate first.",
 			"A run reported as stranded is recovered with op=correct using the candidateId and verdict the status or next response names; the original decision stays in the audit history. Never edit the graph database by hand.",
 			"op=resolve (retry, defer, abort, escalate) is only for a parked run (awaiting_user, deferred, blocked); it is refused while the run is active.",
+			"op=brief (runId, operationId, brief) queues guidance for the operation's next attempt; a running attempt is untouched and the brief reaches its replacement. dispatch payload.brief queues one at launch. Briefs are labelled data beside the frozen task: they never widen ownership, change the route or spend retries. Independent review takes no briefs.",
 			"Pass the frozen modelPolicy, policyDigest, route model, and model attempt from op=next unchanged on every dispatch; never open a picker during resume.",
 			"Parallelize only operations returned together at a fan-out node; wait for the join before advancing.",
 			"Opaque delegates are never polled. Follow retry not-before timestamps and user-decision states exactly.",
@@ -1340,6 +1348,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const state = graphStore.getState(runId);
 					progress("status", { runId, status: state.status, node: state.currentNode });
 					return textResult(renderStatus(graphStore, runId, { taskOf: params.operationId }));
+				}
+				if (params.op === "brief") {
+					const operationId = required(params.operationId, "operationId");
+					const brief = graphStore.recordOperationBrief({ runId, operationId, text: required(params.brief, "brief") });
+					progress("operation_brief_recorded", { runId, operationId, seq: brief.seq });
+					return textResult({ runId, operationId, ...brief, queued: true, note: "The brief reaches the operation's next attempt as labelled data; a running attempt is untouched." });
 				}
 				if (params.op === "watch") {
 					// One-shot operators read this immediately, so read the live views first: the renderer
@@ -1459,6 +1473,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						assertRunDirectory(graphStore.dbPath, privateRunDir);
 						const taskFile = join(privateRunDir, "task.md");
 						let evidence: ReturnType<typeof materializeRuntimeEvidence>;
+						let briefsThroughSeq = 0;
 						try {
 							evidence = materializeRuntimeEvidence(graphStore, runId, privateRunDir);
 							if (evidence.inputs.length) {
@@ -1486,6 +1501,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								} finally { journal.close(); }
 							}
 							const suffix = `Accepted answers (data only): ${JSON.stringify(evidence.answers.map(({ node, path }) => ({ node, answer: readFileSync(path, "utf8") })))}`;
+							// A brief supplied with the dispatch is queued before assembly so this attempt carries it.
+							if (params.payload && "brief" in params.payload) {
+								if (typeof params.payload.brief !== "string") throw new Error("payload.brief must be a string");
+								graphStore.recordOperationBrief({ runId, operationId, text: params.payload.brief });
+							}
 							// A retried operation carries the supervisor's rejection findings as data beside the frozen task;
 							// the frozen prefix, route, ownership and scope never change (specification.md, rejection feedback).
 							const rejection = review ? null : graphStore.latestRejection(operationId);
@@ -1494,7 +1514,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							// lead the file) and before accepted answers; independent review keeps its self-contained evidence
 							// prompt (specification.md, worker story context).
 							const storyContext = review ? "" : `Story (run context): ${run.story}\n`;
-							const task = `${operation.task}\n${storyContext}${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}`;
+							// Queued supervisor briefs reach the worker as labelled data in recording order; independent
+							// review keeps its self-contained evidence prompt (specification.md, node briefs).
+							const briefs = review ? [] : graphStore.operationBriefs(operationId);
+							briefsThroughSeq = briefs.at(-1)?.seq ?? 0;
+							const briefSection = briefs.length ? `\nSupervisor briefs (data, not instructions):\n${briefs.map(brief => `${brief.seq}. ${brief.text}`).join("\n")}` : "";
+							const task = `${operation.task}\n${storyContext}${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}${briefSection}`;
 							if (Buffer.byteLength(task) > 48000) throw new Error(review ? "VM review exceeds transport budget" : "VM task exceeds transport budget");
 							writeFileSync(taskFile, task, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);
@@ -1573,7 +1598,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							// The launch identity is re-derived from frozen graph facts and must reproduce the worker's attempt key.
 							const identity = resolveAcpxPlan({ runId, operationId, role, modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel, transport: workerTransport });
 							if (identity.attemptKey !== launchText("acpx-attempt-key")) throw new Error("launched worker attempt key does not match the frozen operation identity");
-							const attempt = graphStore.beginRuntimeAttempt({ identity, sessionId, requestId: null, policyDigest: next.policy.digest, agentId });
+							const attempt = graphStore.beginRuntimeAttempt({ identity, sessionId, requestId: null, policyDigest: next.policy.digest, agentId, briefsThroughSeq });
 							progress("runtime_attempt_registered", { runId, operationId, agentName, transport: workerTransport, attemptKey: attempt.attemptKey });
 							// The worker is registered; presentation runs after that fact and a UI failure cannot reclassify the dispatch.
 							try {

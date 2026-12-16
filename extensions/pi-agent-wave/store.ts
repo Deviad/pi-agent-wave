@@ -62,7 +62,7 @@ export const DEFAULT_DB_PATH = join(DEFAULT_GRAPH_HOME, "delegate-graph.db");
  * and `migrate()` refuses a build whose migrations stop short of it, so forgetting to bump it is a
  * loud failure instead of a store that silently reports an older version.
  */
-export const CURRENT_SCHEMA_VERSION = 18;
+export const CURRENT_SCHEMA_VERSION = 19;
 
 export interface StoreOptions {
 	dbPath?: string;
@@ -161,6 +161,13 @@ interface CountRow {
 	count: number;
 }
 
+/** One queued supervisor brief; the text is byte-exact as recorded. */
+export interface OperationBrief {
+	readonly seq: number;
+	readonly text: string;
+	readonly sha256: string;
+	readonly createdAt: string;
+}
 interface RuntimeAttemptRow {
 	attempt_key: string;
 	run_id: string;
@@ -174,6 +181,7 @@ interface RuntimeAttemptRow {
 	started_at: string;
 	finished_at: string | null;
 	superseded_at: string | null;
+	briefs_through_seq: number;
 }
 
 interface RuntimeDecisionRow {
@@ -483,6 +491,7 @@ export class GraphStore {
 		this.migrateToV16();
 		this.migrateToV17();
 		this.migrateToV18();
+		this.migrateToV19();
 		if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) {
 			throw new Error(`store migrated to schema v${this.schemaVersion()}, but this build expects v${CURRENT_SCHEMA_VERSION}`);
 		}
@@ -1023,6 +1032,31 @@ export class GraphStore {
 	 * collector settled such an attempt `failed`, which made a result still on disk unreachable: a settled
 	 * attempt is never captured again. Existing rows keep null, which reads as "collection never gave up".
 	 */
+	/**
+	 * v19 queues supervisor briefs per operation and records the brief sequence each attempt's task
+	 * carried. Additive: existing attempts read zero, meaning their task carried no briefs.
+	 */
+	private migrateToV19(): void {
+		if (this.schemaVersion() >= 19) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 19) return;
+			this.db.exec(`
+				CREATE TABLE IF NOT EXISTS operation_briefs (
+					run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+					operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+					seq INTEGER NOT NULL,
+					text TEXT NOT NULL,
+					sha256 TEXT NOT NULL,
+					created_at TEXT NOT NULL,
+					PRIMARY KEY (operation_id, seq)
+				);
+				CREATE INDEX IF NOT EXISTS operation_briefs_run ON operation_briefs(run_id);
+			`);
+			this.ensureColumn("runtime_attempts", "briefs_through_seq", "INTEGER NOT NULL DEFAULT 0");
+			this.db.exec("INSERT OR REPLACE INTO schema_version(version) VALUES (19)");
+		});
+	}
+
 	private migrateToV18(): void {
 		if (this.schemaVersion() >= 18) return;
 		this.transaction(() => {
@@ -1595,6 +1629,33 @@ export class GraphStore {
 		).get(operationId);
 		return row ? { reason: row.reason, decidedAt: row.decided_at } : null;
 	}
+	/**
+	 * Queues supervisor guidance for the operation's next attempt. The text is recorded byte-exact and
+	 * reaches the worker as labelled data beside the frozen task; it never changes the task row, route,
+	 * ownership or retry budget. Refused for settled operations, terminal or cancelled runs, and
+	 * independent review, whose evidence prompt stays self-contained.
+	 */
+	recordOperationBrief(input: { runId: string; operationId: string; text: string }): { seq: number; sha256: string } {
+		return this.transaction(() => {
+			const run = this.getRun(input.runId);
+			if (["terminal", "cancelled"].includes(run.status)) throw new Error(`run ${input.runId} is ${run.status}; briefs are refused`);
+			if (this.review(input.runId)) throw new Error("independent review takes no briefs");
+			const operation = this.getOperation(input.operationId);
+			if (operation.run_id !== input.runId) throw new Error(`operation ${input.operationId} does not belong to run ${input.runId}`);
+			if (["completed", "cancelled"].includes(operation.status)) throw new Error(`operation ${input.operationId} is ${operation.status}; briefs are refused`);
+			if (!input.text.trim()) throw new Error("brief text must not be empty");
+			const sha256 = createHash("sha256").update(input.text).digest("hex");
+			const seq = (this.db.query<{ next: number }, [string]>("SELECT COALESCE(MAX(seq),0)+1 AS next FROM operation_briefs WHERE operation_id=?").get(input.operationId)?.next) ?? 1;
+			this.db.query("INSERT INTO operation_briefs(run_id,operation_id,seq,text,sha256,created_at) VALUES (?,?,?,?,?,?)").run(input.runId, input.operationId, seq, input.text, sha256, this.iso());
+			this.event({ runId: input.runId, operationId: input.operationId, type: "operation_brief_recorded", payload: { seq, sha256 } });
+			return { seq, sha256 };
+		});
+	}
+	/** Every brief queued for the operation, in recording order; the task assembly carries all of them. */
+	operationBriefs(operationId: string): OperationBrief[] {
+		return this.db.query<{ seq: number; text: string; sha256: string; created_at: string }, [string]>("SELECT seq,text,sha256,created_at FROM operation_briefs WHERE operation_id=? ORDER BY seq").all(operationId)
+			.map(row => ({ seq: row.seq, text: row.text, sha256: row.sha256, createdAt: row.created_at }));
+	}
 
 	runtimeAttempt(attemptKey: string): RuntimeAttempt {
 		const row = this.db.query<RuntimeAttemptRow, [string]>("SELECT * FROM runtime_attempts WHERE attempt_key=?").get(attemptKey);
@@ -1608,6 +1669,7 @@ export class GraphStore {
 			attemptKey, runId: row.run_id, operationId: row.operation_id, agentId: row.agent_id, processState: outcome?.kind ?? "running", outcome, candidate,
 			candidateId: row.candidate_id, observation, decision, cleanup: "pending", acceptance,
 			startedAt: row.started_at, finishedAt: row.finished_at, supersededAt: row.superseded_at,
+			briefsThroughSeq: row.briefs_through_seq,
 		};
 	}
 
@@ -1772,7 +1834,7 @@ export class GraphStore {
 			}
 			if (operation.status !== "pending") throw new Error("runtime operation must be pending");
 			const now = this.iso();
-			this.db.query("INSERT INTO runtime_attempts(attempt_key,run_id,operation_id,identity_json,started_at,agent_id) VALUES (?,?,?,?,?,?)").run(identity.attemptKey, run.id, operation.id, identityJson, now, input.agentId ?? null);
+			this.db.query("INSERT INTO runtime_attempts(attempt_key,run_id,operation_id,identity_json,started_at,agent_id,briefs_through_seq) VALUES (?,?,?,?,?,?,?)").run(identity.attemptKey, run.id, operation.id, identityJson, now, input.agentId ?? null, input.briefsThroughSeq ?? 0);
 			this.db.query("UPDATE operations SET status='running',started_at=?,selected_model=?,agent_id=COALESCE(?,agent_id) WHERE id=?").run(now, identity.selectedModel, input.agentId ?? null, operation.id);
 			if (input.agentId !== undefined) this.db.query("UPDATE agents SET status='running',policy_digest=?,selected_model=?,model_attempt=?,last_activity_at=? WHERE id=?").run(policy.digest, identity.selectedModel, identity.modelAttempt, now, input.agentId);
 			this.event({ runId: run.id, operationId: operation.id, type: "runtime_attempt_registered", payload: { attemptKey: identity.attemptKey } });

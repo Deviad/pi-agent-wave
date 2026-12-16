@@ -45,6 +45,8 @@ export interface RuntimeAttemptInput {
 	readonly policyDigest: string;
 	/** Registered worker agent row; excluded from attempt identity so a lost acknowledgement can re-register. */
 	readonly agentId?: string;
+	/** Highest operation_briefs seq the attempt's task file carried; zero when it carried none. */
+	readonly briefsThroughSeq?: number;
 }
 
 /** What the exclusive prompt process actually observed; recorded, never inferred. */
@@ -102,6 +104,8 @@ export interface RuntimeAttempt {
 	readonly finishedAt: string | null;
 	/** Set when a fenced replacement attempt superseded this one; the row stays immutable and readable. */
 	readonly supersededAt: string | null;
+	/** Highest brief sequence the attempt's task carried; zero when it carried none. */
+	readonly briefsThroughSeq: number;
 }
 
 /** Derived read-only view of a runtime-v1 run; never an input to any gate. */

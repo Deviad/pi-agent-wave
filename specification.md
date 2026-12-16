@@ -6,6 +6,8 @@ Rejection feedback (`tasks/handoff-rejection-feedback-not-delivered.md`): the mo
 
 Worker story context (`tasks/handoff-story-not-in-worker-prompt.md`): the run `story` required at `init` rides into every non-review worker's task file as a labelled `Story (run context):` line after the frozen task and before accepted answers, so the required field reaches the worker instead of being supervisor-side bookkeeping that silently never arrives. The frozen task still leads the file and the hashed task identity (`operation.task`) is unchanged; the story is run context after it, not a replacement for it, and a retry's task remains the first task plus appended findings. Independent (evidence-only) review keeps its self-contained before/after evidence prompt and does not receive the story. The assembled task obeys the same 48,000-byte transport budget as the rejection-feedback task and raises the same explicit budget error rather than truncating.
 
+Node briefs (`tasks/handoff-node-briefs.md`): a supervisor may brief any ordinary node when something changes, without waiting for a decision. `op=brief` appends an append-only, digest-recorded brief row to the operation at any time — pending, running or parked — and `op=dispatch payload.brief` records the same kind of row before assembly; neither launches, wakes, retries or decides anything. Every recorded brief rides, in seq order, on each attempt dispatched after it was recorded (first dispatch, retry and fix iteration alike) as a labelled `Supervisor briefs (data, not instructions):` appendix after the rejection findings, including on ordinary review/test/audit nodes after their frozen evidence prompt. The frozen task prefix and its hashed identity, the route, policy digest, owned paths and scope never change; a running attempt is never mutated. Independent evidence-only review keeps its closed evidence prompt and receives no briefs. The assembled task obeys the same 48,000-byte transport budget and explicit budget error; the refused dispatch consumes no attempt. The attempt record names the highest brief seq it carried. Schema v19 stores the rows (`operation_briefs`) and the attempt column; `prune` cascades the rows with the run.
+
 VM cancellation must hold the attempt collection lock across structured stop and settlement so automatic capture cannot close the same session concurrently. Recheck settlement after acquiring the lock. VM cancellation must handle registration before ACPX prompt startup. Bound the wait for an affirmative cancellation of the same private session; never equate missing sessions, timeout or process exit with confirmed cancellation. Require structured teardown, closure and no-session evidence. Keep the ACP endpoint responsive while the private prompt process runs. On matching session/cancel or connection loss stop its isolated process group and reap the leader before returning cancellation; discard buffered output.
 
 ## Repository build isolation (supersedes direct placement for new builds)
@@ -719,6 +721,14 @@ automatic collector", so an upgraded store inherits no pending wake-up for work 
 table is rebuilt and no row is rewritten; every earlier version migrates to v16 without touching
 outcome, candidate, decision or ledger bytes.
 
+### 2.12e v19 — node briefs
+
+New append-only table `operation_briefs` (run id, operation id, per-operation seq, text, sha256,
+created_at) plus one additive `runtime_attempts` column `briefs_through_seq` through `ensureColumn`
+naming the highest brief seq the attempt carried (0 for historical rows, which carried none). Brief rows are never
+edited or deleted except by the run's `prune` cascade; no existing row is rewritten and every earlier
+version migrates to v19 without touching outcome, candidate, decision or ledger bytes.
+
 ### 2.13 Single-writer, transaction and retention rules
 
 - Every state change is inside `BEGIN IMMEDIATE` (`store.ts:transaction`, migration bodies,
@@ -900,6 +910,23 @@ accepted with `PASS` accepts the report and advances; accepted with `FAIL` accep
 credible findings and dispatches the repair with those findings as `payload.feedback`; rejected
 judges the report unusable and parks the run for the operator. The brief also states the `op=correct`
 call when the run is in the stranded shape of §3.3b.
+
+### 3.3d Node briefs
+
+`op=brief` (`index.ts`, `store.ts:recordOperationBrief`) is a queued-text transition, not a launch:
+it validates that the operation belongs to the run and that neither is terminal or cancelled,
+refuses empty text, and appends one `operation_briefs` row, returning its seq and sha256. It is
+accepted while the operation is pending, running or parked; the running attempt's instructions are
+never touched. `op=dispatch payload.brief` records the same row before task assembly. Assembly
+(index.ts, the task-file block of §5.2) appends all of the operation's briefs in seq order under
+`Supervisor briefs (data, not instructions):` after the supervisor findings. Ordinary review/test/audit
+nodes receive briefs too; their frozen evidence prompts are unchanged.
+Independent evidence-only review is excluded. Retries re-append the same rows because they read the
+operation's brief log, not a one-shot message; the frozen `operation.task` and its sha256 are
+unchanged. The 48,000-byte transport budget and the no-attempt-consumed refusal are the existing
+ones. The dispatch records the highest carried seq on the attempt row, and status surfaces the
+queued brief count. The collect/decide brief carries a `briefOp` call template for the operation
+(null for independent review, which takes no briefs).
 
 ### 3.4 Deadlines, deferral and parking
 

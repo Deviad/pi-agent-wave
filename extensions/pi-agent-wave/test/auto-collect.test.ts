@@ -452,7 +452,7 @@ describe("automatic worker collection", () => {
 		assert.equal(existsSync(collectionLockPath(dbPath, stale.attemptKey)), false);
 	});
 
-	test("a v17 store migrates to v18 with its attempts intact and no recorded collection failure", () => {
+	test("a v17 store migrates to the current schema with its attempts intact and no recorded collection failure", () => {
 		const old = fixture({ writeResult: true });
 		const dbPath = join(old.root, "graph.db");
 		old.store.countCollectionAttempt(old.attemptKey);
@@ -461,7 +461,8 @@ describe("automatic worker collection", () => {
 		try { db.exec("ALTER TABLE runtime_attempts DROP COLUMN collection_failed_at; ALTER TABLE runtime_attempts DROP COLUMN collection_failure; DELETE FROM schema_version; INSERT INTO schema_version(version) VALUES (17)"); } finally { db.close(); }
 		const migrated = new GraphStore({ dbPath });
 		try {
-			assert.equal(CURRENT_SCHEMA_VERSION, 18);
+			const check = new Database(dbPath);
+			try { assert.equal(check.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_version").get()?.version, CURRENT_SCHEMA_VERSION); } finally { check.close(); }
 			const state = migrated.collectionState(old.attemptKey);
 			assert.deepEqual([state.attempts, state.failedAt, state.failure, state.notifiedAt], [1, null, null, null]);
 			assert.equal(migrated.runtimeAttempt(old.attemptKey).outcome, null);
