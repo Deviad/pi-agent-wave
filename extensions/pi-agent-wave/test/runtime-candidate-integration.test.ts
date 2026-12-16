@@ -10,7 +10,7 @@ import { RuntimeIntegration } from "../lib/runtime-integration.ts";
 import { parseRuntimeStagingManifest, stageRuntimeAgentFs } from "../lib/runtime-staging.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 
-for (const scenario of ["recovery", "retry-fence", "wrong-attempt", "wrong-base", "read-only", "missing-file", "unowned", "escape", "research"]) test(`stored AgentFS candidate integration: ${scenario}`, () => {
+for (const scenario of ["recovery", "retry-fence", "parked-rollback", "parked-prepared-rollback", "wrong-attempt", "wrong-base", "read-only", "missing-file", "unowned", "escape", "research"]) test(`stored AgentFS candidate integration: ${scenario}`, () => {
 	const root = mkdtempSync(join(tmpdir(), "runtime-candidate-"));
 	const stores: GraphStore[] = [];
 	let journal: RuntimeIntegration | undefined;
@@ -37,7 +37,7 @@ for (const scenario of ["recovery", "retry-fence", "wrong-attempt", "wrong-base"
 		const content = new RuntimeContentStore(store.dbPath);
 		let staged = stageRuntimeAgentFs({ agentFsExecutable: "agentfs", snapshotPath, baseDir: base, baseRevision, attemptKey: identity.attemptKey, ownedPaths: ["note.txt"], readOnly: false }, content);
 		assert.throws(() => store.prepareRuntimeIntegration(identity.attemptKey, staged.manifest), /settled coding or operational candidate/);
-		if (scenario !== "recovery" && scenario !== "retry-fence" && scenario !== "research") {
+		if (scenario !== "recovery" && scenario !== "retry-fence" && scenario !== "parked-rollback" && scenario !== "parked-prepared-rollback" && scenario !== "research") {
 			let changed = parseRuntimeStagingManifest(JSON.parse(content.read(staged.manifest, 16 * 1024 * 1024).toString("utf8")));
 			if (scenario === "wrong-attempt") changed = { ...changed, attemptKey: "another-attempt" };
 			if (scenario === "wrong-base") changed = { ...changed, baseRevision: "another-base" };
@@ -46,7 +46,7 @@ for (const scenario of ["recovery", "retry-fence", "wrong-attempt", "wrong-base"
 			if (scenario === "escape") changed = { ...changed, changes: [{ ...changed.changes[0], path: "../escape.txt" }] };
 			staged = { ...staged, manifest: content.retain(Buffer.from(JSON.stringify(changed))) };
 		}
-		const settled = store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: scenario === "retry-fence" ? { kind: "failed", exitCode: 1, error: "ACPX worker failed after staging" } : { kind: "exited", exitCode: 0 }, candidate: scenario === "research"
+		const settled = store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: scenario === "retry-fence" || scenario === "parked-prepared-rollback" ? { kind: "failed", exitCode: 1, error: "ACPX worker failed after staging" } : { kind: "exited", exitCode: 0 }, candidate: scenario === "research"
 			? { kind: "research", answer: content.retain(Buffer.from("Research findings")), sources: [] }
 			: { kind: "coding", answer: null, artifacts: [staged.manifest, ...(scenario === "missing-file" ? [] : staged.files)], baseRevision } });
 		rmSync(snapshotPath); rmSync(join(root, ".agentfs"), { recursive: true });
@@ -64,6 +64,28 @@ for (const scenario of ["recovery", "retry-fence", "wrong-attempt", "wrong-base"
 			assert.throws(() => store.applyRuntimeIntegration(identity.attemptKey, staged.manifest, "apply"), /superseded/);
 			assert.equal(store.applyRuntimeIntegration(identity.attemptKey, staged.manifest, "rollback").state, "rolled_back");
 			assert.equal(readFileSync(join(base, "note.txt"), "utf8"), "before");
+			return;
+		}
+		if (scenario === "parked-rollback" || scenario === "parked-prepared-rollback") {
+			// Rejection parks the run without touching the integration. The approved retry that alone reactivates
+			// the run demands a rollback first, so rollback must work on the parked run or the run is deadlocked.
+			const prepared = store.prepareRuntimeIntegration(identity.attemptKey, staged.manifest);
+			assert.equal(prepared.state, "prepared");
+			if (scenario === "parked-rollback") {
+				assert.equal(store.applyRuntimeIntegration(identity.attemptKey, staged.manifest, "apply").state, "applied");
+				assert.equal(readFileSync(join(base, "note.txt"), "utf8"), "after");
+			}
+			store.decideRuntimeCandidate({ attemptKey: identity.attemptKey, decision: "rejected", reason: "the operator rejects the candidate after integration" });
+			assert.equal(store.getState(run.runId).status, "awaiting_user");
+			assert.equal(store.getOperation(operation.id).status, "failed");
+			assert.throws(() => store.retryRuntimeAttempt({ runId: run.runId, operationId: operation.id, approved: true }), /roll it back first/);
+			// Apply stays gated on the parked run; only rollback is the recovery route.
+			assert.throws(() => store.applyRuntimeIntegration(identity.attemptKey, staged.manifest, "apply"), /runtime integration unavailable: awaiting_user/);
+			assert.equal(store.applyRuntimeIntegration(identity.attemptKey, staged.manifest, "rollback").state, "rolled_back");
+			assert.equal(readFileSync(join(base, "note.txt"), "utf8"), "before");
+			const retried = store.retryRuntimeAttempt({ runId: run.runId, operationId: operation.id, approved: true });
+			assert.equal(retried.state.status, "active");
+			assert.ok(retried.previousAttempt?.supersededAt);
 			return;
 		}
 		if (scenario !== "recovery") {

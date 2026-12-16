@@ -1934,10 +1934,14 @@ export class GraphStore {
 			return journal.prepare({ vmRepository: manifest.vmRepository, workspace: manifest.workspace, baseRevision: manifest.baseRevision, candidateId: attempt.candidateId, ownedPaths: manifest.ownedPaths, changes: manifest.changes, gitChecks: candidate.kind === "coding" && this.getRun(attempt.runId).workspace_root === null, overrideReason: override ?? null }, () => {
 				const run = this.getRun(attempt.runId);
 				const operation = this.getOperation(attempt.operationId);
-				if (run.status !== "active" || operation.status === "cancelled") throw new Error(`runtime integration unavailable: ${run.status === "active" ? operation.status : run.status}`);
+				// Rollback restores the workspace and writes no candidate into it: like undo, it stays available
+				// whatever the run or graph has done since, because an approved retry on a parked run demands it
+				// first and is the only transition that reactivates the run. Apply keeps every guard.
+				if (!historicalRollback && (run.status !== "active" || operation.status === "cancelled")) throw new Error(`runtime integration unavailable: ${run.status === "active" ? operation.status : run.status}`);
 				const state = this.getState(run.id);
 				const current = this.runtimeAttempt(attemptKey);
-				if (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration || current.candidateId !== attempt.candidateId) throw new Error("stale integration candidate");
+				if (current.candidateId !== attempt.candidateId) throw new Error("stale integration candidate");
+				if (!historicalRollback && (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration)) throw new Error("stale integration candidate");
 				if (current.supersededAt && !historicalRollback) throw new Error("integration refused: the attempt was superseded during preparation");
 				for (const reference of candidateContents(candidate)) content.verify(reference);
 			});
@@ -1960,7 +1964,7 @@ export class GraphStore {
 		const journal = new RuntimeIntegration(this.dbPath);
 		try {
 			const found = journal.forCandidate(staging.workspace, attempt.candidateId);
-			if (!found || found.gitChecks || found.state !== "applied") return null;
+			if (!found || found.state !== "applied") return null;
 			for (const reference of candidateContents(candidate)) content.verify(reference);
 			const status = journal.undo(found.id);
 			this.transaction(() => this.event({ runId: attempt.runId, type: "integration_undone", operationId: attempt.operationId, payload: { integrationId: found.id, attemptKey, state: status.state } }));

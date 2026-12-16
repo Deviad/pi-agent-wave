@@ -1459,7 +1459,16 @@ may run first (`tasks/handoff-integration-new-directories.md` §3). `finish` loo
 `applying`, so a lost acknowledgement converges. `store.ts:prepareIntegration`/`applyRuntimeIntegration`
 validate that the candidate settled, that it retains the manifest and every staged file, that the
 manifest matches the candidate's identity and base revision, that `realpath(workspace)` is
-unchanged, and that the operation is still current.
+unchanged, and — for apply only — that the run is active, the operation is not cancelled, and the
+operation is still current.
+**Rollback availability.** Rollback restores the workspace and writes no candidate into it, so it is
+the recovery route out of a parked run and is never refused by the run-status, cancelled-operation or
+graph-position guards: an approved retry demands the outstanding integration be rolled back first,
+and it is the only transition that reactivates a parked run, so gating rollback on an active run
+deadlocks the run (`tasks/handoff-parked-run-rollback-deadlock.md`). The candidate-identity check and
+the journal's base-revision, binding and per-file conflict checks still apply to rollback, and apply
+keeps every guard. Applied placements are reversed by `undo` below, which is likewise independent of
+run state and of Git checks.
 
 **Placement without Git checks.** `gitChecks` is false for operational candidates and for coding
 candidates of a home run (`store.ts:prepareIntegration`). Such a placement creates missing parents and
@@ -1467,9 +1476,14 @@ removes them on rollback exactly as above, and it does not refuse a path under a
 with Git checks that refusal stands (`RuntimeIntegration.target`).
 
 **Undo of an applied placement.** `rollback` reverses only a `prepared` or `applying` integration.
-`RuntimeIntegration.undo` also reverses an `applied` one, only without Git checks and only while no
+`RuntimeIntegration.undo` also reverses an `applied` one, with or without Git checks and only while no
 other integration of the workspace is active, through the same per-file step: a file that is neither
 the placed image nor the preimage stops it in `needs_reconciliation` and nothing is overwritten.
+Applied placements stack in a build worktree, so undo is last-in-first-out: an earlier placement whose
+files a later one changed stops in `needs_reconciliation` until the later ones are undone. Undo writes
+files only; it never runs Git, commits or stashes, so it is safe in a private build worktree, and a
+rolled-back candidate can no longer be accepted or published because acceptance requires an applied
+integration and publication selects only applied rows.
 `store.ts:applyRuntimeIntegration(…, "rollback")`, which `op=integrate decision=rejected` calls, first
 tries `undoRuntimeIntegration`: when the candidate has an applied placement it is undone whatever the
 graph or run has done since, no graph state changes, and an `integration_undone` event is recorded;

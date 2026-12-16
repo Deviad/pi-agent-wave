@@ -122,8 +122,8 @@ describe("placement without Git checks", () => {
 			assert.throws(() => journal.prepare({ workspace, baseRevision, candidateId: "git-nested", ownedPaths: ["vendor"], changes: [{ path: "vendor/lib/x.txt", after, mode: 0o644 }] }), /nested repository/);
 			const applied = journal.prepare({ workspace, baseRevision, candidateId: "git-applied", ownedPaths: ["a.txt"], changes: [{ path: "a.txt", after, mode: 0o644 }] });
 			assert.equal(journal.apply(applied.id).state, "applied");
-			assert.throws(() => journal.undo(applied.id), /Git checks/);
-			assert.equal(readFileSync(join(workspace, "a.txt"), "utf8"), "y");
+			assert.equal(journal.undo(applied.id).state, "rolled_back");
+			assert.equal(readFileSync(join(workspace, "a.txt"), "utf8"), "a");
 		} finally { journal.close(); }
 	});
 });

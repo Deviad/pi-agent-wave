@@ -534,15 +534,14 @@ export class RuntimeIntegration {
 	rollback(id: string): IntegrationStatus { return this.finish(id, "rollback"); }
 
 	/**
-	 * Reverses a placement made without Git checks, including one already `applied`, which `rollback`
-	 * refuses. Each file must still equal its placed image or its preimage, so a later edit stops the undo
-	 * in `needs_reconciliation` and is never overwritten. Integrations with Git checks are reverted with Git.
+	 * Reverses an `applied` placement, which `rollback` refuses, with or without Git checks. Each file
+	 * must still equal its placed image or its preimage, so a later edit stops the undo in
+	 * `needs_reconciliation` and is never overwritten. Undo writes files only and never runs Git.
 	 */
 	undo(id: string): IntegrationStatus {
 		this.transaction(() => {
 			const row = this.row(id);
 			const manifest = parseManifest(row.manifest_json);
-			if (manifest.gitChecks) throw new Error("undo applies only to placements without Git checks; revert this integration with Git");
 			if (row.state !== "applied") return;
 			const active = this.db.query("SELECT id FROM runtime_integrations WHERE workspace=? AND id<>? AND state IN ('prepared','applying','needs_reconciliation')").get(manifest.workspace, id);
 			if (active) throw new Error("undo refused: the workspace has an active integration");
