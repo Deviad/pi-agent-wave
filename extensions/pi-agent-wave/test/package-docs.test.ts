@@ -10,6 +10,27 @@ const rootReadme = () => readFileSync(join(REPOSITORY_ROOT, "README.md"), "utf8"
 const planRecord = (name: string) => readFileSync(join(REPOSITORY_ROOT, name), "utf8");
 
 describe("package documentation", () => {
+	test("both guides explain how to bind a candidate and recover safely", () => {
+		for (const guide of [rootReadme(), packageReadme()]) {
+			expect(guide).toMatch(/`integrate`.*`decide`.*top-level `candidateId`/);
+			expect(guide).toMatch(/exact match.*omi.*gates/i);
+			expect(guide).toMatch(/\[candidate_id_mismatch\].*status.*retained evidence/i);
+			expect(guide).toMatch(/publication.*audit.*not.*coding/i);
+		}
+	});
+
+	test("authoring table distinguishes refusals from retryable failures", () => {
+		const guide = packageReadme();
+		expect(rootReadme()).toContain("extensions/pi-agent-wave/README.md#before-dispatch");
+		expect(planRecord("AGENTS.md")).toContain("[candidate_id_mismatch]");
+		expect(guide).toMatch(/^\| Independent review.*reviewPaths.*evidenceOnly:true.*no terminal.*inputs.*services.*briefs.*ordinary build/im);
+		expect(guide).toMatch(/^\| Host command.*VM.*authorized services.*init.*run_check.*\/inputs\/<name>.*not `read_files`/im);
+		expect(guide).toMatch(/^\| Dispatch precondition.*ownership.*not.*provider.*fix.*fresh run/im);
+		expect(guide).toMatch(/^\| Denied authorization.*permanent.*stop.*operator/im);
+		expect(guide).toMatch(/^\| Negative verdict.*accept.*FAIL.*retry.*failed.*interrupted.*frozen/im);
+		expect(guide).toMatch(/^\| Candidate mismatch.*caller.*status.*retained evidence/im);
+	});
+
 	test("the plan record authorizes Air/headless with optional Herdr while preserving safety invariants", () => {
 		// These assertions used to read the production PRDs, which were removed on 2026-09-21 (their history
 		// is in git). The invariants and the public contracts they pinned are the same ones, now asserted

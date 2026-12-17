@@ -172,7 +172,10 @@ function wakeAnswer(brief: Record<string, unknown>): string[] {
 /** The message that wakes the owner after a candidate was captured; it decides nothing and creates no successor. */
 export function captureMessage(runId: string, operationId: string, attempt: Pick<RuntimeAttempt, "attemptKey" | "candidateId" | "candidate" | "processState" | "acceptance">, brief: Record<string, unknown>): string {
 	const node = typeof brief.node === "string" ? brief.node : "unknown";
-	const decide = JSON.stringify(brief.decide ?? { op: "decide", runId, operationId });
+	const decide = JSON.stringify(brief.decide ?? {
+		op: "decide", runId, operationId,
+		...(attempt.candidateId === null ? {} : { candidateId: attempt.candidateId }),
+	});
 	const lines = [
 		`[delegate-graph] worker result captured with no prompt: run ${runId}, operation ${operationId} (node ${node}), attempt ${attempt.attemptKey}, candidate ${attempt.candidateId ?? "none"} (${attempt.candidate?.kind ?? "none"}).`,
 		`process=${attempt.processState}, acceptance=${attempt.acceptance}, decision=none. Nothing has been decided and no successor exists.`,

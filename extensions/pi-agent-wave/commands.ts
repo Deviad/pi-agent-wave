@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { GraphStore } from "./store.ts";
 import { modelPolicyLabel } from "./herdr.ts";
 import { ORPHAN_RECOVERY, readProcessTable, runLiveness } from "./lib/liveness.ts";
-import { verdictGuidance } from "./graph-core.ts";
+import { candidateArgument, verdictGuidance } from "./graph-core.ts";
 
 const TASK_PREVIEW_CHARS = 120;
 
@@ -95,7 +95,7 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		lines.splice(1, 0, `gates tip=${gates.tip.slice(0, 12)} | ${rendered}${action}`);
 	}
 	if (publication) {
-		const retry = ['applied', 'no-changes'].includes(publication.state) ? '' : ` | retry op=integrate runId=${runId} operationId=${publication.operationId}`;
+		const retry = ['applied', 'no-changes'].includes(publication.state) ? '' : ` | retry op=integrate runId=${runId} operationId=${publication.operationId}${candidateArgument(store.runtimeAttemptByOperation(publication.operationId)?.candidateId ?? null)}`;
 		lines.splice(1, 0, `checkout publication=${publication.state}${retry}`);
 	}
 	const review = store.reviewStatus(runId);

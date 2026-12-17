@@ -515,6 +515,15 @@ describe("automatic worker collection", () => {
 		assert.ok(!none.includes("retained-answer"), "a candidate with no answer claims none");
 	});
 
+	for (const candidateId of ["cand_retained", null]) test(`automatic fallback binds only a retained candidate (${candidateId})`, () => {
+		const { store, attemptKey, runId, operationId } = fixture();
+		const message = captureMessage(runId, operationId, { ...store.runtimeAttempt(attemptKey), candidateId }, {});
+		const action = message.match(/^Review it, then decide: delegate_graph (.+)$/m);
+		assert.ok(action);
+		const expected = { op: "decide", runId, operationId };
+		assert.deepEqual(JSON.parse(action[1]!), candidateId === null ? expected : { ...expected, candidateId });
+	});
+
 	test("the delivered messages carry the next action and never claim a decision", () => {
 		const failed = failureMessage("run_1", "op_1", "implement", "attempt_1", "capture incomplete", "op=collect retries the capture by hand");
 		assert.ok(failed.includes("run_1") && failed.includes("op_1") && failed.includes("attempt_1"));

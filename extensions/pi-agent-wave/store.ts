@@ -367,6 +367,8 @@ function homeWorkspaceRoot(path: string, graph: GraphKind): string {
 	return real;
 }
 
+export class FreshRunRequiredError extends Error {}
+
 export class GraphStore {
 	readonly dbPath: string;
 	private readonly db: Database;
@@ -1571,7 +1573,7 @@ export class GraphStore {
 		const publication = this.buildPublication(runId);
 		if (!publication) {
 			const gates = this.gateStatus(runId);
-			if (gates?.blockers.length) throw new Error(`publication blocked: ${gates.blockers.join('; ')}; a fresh run is required to rerun the gates on the current tip`);
+			if (gates?.blockers.length) throw new FreshRunRequiredError(`publication blocked: ${gates.blockers.join('; ')}; a fresh run is required to rerun the gates on the current tip`);
 			throw new Error('publication requires terminal audit PASS');
 		}
 		if (!publication.total) { removeBuildTree(tree); return publication; }
@@ -2386,7 +2388,7 @@ export class GraphStore {
 			const operation = this.getOperation(attempt.operationId);
 			if (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration) throw new Error("operation is stale for current graph state");
 			if (operation.status !== "running") throw new Error(`cannot decide operation from ${operation.status}`);
-			this.assertDecisionVerdict(run.id, operation, decision, verdict);
+			this.assertDecisionVerdict(run.id, operation, decision, verdict, attempt.candidateId);
 			let integrationId: string | null = null;
 			if (decision === "accepted" && (attempt.candidate.kind === "coding" || attempt.candidate.kind === "operational")) {
 				const manifestReference = attempt.observation?.manifest ?? null;
@@ -2436,8 +2438,8 @@ export class GraphStore {
 	 * Rejection never needs a verdict because it judges the report, not the implementation, and a
 	 * node outside the vocabulary requires none at all.
 	 */
-	private assertDecisionVerdict(runId: string, operation: OperationRow, decision: RuntimeDecisionKind, verdict: string | null): void {
-		const guidance = verdictGuidance(operation.node, runId, operation.id);
+	private assertDecisionVerdict(runId: string, operation: OperationRow, decision: RuntimeDecisionKind, verdict: string | null, candidateId: string): void {
+		const guidance = verdictGuidance(operation.node, runId, operation.id, candidateId);
 		if (!guidance) return;
 		const accepted = guidance.choices.map((choice) => `${choice.verdict}: ${choice.effect}`).join(" ");
 		if (verdict && !guidance.choices.some((choice) => choice.verdict === verdict)) {

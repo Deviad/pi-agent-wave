@@ -85,14 +85,18 @@ export interface VerdictGuidance {
 	readonly acceptedCall: string;
 }
 
-export function verdictGuidance(node: string, runId: string, operationId: string): VerdictGuidance | null {
+export function candidateArgument(candidateId: string | null): string {
+	return candidateId === null ? "" : ` candidateId=${candidateId}`;
+}
+
+export function verdictGuidance(node: string, runId: string, operationId: string, candidateId: string | null = null): VerdictGuidance | null {
 	const choices = verdictChoices(node);
 	if (!choices) return null;
 	return {
 		node,
 		choices: choices.map((verdict) => ({ verdict, effect: VERDICT_EFFECTS[`${node}:${verdict}`] ?? "Accept this report." })),
 		rejection: "Reject this report as unusable: it is recorded as a rejected candidate, nothing is repaired, and the run parks for the operator.",
-		acceptedCall: `op=decide runId=${runId} operationId=${operationId} decision=accepted verdict=<${choices.join("|")}> reason="<why the report is accepted>"`,
+		acceptedCall: `op=decide runId=${runId} operationId=${operationId}${candidateArgument(candidateId)} decision=accepted verdict=<${choices.join("|")}> reason="<why the report is accepted>"`,
 	};
 }
 

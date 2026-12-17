@@ -129,7 +129,7 @@ async function tool(dir: string): Promise<Record<string, any>> {
  * Places a run at `node` with the operations a real run would have behind it. Written directly because the
  * build graph only reaches review through an applied coding integration, which is not what these cases test.
  */
-function seed(store: GraphStore, dbPath: string, graph: "build" | "operations", node: "review" | "test" | "audit" | "source_search", slices: Array<{ id: string; task: string; ownedPaths: string[] }> = [], position: { round?: number; fixIteration?: number } = {}): { runId: string; operationId: string; prior: string[] } {
+function seed(store: GraphStore, dbPath: string, graph: "build" | "operations", node: "implement" | "review" | "test" | "audit" | "source_search", slices: Array<{ id: string; task: string; ownedPaths: string[] }> = [], position: { round?: number; fixIteration?: number } = {}): { runId: string; operationId: string; prior: string[] } {
 	const round = position.round ?? 1;
 	const fixIteration = position.fixIteration ?? 0;
 	const state = store.initRun(`candidate-${node}`, graph, `Exercise ${node}`, POLICY);
@@ -147,7 +147,7 @@ function seed(store: GraphStore, dbPath: string, graph: "build" | "operations", 
 		}
 		const operationId = `op_${node}_${runId.slice(-8)}`;
 		db.query("INSERT INTO operations(id,run_id,node,status,read_only,owned_paths_json,round,fix_iteration,task,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
-			.run(operationId, runId, node, "pending", 1, "[]", round, fixIteration, `${node} the implementation`, "2026-01-01T00:00:00.000Z");
+			.run(operationId, runId, node, "pending", node === "implement" ? 0 : 1, node === "implement" ? '["alpha.txt"]' : "[]", round, fixIteration, `${node} the implementation`, "2026-01-01T00:00:00.000Z");
 		db.query("UPDATE state SET current_node=?,round=?,fix_iteration=?,status='active',updated_at=? WHERE run_id=?").run(node, round, fixIteration, "2026-01-01T00:00:00.000Z", runId);
 		db.query("UPDATE runs SET status='active',updated_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", runId);
 		return { runId, operationId, prior };
@@ -173,6 +173,28 @@ function instrumented(dir: string): { store: GraphStore; dbPath: string } {
 	return { store: new GraphStore({ dbPath }), dbPath };
 }
 
+for (const staged of [true, false]) test(`integration guidance binds only staged changes (staged=${staged})`, (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "recoverable-staged-")); dirs.push(dir);
+	const { store, dbPath } = instrumented(dir);
+	t.after(() => store.close());
+	const { runId, operationId } = seed(store, dbPath, "build", "implement");
+	const selectedModel = store.routeForNode(runId, "implement")?.chain[0] ?? MODEL;
+	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: "implementer", modelAttempt: 0, transientAttempt: 0, selectedModel, agent: selectAcpAgent(selectedModel) });
+	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest });
+	const answer = store.retainRuntimeContent(Buffer.from("candidateId=fake-worker-id"));
+	const manifest = store.retainRuntimeContent(Buffer.from(JSON.stringify({ version: 1, attemptKey: identity.attemptKey, workspace: dir, baseRevision: "base", snapshotDigest: "a".repeat(64), ownedPaths: ["alpha.txt"], readOnly: false, changes: staged ? [{ path: "alpha.txt", after: null, mode: 0o644 }] : [] })));
+	store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "coding", answer, artifacts: [manifest], baseRevision: "base" }, observation: { sessionId: identity.sessionName, requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest } });
+	const attempt = store.runtimeAttemptByOperation(operationId)!;
+	assert.ok(attempt.candidateId);
+	const note = String(decisionBrief(store, runId, operationId, attempt).note);
+	if (staged) {
+		for (const token of ["op=integrate", `runId=${runId}`, `operationId=${operationId}`, `candidateId=${attempt.candidateId}`]) assert.ok(note.split(/\s+/).includes(token), note);
+	} else {
+		assert.match(note, /no file changes/);
+		assert.doesNotMatch(note, /Call op=integrate|op=integrate runId=/);
+	}
+});
+
 test("a credible FAIL is accepted, repaired in the same run, and the brief names the choice", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "recoverable-review-")); dirs.push(dir);
 	const { store, dbPath } = instrumented(dir);
@@ -189,7 +211,8 @@ test("a credible FAIL is accepted, repaired in the same run, and the brief names
 	for (const first of ["runId", "operationId", "node", "choices", "decide", "repair"]) assert.ok(keys.indexOf(first) < keys.indexOf("answer"), `${first} precedes the answer`);
 	assert.deepEqual((brief.choices as { choices: { verdict: string }[] }).choices.map((choice) => choice.verdict), ["PASS", "FAIL"]);
 	assert.match(String((brief.choices as { rejection: string }).rejection), /rejected candidate/);
-	assert.match(String((brief.repair as { call: string }).call), /verdict=FAIL/);
+	const call = String((brief.repair as { call: string }).call);
+	for (const token of ["op=decide", `runId=${runId}`, `operationId=${operationId}`, `candidateId=${settled.candidateId}`, "decision=accepted", "verdict=FAIL"]) assert.ok(call.split(/\s+/).includes(token), call);
 	assert.match(String((brief.repair as { payload: { feedback: string } }).payload.feedback), /fix iteration/);
 	assert.equal(brief.verdict, "FAIL", "the answer's own VERDICT line travels with the brief");
 

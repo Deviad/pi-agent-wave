@@ -66,6 +66,12 @@ for (const conflict of [false, true]) test(`detached build: terminal audit publi
 				store.settleRuntimeAttempt({ attemptKey, outcome, candidate: { kind: 'research', answer, sources: [] } });
 			}
 			assert.equal(readFileSync(file, 'utf8'), 'original'); assert.throws(() => store.publishBuild(runId), /audit/);
+			if (name === 'audit') {
+				const id = store.runtimeAttempt(attemptKey).candidateId;
+				assert.ok(id);
+				assert.throws(() => store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'missing verdict' }),
+					(error: unknown) => error instanceof Error && error.message.includes(`operationId=${op.id} candidateId=${id} decision=accepted`));
+			}
 			const payload = name === 'thinker_plan' ? { slices: [{ id: 'one', name: 'edit', task: 'edit', ownedPaths }] } : undefined;
 			store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'verified', verdict, payload });
 			if (name === 'implement') { store.close(); store = new GraphStore({ dbPath }); assert.equal(store.buildWorkspace(runId), tree); }
@@ -75,7 +81,10 @@ for (const conflict of [false, true]) test(`detached build: terminal audit publi
 			writeFileSync(file, 'mine'); assert.throws(() => store.publishBuild(runId), /checkout conflict/);
 			assert.equal(readFileSync(file, 'utf8'), 'mine'); assert.ok(!existsSync(join(repo, 'new')));
 			store.close(); store = new GraphStore({ dbPath });
-			assert.match(renderStatus(store, runId), /checkout publication=pending .*retry op=integrate/);
+			const audit = store.buildPublication(runId)!;
+			const id = store.runtimeAttemptByOperation(audit.operationId)?.candidateId;
+			assert.ok(id);
+			assert.ok(renderStatus(store, runId).includes(`checkout publication=pending | retry op=integrate runId=${runId} operationId=${audit.operationId} candidateId=${id}`));
 			assert.equal(store.prune(0), 0); writeFileSync(file, 'original');
 		}
 		assert.equal(store.publishBuild(runId)?.state, 'applied');

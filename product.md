@@ -1,5 +1,7 @@
 # pi-agent-wave — Product Description
 
+Wave includes retained candidate IDs in suggested integration and decision actions. An explicit ID is a precondition, not a selector: if the operation has no such retained candidate, Wave refuses before changing files, publishing, deciding or launching successors. Inspect the retained result before acting again. Older callers may omit the ID. Task authors see which workflows are unsupported and which refusals cannot be repaired by provider retry (`tasks/prd-candidate-id-hardening.md`).
+
 A rejected implementation retried by the operator carries the supervisor's rejection findings into the next worker's task, labelled as data beside the unchanged frozen task. Retrying without feedback repeats the same defect; oversized findings fail explicitly instead of truncating.
 
 Named inputs are runtime-only: inspect them with `run_check` inside the guest, not snapshot reads. Exhausted proposal-format corrections qualify for bounded retries on the frozen route. Failure evidence identifies namespaces and block shapes without exposing rejected content. Keep one shared correction and strict single-block decoding.

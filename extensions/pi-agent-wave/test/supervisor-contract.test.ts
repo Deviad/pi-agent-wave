@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GraphStore } from "../store.ts";
+import { captureMessage } from "../lib/auto-collect.ts";
+import { decisionBrief } from "../index.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { supervisorContract } from "../contract.ts";
 
@@ -99,7 +101,7 @@ test("op=decide refuses recovery choices with a message that names op=resolve", 
 	} finally { process.env = originalEnv; }
 });
 
-test("collect hands the supervisor the retained answer and a decide template, and decide with slices advances a thinker", async () => {
+for (const tampered of [false, true]) test(`collect's thinker template ${tampered ? "refuses a substituted ID" : "advances with only placeholders filled"}`, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "supervisor-thinker-")); dirs.push(dir);
 	const originalEnv = { ...process.env };
 	try {
@@ -107,7 +109,7 @@ test("collect hands the supervisor the retained answer and a decide template, an
 		const init = parsed(await tool.execute("init", { op: "init", story: "thinker-flow", graph: "build", task: "Add a README sentence", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, {} as ExtensionContext));
 		const runId: string = init.state.runId; const operationId: string = init.next.operations[0].id;
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
-		const answerText = "Plan: one slice edits README.md to add the sentence.\n\nVERDICT: PASS\n";
+		const answerText = "Plan: one slice edits README.md to add the sentence. candidateId=fake-worker-id\n\nVERDICT: PASS\n";
 		settledThinker(store, dir, runId, operationId, answerText);
 
 		const collected = parsed(await tool.execute("collect", { op: "collect", runId, operationId }, undefined, () => {}, {} as ExtensionContext));
@@ -125,7 +127,22 @@ test("collect hands the supervisor the retained answer and a decide template, an
 		assert.match(String(withoutSlices.error), /thinker result must include at least one slice/);
 		assert.equal(store.getOperation(operationId).status, "running");
 
-		const decided = parsed(await tool.execute("decide", { op: "decide", runId, operationId, decision: "accepted", reason: "the plan names one bounded edit", payload: { slices: [{ id: "readme", name: "README sentence", task: "Add the sentence to README.md", ownedPaths: ["README.md"] }] } }, undefined, () => {}, {} as ExtensionContext));
+		const attempt = store.runtimeAttemptByOperation(operationId)!;
+		const wake = captureMessage(runId, operationId, attempt, decisionBrief(store, runId, operationId, attempt));
+		const action = wake.match(/^Review it, then decide: delegate_graph (.+)$/m);
+		assert.ok(action);
+		assert.deepEqual(JSON.parse(action[1]!), collected.decide);
+		const request = { ...collected.decide, decision: "accepted", reason: "the plan names one bounded edit", payload: { slices: [{ id: "readme", name: "README sentence", task: "Add the sentence to README.md", ownedPaths: ["README.md"] }] } };
+		if (tampered) request.candidateId = "fake-worker-id";
+		const decided = parsed(await tool.execute("decide", request, undefined, () => {}, {} as ExtensionContext));
+		if (tampered) {
+			assert.match(String(decided.error), /\[candidate_id_mismatch\]/);
+			assert.equal(store.getOperation(operationId).status, "running");
+			store.close();
+			return;
+		}
+		assert.ok(attempt.candidateId);
+		assert.equal(collected.decide.candidateId, attempt.candidateId);
 		assert.equal(decided.error, undefined, JSON.stringify(decided));
 		assert.equal(decided.state.currentNode, "implement", "an accepted thinker advances the build graph to implement");
 		assert.equal(decided.state.status, "active");
@@ -155,6 +172,7 @@ test("a thinker without a retained candidate is pointed at op=retry, not op=deci
 		const collected = parsed(await tool.execute("collect", { op: "collect", runId, operationId }, undefined, () => {}, {} as ExtensionContext));
 		assert.equal(collected.error, undefined, JSON.stringify(collected));
 		assert.equal(collected.answer, null);
+		assert.equal(Object.hasOwn(collected.decide, "candidateId"), false);
 		assert.match(String(collected.note), /op=retry/);
 		store.close();
 	} finally { process.env = originalEnv; }

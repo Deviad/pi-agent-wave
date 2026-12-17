@@ -69,6 +69,21 @@ test("an enabled adapter lets a runtime-v1 run initialize, settle from durable e
 		assert.deepEqual(parsed(await tool.execute("collect", { op: "collect", runId, operationId: operation.id }, undefined, () => {}, ctx)).attempt, collected.attempt);
 		const status = (await tool.execute("status", { op: "status", runId }, undefined, () => {}, ctx)) as { content: { text: string }[] };
 		assert.match(status.content[0].text, /acceptance=pending.*capture=complete.*session=created/);
+		const other = parsed(await tool.execute("init", { op: "init", story: "other", graph: "research", task: "Investigate", modelPolicy: { kind: "model", model: "openai-codex/gpt-5.6-sol", reason: "fixture" } }, undefined, () => {}, ctx));
+		for (const op of ["integrate", "decide"]) {
+			const request = { op, runId, operationId: operation.id, decision: "accepted", reason: "checked", candidateId: collected.attempt.candidateId };
+			const wrong = parsed(await tool.execute(op, { ...request, runId: other.state.runId, candidateId: "stale" }, undefined, () => {}, ctx));
+			assert.match(wrong.error, /belongs to another run/);
+			assert.ok(!wrong.error.includes(request.candidateId));
+			const unknown = parsed(await tool.execute(op, { ...request, operationId: "op_unknown", candidateId: "stale" }, undefined, () => {}, ctx));
+			assert.match(unknown.error, /no registered runtime attempt|unknown operation/);
+			for (const candidateId of [undefined, request.candidateId]) {
+				const refused = parsed(await tool.execute(op, { ...request, candidateId, reason: undefined }, undefined, () => {}, ctx));
+				assert.match(refused.error, op === "integrate" ? /staging manifest/ : /reason/);
+			}
+		}
+		const correction = parsed(await tool.execute("correct", { op: "correct", runId, operationId: operation.id, verdict: "PASS", reason: "checked" }, undefined, () => {}, ctx));
+		assert.match(correction.error, /candidateId/);
 		const undecided = parsed(await tool.execute("decide", { op: "decide", runId, operationId: operation.id, decision: "accepted" }, undefined, () => {}, ctx));
 		assert.match(String(undecided.error), /reason/);
 		const decided = parsed(await tool.execute("decide", { op: "decide", runId, operationId: operation.id, decision: "accepted", reason: "independent review confirmed source support", payload: { slices: [{ id: "s1", name: "s1", task: "Search", ownedPaths: [] }] } }, undefined, () => {}, ctx));
@@ -115,6 +130,15 @@ test("a transient runtime failure is replaced through op=retry and only the next
 		const decideRefused = parsed(await tool.execute("decide", { op: "decide", runId, operationId: operation.id, decision: "accepted", reason: "no candidate" }, undefined, () => {}, ctx));
 		assert.match(String(decideRefused.error), /settled candidate/);
 
+		assert.equal(collected.attempt.candidateId, null);
+		for (const op of ["integrate", "decide"]) {
+			const request = { op, runId, operationId: operation.id, decision: "accepted", reason: "no candidate" };
+			const omitted = parsed(await tool.execute(op, request, undefined, () => {}, ctx));
+			assert.match(omitted.error, op === "integrate" ? /staging manifest/ : /settled candidate/);
+			const explicit = parsed(await tool.execute(op, { ...request, candidateId: "none" }, undefined, () => {}, ctx));
+			assert.match(explicit.error, /\[candidate_id_mismatch\]/);
+			assert.match(explicit.error, /no retained candidate/i);
+		}
 		const retried = parsed(await tool.execute("retry", { op: "retry", runId, operationId: operation.id }, undefined, () => {}, ctx));
 		assert.equal(retried.error, undefined, JSON.stringify(retried));
 		assert.deepEqual([retried.exhausted, retried.classification, retried.retry.attempt, retried.retry.modelAttempt, retried.operation.status, retried.state.status], [false, "worker-runtime-failure", 1, 0, "pending", "active"]);

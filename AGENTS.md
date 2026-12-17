@@ -1,5 +1,11 @@
 # pi-agent-wave development contract
 
+Follow [Before dispatch](extensions/pi-agent-wave/README.md#before-dispatch). VM independent review is read-only: repository build init with `reviewPaths` and `evidenceOnly:true`, no terminal, named inputs, services or briefs. Use an ordinary build for executed tests. Never request host commands or arbitrary host paths. For ordinary workers freeze inputs at init or attach explicitly authorized supported services.
+
+Fix dispatch prerequisites before launch; a pre-launch block is not a failed attempt. Ownership refusals are permanent; use a fresh run for changed scope, never feedback. On denied authorization stop for operator guidance, never switch models. Accept credible build review `FAIL` with findings for repair. Reserve `retry` for eligible failures or interruptions on the frozen route, not semantic verdicts.
+
+Reuse the retained top-level `candidateId` in `integrate` and `decide`, including rollback and publication retry (accepted audit ID, not coding ID). Exact match or omission preserves normal gates; `correct` requires the ID. `[candidate_id_mismatch]` is a caller error, not worker failure. Inspect status and retained evidence before issuing a new action; never strip the ID to force a replay.
+
 For declared inputs tell workers to inspect with `run_check`; the file is at `/inputs/<name>` inside their program, not a `read_files` key. Split oversized work before retrying a repeatedly failing story. Invalid provider proposals use the frozen transient budget; do not broaden automatic launch grants or infer a verdict from failure evidence.
 
 New ordinary repository builds integrate in one private detached worktree per run. Keep workers VM-only. Never publish before accepted terminal audit PASS; publish retained applied postimages only through the original checkout’s journal. Report graph completion separately from publication. Preserve conflicts and retry publication with `op=integrate` on the successful audit; never commit or stash to bypass the guards. Under the opt-in branch model a `stale` or `missing` gate is not a conflict: publication reports `fresh run required`, and retrying `op=integrate` is futile until fresh review, test and audit verdicts cover the current tip. Historical runs and independent review keep their original roots.
