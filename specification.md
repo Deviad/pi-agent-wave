@@ -292,11 +292,12 @@ cause and the recovery action, and the supervisor receives that failure — neve
 empty success. Existing exit classification is untouched: a worker that exited nonzero still settles
 as that exit, and a valid report still becomes a candidate whose verdict is not a collection error.
 
-After durable capture the owning supervisor is woken with `pi.sendUserMessage`: run, operation, node,
+After durable capture the owning supervisor is woken with a Pi custom message (`pi.sendMessage`,
+`customType: "delegate-graph"`; see the Delivery paragraph of the automatic-collection section): run, operation, node,
 attempt key, candidate id and kind, `acceptance=pending`, and the `op=decide` template
 `collectRuntimeAttempt` already returns. A wake-up decides nothing and creates no successor;
 `op=collect` remains available for inspection and recovery. The delivery is recorded only after the
-message was handed to the session, so a crash between capture and delivery leaves it pending and it
+session started the message and a model turn completed without a provider error, so a crash between capture and delivery leaves it pending and it
 is replayed on the next `session_start` or sweep. Replay repeats a signal and can never repeat work,
 because capture is settled and idempotent. A superseded attempt or a cancelled run is marked notified
 and named rather than woken.
@@ -1686,15 +1687,45 @@ candidate id and kind, `acceptance=pending`, `decision=none`, the `decide` templ
 then the retained answer `decisionBrief` read: at most `WAKE_ANSWER_BYTES` (16 384), cut on a
 character boundary, inside `<retained-answer>` markers, with the shown and total byte counts stated
 when it is a prefix. The supervisor can review from the wake-up alone; `op=collect` is needed only for
-the remainder of a longer answer. A failed one carries the reason and the recovery action. Delivery is `pi.sendUserMessage`, which returns before the session has accepted the prompt and
-reports a rejection (Pi refuses a prompt during compaction, without a model or without a credential)
-only to Pi's own error handler. Its return is therefore not a delivery. `deps.deliver` resolves true
-only once the session acknowledges that message (`WakeAcknowledgements`): an `input` event carrying a
-streaming behaviour (the message is being queued behind the running turn) or `before_agent_start` with
-the message as its prompt (a turn started on it), within `WAKE_ACK_TIMEOUT_MS` (5 000).
-`markCollectionNotified` runs only after that. An unacknowledged wake-up stays pending and is submitted
-again after a pause that doubles from `WAKE_RETRY_FLOOR_MS` (5 000) to `WAKE_RETRY_CEILING_MS`
-(60 000); a repeat can duplicate a message, never work. `pendingCollectionNotifications` — current,
+the remainder of a longer answer. A failed one carries the reason and the recovery action.
+
+Every message Wave sends to its supervisor (wake-ups, the `/delegate` supervisor contract, the
+resource-preparation contract and the `/graph resume` prompt) is a Pi custom message:
+`pi.sendMessage({customType: "delegate-graph", content, display: true, details}, {triggerTurn: true,
+deliverAs: "followUp"})`. The model receives it as user-role content with the same text as before,
+but Pi never puts a custom message in the `Follow-up:` list, the text Escape returns to the editor, or
+the editor's Up-arrow history. Wave never calls `pi.sendUserMessage`. `details.kind` is one of
+`worker-result`, `worker-result-failed`, `supervisor-contract`, `resource-preparation` or `resume`;
+`details` carries identifiers only (run, and for wake-ups operation, node, attempt key, candidate id
+and kind, answer byte count), never a credential or a host path. A renderer registered for
+`delegate-graph` shows at most two lines collapsed and the full text expanded, with terminal control
+sequences stripped. Rendering or delivering a message grants nothing.
+
+`pi.sendMessage` returns before the session has accepted the message and reports a failure only to
+Pi's error handler, so its return is not a delivery. A wake-up is acknowledged by a `message_start`
+event whose message has `role: "custom"`, `customType: "delegate-graph"` and the wake-up's
+`details.attemptKey`; matching is by attempt key, never by text. Provider-error rule: after that
+`message_start`, `markCollectionNotified` runs only when an assistant message without
+`stopReason: "error"` follows in the session. A run that ends in a provider error leaves the wake-up
+pending and does not resend it, because the message is already in the transcript; one `ctx.ui.notify`
+line says the result is waiting, and delivery is recorded at the next assistant message that completes
+without error. A wake-up submitted while the session is idle that sees no `message_start` within
+`WAKE_ACK_TIMEOUT_MS` (5 000) is not delivered and is submitted again after a pause that doubles from
+`WAKE_RETRY_FLOOR_MS` (5 000) to `WAKE_RETRY_CEILING_MS` (60 000); a repeat can duplicate a message,
+never work. A wake-up queued behind a running turn is neither timed out nor resubmitted while that turn
+runs; an in-memory registry resolved by session events tracks it, so no sweep waits on a turn.
+
+Drop rule: a queued wake-up whose run reaches `agent_settled` without its `message_start` (Escape
+clears Pi's queue) is dropped. The first drop is resubmitted once after `WAKE_RETRY_FLOOR_MS`; a
+second drop of the same attempt is held for the rest of the session, one `ctx.ui.notify` line says the
+result is waiting, and it is released as a follow-up to the next run an operator prompt starts. A held
+wake-up stays pending in the store, so `session_start` replays it after a restart. A late start of an
+earlier copy still acknowledges the attempt, so at most one duplicate message can result. The three
+command-triggered messages follow the same rule with in-memory state that ends with the session.
+
+Compaction hold: from `session_before_compact` until `session_compact` or `session_compact_failed`,
+or until `ctx.isIdle()` is observed true, no wake-up is submitted, none is recorded delivered and none
+spends retry backoff; the next sweep after the hold submits it. `pendingCollectionNotifications` — current,
 owned attempts that are settled or whose collection failed, with `collection_notified_at IS NULL` — is
 replayed at `session_start` and on each sweep, so a crash between capture and delivery, or a refused
 prompt, delays the wake-up instead of losing it. A
@@ -1807,8 +1838,9 @@ worker environment for the headless transport.
 
 Pinned external runtimes: ACPX `0.13.2` (`require-acpx.ts:REQUIRED_ACPX_VERSION`), AgentFS `0.6.4`
 (`require-agentfs.ts:REQUIRED_AGENTFS_VERSION`); `require-runtime.ts:requireRuntime` runs both and
-stops package registration on a mismatch. `pi-acp` `0.0.31`, Pi `0.84.1`/`0.84.2`, and JetBrains
-Air `262.834.44`/`262.579.44` are stated by the READMEs as the tested matrix.
+stops package registration on a mismatch. `pi-acp` `0.0.31`, Pi `1.8.0` (Node `>=22.19.0`), and JetBrains
+Air `262.834.44`/`262.579.44` (each on the Pi version its rehearsal used, as the READMEs state) are
+the tested matrix.
 
 Routing config format (`lib/routing-template.mjs:generateRoutingTemplate`): a `tiers` object with
 one entry per tier (`label`, `models[]`, `thinking`, `session`), a `roles` object mapping each graph
@@ -1839,7 +1871,10 @@ with the optional `local-fast`; the roles are `DELEGATE_GRAPH_ROLES =
   restore allowlist is `model-routing.jsonc`, `fzf.json` and `scripts/delegate-ledger`).
 - `"dependencies"`: `@anthropic-ai/sdk@0.91.1` and `@cgaravitoq/claude-code-core@0.1.0`;
   `"peerDependencies"`: `@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`,
-  `@earendil-works/pi-tui`, `typebox`; `"devDependencies"` pin Pi `0.84.1` for typechecking.
+  `@earendil-works/pi-tui`, `typebox`; `"devDependencies"` pin Pi `1.8.0` for typechecking.
+  Under pi-ai `1.8.0` a provider stream function reads the prompt and tools only from a leading
+  system message, so `scripts/vm-provider.mjs` passes its request through `normalizeContext()`;
+  a raw `Context` would silently drop the VM proposal tools.
 
 Shipped: the root `*.ts` entry points and helpers (including `agent-list.ts`, `commands.ts`,
 `contract.ts`, `delegation-identity.ts`, `graph-core.ts`, `herdr.ts`, `index.ts`, `model-failover.ts`,
