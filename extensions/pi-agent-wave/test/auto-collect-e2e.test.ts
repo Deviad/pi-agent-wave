@@ -15,7 +15,7 @@ import { selectAcpAgent } from "../lib/acpx-select.ts";
  * The end-to-end half of automatic collection: the extension is loaded for real, a run is initialized
  * through the public tool, a worker is registered exactly as dispatch registers one, and the supervisor is
  * then idle. Nothing in this file calls `collect`, `status` or the collector itself — whatever arrives in
- * `sendUserMessage` is the automatic path or nothing.
+ * `sendMessage` is the automatic path or nothing.
  */
 
 const dirs: string[] = [];
@@ -63,7 +63,8 @@ async function harness(dir: string, session: string | null, offline = false): Pr
 	const refused: string[] = [];
 	const shutdowns: (() => void)[] = [];
 	const starts: ((event: unknown, ctx: ExtensionContext) => void)[] = [];
-	const turnStarts: ((event: { type: string; prompt: string }) => void)[] = [];
+	const messageStarts: ((event: { type: string; message: Record<string, unknown> }) => void)[] = [];
+	const messageEnds: ((event: { type: string; message: Record<string, unknown> }) => void)[] = [];
 	const refusal = { remaining: 0 };
 	const fakePi = {
 		registerCommand() {},
@@ -71,21 +72,24 @@ async function harness(dir: string, session: string | null, offline = false): Pr
 		on(event: string, handler: (event?: unknown, ctx?: ExtensionContext) => void) {
 			if (event === "session_shutdown") shutdowns.push(handler);
 			if (event === "session_start") starts.push(handler);
-			if (event === "before_agent_start") turnStarts.push(handler as (event: { type: string; prompt: string }) => void);
+			if (event === "message_start") messageStarts.push(handler as (event: { type: string; message: Record<string, unknown> }) => void);
+			if (event === "message_end") messageEnds.push(handler as (event: { type: string; message: Record<string, unknown> }) => void);
 		},
 		exec: async (command: string, args: string[]) => {
 			if (offline) throw new Error("offline: no external launches");
 			const result = spawnSync(command, args, { encoding: "utf8" });
 			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 		},
-		// As Pi does it: the call returns nothing either way. An accepted prompt starts a turn, which the
-		// extension sees as `before_agent_start`; a refused one (Pi refuses during compaction) reaches only
-		// Pi's own error handler, so nothing at all comes back.
-		sendUserMessage(message: string) {
-			if (refusal.remaining > 0) { refusal.remaining -= 1; refused.push(message); return; }
-			messages.push(message);
-			for (const handler of turnStarts) handler({ type: "before_agent_start", prompt: message });
+		// As Pi does it: the call returns nothing either way. A message the session takes starts (`message_start`
+		// with the custom message) and the model answers it (`message_end` of an assistant message); one that is
+		// lost before it starts reaches only Pi's own error handler, so nothing at all comes back.
+		sendMessage(message: { customType: string; content: string; details: unknown }) {
+			if (refusal.remaining > 0) { refusal.remaining -= 1; refused.push(message.content); return; }
+			messages.push(message.content);
+			for (const handler of messageStarts) handler({ type: "message_start", message: { role: "custom", customType: message.customType, content: message.content, display: true, details: message.details, timestamp: Date.now() } });
+			for (const handler of messageEnds) handler({ type: "message_end", message: { role: "assistant", content: [], stopReason: "stop" } });
 		},
+		registerMessageRenderer() {},
 		setSessionName() {},
 	} as unknown as ExtensionAPI;
 	extension(fakePi);

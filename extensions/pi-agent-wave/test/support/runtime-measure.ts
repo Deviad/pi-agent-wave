@@ -184,7 +184,7 @@ async function loadTool(dbPath: string): Promise<{ execute: (params: Record<stri
 	let tool: { execute: (id: string, params: Record<string, unknown>, signal: unknown, onUpdate: (update: unknown) => void, ctx: unknown) => Promise<unknown> } | undefined;
 	// The extension subscribes to session_shutdown to close its interactive views; the driver has no session, so the
 	// handler is registered and never fired. Without `on` the extension throws before registering its tool.
-	extension({ registerCommand() {}, registerTool(definition: typeof tool) { tool = definition; }, exec, sendUserMessage() {}, on() {} });
+	extension({ registerCommand() {}, registerTool(definition: typeof tool) { tool = definition; }, exec, sendMessage() {}, registerMessageRenderer() {}, on() {} });
 	if (!tool) throw new Error("delegate_graph tool did not register");
 	const registered = tool;
 	return { execute: (params, onUpdate, ctx) => registered.execute("measure", params, undefined, onUpdate, ctx) };

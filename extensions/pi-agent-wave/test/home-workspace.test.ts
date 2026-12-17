@@ -301,7 +301,7 @@ describe("dispatch of a home run", () => {
 			const { default: extension } = await import(`../index.ts?home-dispatch=${Date.now()}`);
 			let tool: Record<string, any> = {};
 			extension({
-				registerCommand() {}, on() {}, sendUserMessage() {},
+				registerCommand() {}, on() {}, sendMessage() {}, registerMessageRenderer() {},
 				registerTool(definition: Record<string, any>) { tool = definition; },
 				exec: async (command: string, args: string[], options?: { cwd?: string }) => {
 					invocations.push({ command, args: [...args], cwd: options?.cwd });

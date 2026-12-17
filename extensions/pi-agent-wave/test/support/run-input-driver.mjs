@@ -55,7 +55,7 @@ extension({
 	registerTool(definition) { tool = definition; },
 	registerCommand(name, definition) { commands.set(name, definition); },
 	on(event, callback) { hooks.set(event, callback); },
-	setSessionName() {}, sendUserMessage(message) { messages.push(message); },
+	setSessionName() {}, sendMessage(message) { messages.push(message.content); }, registerMessageRenderer() {},
 	async exec(command, args, options) {
 		if (mode === "legacy" && args.includes("start") && args.includes("--task-file")) {
 			prompts.push({ cwd: options.cwd });

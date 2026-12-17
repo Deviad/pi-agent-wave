@@ -48,7 +48,7 @@ async function toolIn(dir: string): Promise<Record<string, any>> {
 			const result = spawnSync(command, args, { encoding: "utf8" });
 			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 		},
-		sendUserMessage() {},
+		sendMessage() {}, registerMessageRenderer() {},
 	} as unknown as ExtensionAPI;
 	extension(fakePi);
 	return tool;

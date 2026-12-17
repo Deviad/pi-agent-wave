@@ -117,7 +117,11 @@ describe("supervisor UX", () => {
 		const { default: delegateGraphExtension } = await import("../index.ts");
 		const commands: string[] = [];
 		const tools: Array<{ name: string; parameters: unknown }> = [];
+		const renderers: string[] = [];
 		const fakePi = {
+			registerMessageRenderer(customType: string) {
+				renderers.push(customType);
+			},
 			registerCommand(name: string) {
 				commands.push(name);
 			},
@@ -129,6 +133,7 @@ describe("supervisor UX", () => {
 		delegateGraphExtension(fakePi);
 		expect(commands).toEqual(["route", "delegate", "graph"]);
 		expect(tools.map((tool) => tool.name)).toEqual(["delegate_graph"]);
+		expect(renderers).toEqual(["delegate-graph"]);
 		const schema = JSON.stringify(tools[0]?.parameters);
 		for (const field of ["modelPolicy", "policyDigest", "selectedModel", "modelAttempt", "retryReason", "fallbackReason"]) {
 			expect(schema).toContain(`\"${field}\"`);

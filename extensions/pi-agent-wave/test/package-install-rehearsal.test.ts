@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const VERSIONS = ["0.84.1", "0.84.2"];
+const VERSIONS = ["1.8.0"];
 
 function run(command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
 	const result = spawnSync(command, args, { cwd: options.cwd, env: options.env, encoding: "utf8", timeout: 120_000 });
@@ -168,7 +168,7 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 const installTest = (globalThis as any).Bun ? test.skip : test;
 
 describe("isolated package installation", () => {
-	installTest("the exact npm tarball and supported Git source load on Pi 0.84.1 and 0.84.2", { timeout: 300_000 }, async () => {
+	installTest("the exact npm tarball and supported Git source load on Pi 1.8.0", { timeout: 300_000 }, async () => {
 		const root = await mkdtemp(join(tmpdir(), "pi-agent-wave-install-"));
 		let gitServer: ReturnType<typeof spawn> | undefined;
 		let failure: unknown;

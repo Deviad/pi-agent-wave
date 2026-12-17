@@ -122,7 +122,7 @@ async function withOrphan(transientAttempts: number, body: (input: { runId: stri
 		const { default: extension } = await import(`../index.ts?liveness=${Date.now()}-${transientAttempts}`);
 		let tool: Record<string, any> = {};
 		extension({
-			registerCommand() {}, on() {}, sendUserMessage() {},
+			registerCommand() {}, on() {}, sendMessage() {}, registerMessageRenderer() {},
 			registerTool(definition: Record<string, any>) { tool = definition; },
 			exec: async (command: string, args: string[]) => {
 				const result = spawnSync(command, args, { encoding: "utf8" });

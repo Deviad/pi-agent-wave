@@ -62,7 +62,7 @@ Not measured, read from code only or unknown:
 - [x] `specification.md` states: delivery through `pi.sendMessage`, acknowledgement at `message_start`, the provider-error rule, the drop rule (one resubmission, then hold), and the compaction hold
 - [x] `specification.md:1810` and `:1842` name Pi `1.8.0` instead of `0.84.1`/`0.84.2`
 - [x] `product.md:147` no longer says the contract is sent "as a user message through `pi.sendUserMessage`"
-- [ ] This commit changes no file under `extensions/pi-agent-wave/`
+- [x] This commit changes no file under `extensions/pi-agent-wave/`
 - [x] `git diff --check` passes
 
 ### US-002: Move the supported Pi version to 1.8.0

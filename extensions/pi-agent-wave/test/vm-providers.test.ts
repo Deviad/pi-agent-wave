@@ -5,6 +5,7 @@ import * as zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
 import { route, propose, codexCatalogEntry } from '../scripts/vm-provider.mjs';
+import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 
 test('Claude rejection categories expose neither server detail nor credentials', async () => {
 	const binding = route('claude-code/claude-opus-5-5');
@@ -26,6 +27,11 @@ test('VM keeps Codex HTTP status when the SDK strips the prefix', async () => {
 		},
 	})), { message: 'VM provider HTTP 400 unsupported model' });
 });
+
+/** Tools a Responses request declares: top-level, or (Pi 1.8.0, `supportsAdditionalTools`) in an `additional_tools` input item. */
+function requestTools(body: { tools?: { name: string }[]; input?: { type?: string; tools?: { name: string }[] }[] }): { name: string }[] {
+	return [...(body.tools ?? []), ...(body.input ?? []).flatMap((item) => (item.type === 'additional_tools' ? item.tools ?? [] : []))];
+}
 
 const custom = 'openai-codex/test-next-model';
 const entry = { id: custom.split('/')[1], name: 'Test model', api: 'openai-codex-responses', contextWindow: 42000, maxTokens: 3000 };
@@ -49,7 +55,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 		assert.equal(`${binding.model.provider}/${binding.model.id}`, selected);
 		assert.throws(() => route(`${selected}-unknown`, catalog));
 		const response = await propose(binding, 'system', 'input', 'synthetic', 'high', (model, context, options) => {
-			assert.equal(context.tools, undefined);
+			assert.deepEqual(getCurrentTools(context.messages), []);
 			assert.equal(options.apiKey, 'synthetic');
 			assert.equal(options.reasoning, 'high');
 			return { [Symbol.asyncIterator]: async function* () {}, result: async () => ({ role: 'assistant', provider: model.provider, model: model.id, stopReason: 'stop', content: [{ type: 'text', text: 'ok' }] }) };
@@ -87,7 +93,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			const bytes = Buffer.concat(chunks);
 			request = (req.headers['content-encoding'] === 'zstd' ? zlib.zstdDecompressSync(bytes) : bytes).toString();
 			res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-			const name = JSON.parse(request).tools?.[0]?.name;
+			const name = requestTools(JSON.parse(request))[0]?.name;
 			const args = JSON.stringify({ answer: 'native' });
 			const fn = { type: 'function_call', name, id: 'fc_1', call_id: 'call_1', arguments: args };
 			const stream = !name ? events : selected.startsWith('claude-code/') ? [
@@ -117,7 +123,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 				assert.equal(response.content[0].text, 'ok');
 				const body = JSON.parse(request);
 				assert.equal(body.model, selected.split('/')[1]);
-				assert.equal(body.tools?.length ?? 0, 0);
+				assert.equal(requestTools(body).length, 0);
 				if (selected === custom) assert.equal(body.reasoning.effort, effort);
 				const tools = toolsFor({ readOnly: true });
 				const native = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, effort,

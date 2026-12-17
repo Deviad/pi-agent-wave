@@ -38,7 +38,7 @@ test("branch dispatch: tip revision, no projection file for the write successor"
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0] | undefined;
 	const launches: { runDir: string; build: { revision: string; owned: string[] }; applied: unknown; identity: ReturnType<typeof resolveAcpxPlan> }[] = [];
 	extension({
-		registerCommand() {}, registerTool(definition) { tool = definition; }, on() {}, sendUserMessage() {},
+		registerCommand() {}, registerTool(definition) { tool = definition; }, on() {}, sendMessage() {}, registerMessageRenderer() {},
 		exec: async (executable: string, args: string[], options?: { cwd?: string }) => {
 			if (args.includes("start")) {
 				const get = (name: string) => { const i = args.indexOf(name); assert.ok(i >= 0, name); return args[i + 1]; };

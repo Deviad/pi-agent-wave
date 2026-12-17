@@ -148,7 +148,8 @@ export default function cmuxPiSessionExtension(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    sendHook("prompt-submit", ctx, { prompt: event.prompt });
+    // A run started by a custom message (a Wave wake-up or contract) carries no operator prompt.
+    sendHook("prompt-submit", ctx, event.messageType === "user" ? { prompt: event.prompt } : {});
   });
 
   pi.on("agent_end", async (event, ctx) => {

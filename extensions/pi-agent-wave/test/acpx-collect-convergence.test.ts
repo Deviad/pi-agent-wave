@@ -42,7 +42,7 @@ async function toolIn(dir: string, models: string[] = ["openai-codex/gpt-5.6-sol
 			const result = spawnSync(command, args, { encoding: "utf8", cwd: options?.cwd });
 			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 		},
-		sendUserMessage() {},
+		sendMessage() {}, registerMessageRenderer() {},
 	} as unknown as ExtensionAPI;
 	extension(fakePi);
 	return { get tool() { return tool; } };

@@ -106,9 +106,10 @@ describe("package documentation", () => {
 			"pi-fzf",
 			"delegate-model",
 			"route-picker.ts",
-			"0.84.1",
-			"0.84.2",
+			"1.8.0",
+			">=22.19.0",
 		]) expect(readme).toContain(text);
+		for (const text of ["`0.84.1` or `0.84.2`", "| Pi | `0.84.1`, `0.84.2` |"]) expect(readme.includes(text)).toBe(false);
 		for (const text of ["dry-run", "--force", "--non-interactive", "local-fast", "--json", "migration-backups/pi-agent-wave-init"]) {
 			expect(normalized).toContain(text);
 		}

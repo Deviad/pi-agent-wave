@@ -59,7 +59,7 @@ async function loadTool(dbPath: string) {
 	const { default: extension } = await import(`../../index.ts?secondwrite=${Date.now()}`);
 	let tool: any;
 	const exec = (command: string, argv: string[], options?: { cwd?: string }) => new Promise((done) => { execFile(command, argv, { cwd: options?.cwd, env: process.env, maxBuffer: 256 * 1024 * 1024 }, (error: any, stdout: any, stderr: any) => done({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), killed: false })); });
-	extension({ registerCommand() {}, registerTool(d: any) { tool = d; }, exec, sendUserMessage() {}, on() {} });
+	extension({ registerCommand() {}, registerTool(d: any) { tool = d; }, exec, sendMessage() {}, registerMessageRenderer() {}, on() {} });
 	if (!tool) throw new Error("delegate_graph tool did not register");
 	return { execute: (params: Record<string, unknown>, onUpdate: (u: unknown) => void, ctx: unknown) => tool.execute("second-write", params, undefined, onUpdate, ctx) };
 }

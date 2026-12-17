@@ -204,7 +204,7 @@ If the supervisor restarts after the automatic capture budget expires, it checks
 
 ## Requirements
 
-- Pi `0.84.1` or `0.84.2`.
+- Pi `1.8.0`, which requires Node `>=22.19.0`.
 - ACPX `0.13.2`.
 - Apple silicon and the pinned VM images described in [Restricted VM dispatch](extensions/pi-agent-wave/README.md#restricted-vm-dispatch).
 - For JetBrains Air: `pi-acp` `0.0.31` and an absolute Node/npx path.
@@ -362,11 +362,11 @@ Workers are confined by AgentFS, which limits writes to the overlay but not read
 
 | Component | Tested version |
 | --- | --- |
-| Pi | `0.84.1`, `0.84.2` |
+| Pi | `1.8.0` (Node `>=22.19.0`) |
 | ACPX | `0.13.2` |
 | AgentFS | `0.6.4` |
 | pi-acp | `0.0.31` |
-| JetBrains Air | `262.834.44` rehearsed 2026-09-20; `262.579.44` rehearsed 2026-09-01 |
+| JetBrains Air | `262.834.44` rehearsed 2026-09-20 on Pi `0.85.1`; `262.579.44` rehearsed 2026-09-01 on Pi `0.84.1`; not rehearsed on Pi `1.8.0` |
 
 JetBrains Air support is proven by installed-application rehearsals on 2026-09-01 and 2026-09-20 (their record was carried by the PRD set that `specification.md` replaced, whose history is in git): Air starts and owns Pi as its ACP agent through `pi-acp` `0.0.31`, with no Herdr process, workspace, tab, pane or environment variable required and no Herdr resource created. The 2026-09-20 rehearsal ran on Air `262.834.44` with Pi `0.85.1` and covered a research run to terminal, a mid-flight cancellation, a recovery through retry exhaustion and an operator abort, a build run to `review PASS` → `test GREEN` → `audit PASS` with both implement operations integrated, and a **second Air task** reading the first task's run; its evidence is `agent-output/air-headless-orchestration/air-e2e.json` with the graph it was read from under `air-e2e-artifacts/v3-20260920/retained/`. ACP clients that expose no Pi slash commands drive the identical flows through the `delegate_graph` tool.
 

@@ -28,7 +28,8 @@ import routePicker from "./route-picker.ts";
 import { requireRuntime } from "./require-runtime.ts";
 import { GraphStore, roleForNode } from "./store.ts";
 import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, processLabel, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation } from "./agent-list.ts";
-import { collectDeadlineMs, collectIntervalMs, serializeCollection, WakeAcknowledgements, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import { collectDeadlineMs, collectIntervalMs, serializeCollection, WAKE_ACK_TIMEOUT_MS, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import { commandDetails, renderSupervisorMessage, SUPERVISOR_MESSAGE_TYPE, SupervisorMessenger, summaryLine, type SupervisorMessage } from "./lib/supervisor-messages.ts";
 import { waitForCollectionLock } from "./lib/collection-lock.ts";
 import { parseAcpAgent } from "./lib/acpx-types.ts";
 import { parseWorkerTransportKind } from "./lib/worker-transport.ts";
@@ -893,8 +894,48 @@ const VERDICT_TAIL_BYTES = 4 * 1024;
  * finish and stopped as soon as it owns nothing active, so an idle supervisor leaves no timer behind.
  */
 let autoCollector: WorkerCollector | null = null;
-/** Wake-ups submitted to the session and not yet acknowledged by its `input` or `before_agent_start` event. */
-const wakeAcknowledgements = new WakeAcknowledgements();
+/** Every Wave message handed to the session and not yet answered by the model; resolved by session events. */
+const supervisorMessenger = new SupervisorMessenger({ ackTimeoutMs: WAKE_ACK_TIMEOUT_MS, dropRetryMs: WAKE_RETRY_FLOOR_MS });
+
+/**
+ * Sends Wave's messages to the supervising model as Pi custom messages, never as user messages, so they stay
+ * out of the editor, the `Follow-up:` list and the Up-arrow history. The model receives the same text.
+ */
+function attachMessenger(pi: ExtensionAPI, ctx: ExtensionContext | undefined): void {
+	supervisorMessenger.attach(messengerSessionFor(pi, ctx));
+}
+
+/**
+ * One messenger session per extension instance: Pi may hand every event a fresh context object, so the
+ * session is keyed by the API and only its context is refreshed. Pending state resets at `session_start`
+ * and `session_shutdown`, never because a context object changed.
+ */
+const messengerSessions = new WeakMap<object, { send: (message: SupervisorMessage) => void; isIdle: () => boolean; notify: (text: string) => void; ctx: ExtensionContext | undefined }>();
+function messengerSessionFor(pi: ExtensionAPI, ctx: ExtensionContext | undefined) {
+	let session = messengerSessions.get(pi);
+	if (!session) {
+		const created: { send: (message: SupervisorMessage) => void; isIdle: () => boolean; notify: (text: string) => void; ctx: ExtensionContext | undefined } = {
+			ctx,
+			send: (message: SupervisorMessage) => pi.sendMessage({ customType: SUPERVISOR_MESSAGE_TYPE, content: message.content, display: true, details: message.details }, { triggerTurn: true, deliverAs: "followUp" }),
+			// A context without `isIdle` (an older host or a test double) is treated as idle: the message must start.
+			isIdle: () => { try { return typeof created.ctx?.isIdle === "function" ? created.ctx.isIdle() : true; } catch { return true; } },
+			notify: (text: string) => { try { created.ctx?.ui?.notify(text, "info"); } catch { /* a UI failure never blocks delivery */ } },
+		};
+		session = created;
+		messengerSessions.set(pi, session);
+	}
+	if (ctx) session.ctx = ctx;
+	return session;
+}
+
+/** A command-triggered message: same submission rules, with pending state that ends with the session. */
+function sendSupervisorMessage(pi: ExtensionAPI, ctx: ExtensionContext, message: SupervisorMessage): void {
+	attachMessenger(pi, ctx);
+	void supervisorMessenger.submit(message).then((result) => {
+		if (result === "not-acknowledged") ctx.ui?.notify?.(`${summaryLine(message.content, message.details)}: the session did not start it; run the command again`, "warning");
+		if (result === "compaction-hold") ctx.ui?.notify?.(`${summaryLine(message.content, message.details)}: Pi is compacting; run the command again when it finishes`, "warning");
+	});
+}
 /** How long a manual `op=collect` waits for another process that is collecting the same attempt. */
 const MANUAL_COLLECT_LOCK_WAIT_MS = 10 * 60_000;
 let autoCollectorOwner: string | null = null;
@@ -970,12 +1011,14 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 		collect: (candidate: CollectionCandidate, limits: CollectionLimits) => collectOwnedAttempt(store(), pi, candidate, limits),
 		recoverPublished: candidate => recoverPublishedSettlement(store(), candidate),
 		brief: (runId, operationId, attempt) => decisionBrief(store(), runId, operationId, attempt),
-		deliver: async (message: string) => {
-			// In-session only: the queued user message is the wake. `sendUserMessage` returns before the session
-			// has taken the prompt, so the delivery counts only once the session's own event acknowledges it.
-			const accepted = await wakeAcknowledgements.submit(message, (text) => pi.sendUserMessage(text, { deliverAs: "followUp" }));
-			if (accepted) { try { ctx?.ui?.notify(message.split("\n")[0], "info"); } catch { /* a UI failure never blocks the wake */ } }
-			return accepted;
+		deliver: async (message: SupervisorMessage, confirm: () => void) => {
+			// In-session only: the custom message is the wake. `sendMessage` returns before the session has taken
+			// it, so the messenger counts it only at its `message_start` and records it after a successful turn.
+			attachMessenger(pi, ctx);
+			return supervisorMessenger.submit(message, () => {
+				confirm();
+				try { ctx?.ui?.notify(message.content.split("\n")[0], "info"); } catch { /* a UI failure never blocks the wake */ }
+			});
 		},
 		// The session this collector was built for must still be the one the context reports.
 		active: () => collectorOwnerOf(ctx).owner === owner,
@@ -1289,7 +1332,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	const graphTool: ToolDefinition<typeof GraphParams> = {
+	const graphTool = {
 		name: "delegate_graph",
 		label: "Delegate Graph",
 		description:
@@ -1309,7 +1352,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			"On runtime-v1 runs a failed or interrupted attempt is replaced only through op=retry, which applies the frozen same-model budget and chain fallback; an exited attempt must be decided with op=decide.",
 		],
 		parameters: GraphParams,
-		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
+		// Typed with the base context: authorized successors and automatic replacement call it with an ExtensionContext.
+		async execute(_toolCallId, params, _signal, onUpdate, ctx: ExtensionContext) {
 			try {
 				const graphStore = getStore();
 				// Every graph call by a session with an identity re-arms its collector: a dispatch, a retry and a resume
@@ -1739,8 +1783,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				return textResult({ error: error instanceof Error ? error.message : String(error), ...(error instanceof TaskPreparationError ? { pathIssues: error.pathIssues } : {}) });
 			}
 		},
-	};
+	} satisfies ToolDefinition<typeof GraphParams>;
 	pi.registerTool(graphTool);
+	pi.registerMessageRenderer(SUPERVISOR_MESSAGE_TYPE, (message, options, theme) => renderSupervisorMessage(message, options, theme));
 
 	pi.registerCommand("delegate", {
 		description: "Start a build or research delegation graph.",
@@ -1756,16 +1801,19 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				const state = initializePreparedRun(getStore(), { story, graph: selected.graph, task: selected.task, supervisorSessionId: ctx.sessionManager?.getSessionId?.() }, resolved, ctx.cwd ?? process.cwd());
 				rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
 				pi.setSessionName(`delegate: ${story}`);
-				pi.sendUserMessage(supervisorContract(state.runId, selected.graph, selected.task, getStore().policy(state.runId)));
+				sendSupervisorMessage(pi, ctx, { content: supervisorContract(state.runId, selected.graph, selected.task, getStore().policy(state.runId)), details: commandDetails("supervisor-contract", { runId: state.runId, graph: selected.graph }) });
 			} catch (error) {
 				if (!(error instanceof TaskPreparationError)) throw error;
-				pi.sendUserMessage(resourcePreparationContract({ story, graph: selected.graph, task: selected.task, modelPolicy: policyInput, dispatchWorkspaceRoot: realpathSync(ctx.cwd ?? process.cwd()) }, error.pathIssues));
+				sendSupervisorMessage(pi, ctx, { content: resourcePreparationContract({ story, graph: selected.graph, task: selected.task, modelPolicy: policyInput, dispatchWorkspaceRoot: realpathSync(ctx.cwd ?? process.cwd()) }, error.pathIssues), details: commandDetails("resource-preparation", { graph: selected.graph }) });
 			}
 		},
 	});
 
 	// A resumed session parks nothing: arming here replays any delivery a shutdown interrupted, with no tool call.
 	pi.on("session_start", async (_event, ctx) => {
+		// A new session starts with no message in flight: what the store still holds pending is replayed by the sweep.
+		supervisorMessenger.reset();
+		attachMessenger(pi, ctx);
 		await checkClaudeHeaders(ctx, false);
 		ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 		const session = ctx.sessionManager?.getSessionId?.();
@@ -1785,10 +1833,14 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			await advance(runId, ctx);
 		}
 	});
-	// The session's acknowledgement of a wake-up: queued behind a running turn, or a turn started on it.
-	pi.on("input", (event) => { if (event.streamingBehavior) wakeAcknowledgements.acknowledge(event.text); });
-	pi.on("before_agent_start", (event) => { wakeAcknowledgements.acknowledge(event.prompt); });
-	pi.on("session_shutdown", () => { closeAgentList("session ended"); stopFollow("session ended"); stopAutoCollector(); });
+	// The session's own account of Wave's messages: started, answered, dropped, or held during compaction.
+	pi.on("message_start", (event) => { supervisorMessenger.messageStart(event.message); });
+	pi.on("message_end", (event) => { supervisorMessenger.messageEnd(event.message); });
+	pi.on("agent_settled", () => { supervisorMessenger.agentSettled(); });
+	pi.on("session_before_compact", () => { supervisorMessenger.beginCompaction(); });
+	pi.on("session_compact", () => { supervisorMessenger.endCompaction(); });
+	pi.on("session_compact_failed", () => { supervisorMessenger.endCompaction(); });
+	pi.on("session_shutdown", () => { closeAgentList("session ended"); stopFollow("session ended"); stopAutoCollector(); supervisorMessenger.reset(); });
 
 	pi.registerCommand("graph", {
 		description: "Inspect, focus, resume, or prune Delegate Graph runs.",
@@ -1836,7 +1888,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const operationId = required(rest[1], "operationId");
 					const state = graphStore.retryRuntimeAttempt({ runId, operationId, approved: true }).state;
 					const digest = graphStore.policy(runId).digest;
-					pi.sendUserMessage(`Resume Delegate Graph run ${runId}, operation ${operationId}, with stored policy digest ${digest}. Do not open a picker or re-resolve routes. Call delegate_graph op=next and continue from its frozen modelPolicy, policyDigest, and route.`);
+					sendSupervisorMessage(pi, ctx, { content: `Resume Delegate Graph run ${runId}, operation ${operationId}, with stored policy digest ${digest}. Do not open a picker or re-resolve routes. Call delegate_graph op=next and continue from its frozen modelPolicy, policyDigest, and route.`, details: commandDetails("resume", { runId, operationId, graph: graphStore.getRun(runId).graph_name }) });
 					ctx.ui.notify(`resumed ${state.runId}`, "info");
 					return;
 				}

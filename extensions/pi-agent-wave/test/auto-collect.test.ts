@@ -8,9 +8,10 @@ import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
 import { spawn } from "node:child_process";
-import { captureMessage, collectionInFlight, failureMessage, sweepAutoCollection, WAKE_ANSWER_BYTES, WAKE_RETRY_FLOOR_MS, WakeAcknowledgements, WorkerCollector, type CollectionCandidate, type CollectionLimits, type SweepDependencies } from "../lib/auto-collect.ts";
+import { captureMessage, collectionInFlight, failureMessage, sweepAutoCollection, WAKE_ANSWER_BYTES, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits, type SweepDependencies } from "../lib/auto-collect.ts";
 import { collectionLockHolder, collectionLockPath, tryCollectionLock, waitForCollectionLock } from "../lib/collection-lock.ts";
 import { CURRENT_SCHEMA_VERSION } from "../store.ts";
+import type { SupervisorMessageDetails } from "../lib/supervisor-messages.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -91,7 +92,8 @@ function deps(fixture: Fixture, overrides: Partial<SweepDependencies> = {}): Swe
 		runIds: () => fixture.store.runsForSupervisor(SESSION),
 		collect: async (candidate) => { collected.push(candidate.attemptKey); return captureAnswer(fixture.store)(candidate); },
 		brief: () => ({ node: "thinker_plan", decide: { op: "decide", runId: fixture.runId, operationId: fixture.operationId, decision: "accepted | rejected", payload: { slices: [] } }, note: "Derive payload.slices from the retained answer." }),
-		deliver: (message) => { delivered.push(message); return true; },
+		// A session that starts the message and answers it without a provider error at once.
+		deliver: (message, confirm) => { delivered.push(message.content); confirm(); return "started"; },
 		processes: () => [],
 		now: () => fixture.clock.now,
 	};
@@ -368,7 +370,7 @@ describe("automatic worker collection", () => {
 		const rejected = fixture({ writeResult: true });
 		let accept = false;
 		const submissions: string[] = [];
-		const dependencies = deps(rejected, { deliver: (message) => { submissions.push(message); return accept; } });
+		const dependencies = deps(rejected, { deliver: (message, confirm) => { submissions.push(message.content); if (!accept) return "not-acknowledged"; confirm(); return "started"; } });
 
 		const first = await sweepAutoCollection(dependencies);
 		assert.deepEqual(first.collected, [rejected.attemptKey]);
@@ -389,15 +391,36 @@ describe("automatic worker collection", () => {
 		assert.deepEqual((await sweepAutoCollection(dependencies)).delivered, []);
 	});
 
-	test("a submission counts only when the session acknowledges that message", async () => {
-		const acknowledgements = new WakeAcknowledgements();
-		// Pi's sendUserMessage returns at once whether or not the prompt is accepted; a rejection reaches only Pi's own error handler.
-		assert.equal(await acknowledgements.submit("wake A", () => {}, 40), false, "returning from the send proves nothing");
-		const accepted = acknowledgements.submit("wake B", () => { queueMicrotask(() => acknowledgements.acknowledge("wake B")); }, 1000);
-		acknowledgements.acknowledge("some other input");
-		assert.equal(await accepted, true);
-		assert.equal(await acknowledgements.submit("wake C", () => { throw new Error("send refused"); }, 1000), false);
-		acknowledgements.acknowledge("wake A");
+	test("a wake-up started but not yet answered stays pending and is not resubmitted", async () => {
+		const waiting = fixture({ writeResult: true });
+		let confirmLater: () => void = () => {};
+		const submissions: string[] = [];
+		const dependencies = deps(waiting, { deliver: (message, confirm) => { submissions.push(message.content); confirmLater = confirm; return "started"; } });
+		const first = await sweepAutoCollection(dependencies);
+		assert.deepEqual(first.delivered, [], "a start alone is not a delivery");
+		assert.equal(waiting.store.collectionState(waiting.attemptKey).notifiedAt, null);
+		waiting.clock.now += WAKE_RETRY_FLOOR_MS * 4;
+		await sweepAutoCollection(dependencies);
+		assert.equal(submissions.length, 2, "the store still holds it pending; the session's messenger, not the sweep, suppresses duplicates");
+		confirmLater();
+		assert.notEqual(waiting.store.collectionState(waiting.attemptKey).notifiedAt, null, "recorded once the model answered it");
+		assert.deepEqual((await sweepAutoCollection(dependencies)).delivered, []);
+	});
+
+	test("the wake-up carries identifiers only in its details", async () => {
+		const shaped = fixture({ writeResult: true });
+		const details: SupervisorMessageDetails[] = [];
+		await sweepAutoCollection(deps(shaped, { deliver: (message, confirm) => { details.push(message.details); confirm(); return "started"; } }));
+		assert.equal(details.length, 1);
+		const recorded = details[0];
+		assert.equal(recorded.kind, "worker-result");
+		assert.equal(recorded.deliveryKey, shaped.attemptKey);
+		assert.equal(recorded.attemptKey, shaped.attemptKey);
+		assert.equal(recorded.runId, shaped.runId);
+		assert.equal(recorded.operationId, shaped.operationId);
+		assert.equal(typeof recorded.answerBytes, "number");
+		// An attempt key names a model route (`provider/model`), which is not a host path.
+		for (const value of Object.values(recorded)) assert.ok(typeof value !== "string" || !(value.includes(shaped.root) || value.startsWith("/") || value.includes(tmpdir())), `no host path in details: ${String(value)}`);
 	});
 
 	test("an attempt another process is collecting is left to it, and its capture is not repeated", async () => {

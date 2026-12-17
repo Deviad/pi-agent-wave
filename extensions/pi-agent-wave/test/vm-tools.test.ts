@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
 import { propose } from '../scripts/vm-provider.mjs';
+import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 
 const plan = { node: 'thinker_plan', readOnly: true, reads: 2, check: true };
 const slice = { id: 'ui', name: 'UI', task: 'build', ownedPaths: ['screen.ts'] };
@@ -13,7 +14,7 @@ async function streamPlan(raw: string) {
 	const message = { role: 'assistant', provider: 'fixture', model: 'model', stopReason: 'toolUse', content: [native] };
 	const binding = { model: { provider: 'fixture', id: 'model' } };
 	const result = await propose(binding, '', '', 'synthetic', 'off', (_, context) => {
-		assert.deepEqual(context.tools, tools);
+		assert.deepEqual(getCurrentTools(context.messages), tools);
 		return {
 			result: async () => message,
 			async *[Symbol.asyncIterator]() {

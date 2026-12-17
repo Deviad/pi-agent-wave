@@ -33,7 +33,7 @@ describe("cmux session companion", () => {
 	test("forwards session, prompt, and stop metadata when cmux is present", async () => {
 		const h = await harness();
 		await h.handlers.get("session_start")?.({}, h.ctx);
-		await h.handlers.get("before_agent_start")?.({ prompt: "do work" }, h.ctx);
+		await h.handlers.get("before_agent_start")?.({ messageType: "user", prompt: "do work" }, h.ctx);
 		await h.handlers.get("agent_end")?.({ messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] }, h.ctx);
 		const calls = (await readFile(h.output, "utf8")).trim().split("\n").map(JSON.parse);
 		expect(calls.map((call: any) => call.argv)).toEqual([
@@ -45,6 +45,21 @@ describe("cmux session companion", () => {
 		expect(JSON.parse(calls[1].input)).toMatchObject({ session_id: "session-123", prompt: "do work" });
 		expect(JSON.parse(calls[2].input).last_assistant_message).toBe("done");
 		expect(calls.every((call: any) => call.launchKind === "pi")).toBe(true);
+	});
+
+	test("sends prompt-submit without a prompt for a run a custom message started", async () => {
+		const h = await harness();
+		await h.handlers.get("before_agent_start")?.({ messageType: "custom", message: { role: "custom", customType: "delegate-graph", content: "wake-up text", display: true, timestamp: 0 } }, h.ctx);
+		await h.handlers.get("agent_end")?.({ messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] }, h.ctx);
+		const calls: { argv: string[]; input: string }[] = (await readFile(h.output, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+		expect(calls.map((call) => call.argv)).toEqual([
+			["hooks", "pi", "prompt-submit"],
+			["hooks", "pi", "stop"],
+		]);
+		const submitted = JSON.parse(calls[0].input);
+		expect(submitted.session_id).toBe("session-123");
+		expect("prompt" in submitted).toBe(false);
+		expect(calls[0].input.includes("wake-up text")).toBe(false);
 	});
 
 	test("is a no-op when cmux metadata is absent or hooks are disabled", async () => {

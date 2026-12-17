@@ -5,6 +5,7 @@ import type { CollectionNotificationTarget } from "../types.ts";
 import type { RuntimeAttempt } from "./runtime-results.ts";
 import { readProcessTable, workerLiveness, type Liveness } from "./liveness.ts";
 import { tryCollectionLock } from "./collection-lock.ts";
+import type { SubmissionResult, SupervisorMessage, SupervisorMessageDetails } from "./supervisor-messages.ts";
 
 /**
  * Automatic collection: the run owner captures a finished worker's result and wakes the supervisor,
@@ -29,9 +30,9 @@ export const AUTO_COLLECT_MAX_ATTEMPTS = 5;
 export const AUTO_COLLECT_MIN_TIMEOUT_MS = 1000;
 /** How long a timed-out collection may take to stop before it is reported while still holding its lock. */
 export const AUTO_COLLECT_STOP_GRACE_MS = 10_000;
-/** How long a submitted wake-up may go unacknowledged by the session before it counts as not delivered. */
+/** How long a wake-up submitted to an idle session may wait for its `message_start` before it counts as not delivered. */
 export const WAKE_ACK_TIMEOUT_MS = 5000;
-/** The first and the longest pause before a wake-up the session did not acknowledge is submitted again. */
+/** The first and the longest pause before a wake-up an idle session did not start is submitted again. */
 export const WAKE_RETRY_FLOOR_MS = 5000;
 export const WAKE_RETRY_CEILING_MS = 60_000;
 /** The most of a retained answer a wake-up carries; the rest stays one `op=collect` away. */
@@ -92,11 +93,12 @@ export interface SweepDependencies {
 	readonly stopGraceMs?: number;
 	readonly brief: CollectionBrief;
 	/**
-	 * Hands the supervisor one message and reports whether the session took it. `false` means it was not
-	 * acknowledged (rejected, or no confirmation in time): the wake-up then stays pending and is submitted
-	 * again later. Returning from a call that merely started a submission is not an acknowledgement.
+	 * Hands the supervisor one message and reports what the session has said about it so far. Returning
+	 * from a call that merely started a submission is not a delivery: `confirm` is called, once, when the
+	 * session started the message and the model answered it without a provider error, and only then is the
+	 * delivery recorded. `not-acknowledged` is the one result that backs off before the next submission.
 	 */
-	readonly deliver: (message: string) => boolean | Promise<boolean>;
+	readonly deliver: (message: SupervisorMessage, confirm: () => void) => SubmissionResult | Promise<SubmissionResult>;
 	readonly processes?: () => readonly string[] | null;
 	readonly now?: () => number;
 	readonly deadlineMs?: number;
@@ -142,40 +144,7 @@ export function collectionInFlight(attemptKey: string): boolean {
 	return collectionQueues.has(attemptKey);
 }
 
-/**
- * Acknowledgements for submitted wake-ups. Pi's `sendUserMessage` returns before the session has accepted
- * the prompt and reports a rejection (compaction in progress, no model, no credential) only to its own error
- * handler, so its return proves nothing. The session's own events do: an `input` event that carries a
- * streaming behaviour means the message is being queued behind the running turn, and `before_agent_start`
- * with the message as its prompt means a turn started on it. The extension forwards both to `acknowledge`.
- */
-export class WakeAcknowledgements {
-	private readonly waiting = new Map<string, ((accepted: boolean) => void)[]>();
-
-	/** Submits through `send` and resolves true once `acknowledge(message)` is called, false after `timeoutMs`. */
-	submit(message: string, send: (message: string) => void, timeoutMs: number = WAKE_ACK_TIMEOUT_MS): Promise<boolean> {
-		return new Promise<boolean>((resolve) => {
-			let settle: (accepted: boolean) => void = () => {};
-			const timer = setTimeout(() => settle(false), timeoutMs);
-			timer.unref?.();
-			settle = (accepted) => {
-				clearTimeout(timer);
-				const rest = (this.waiting.get(message) ?? []).filter((entry) => entry !== settle);
-				if (rest.length) this.waiting.set(message, rest); else this.waiting.delete(message);
-				resolve(accepted);
-			};
-			this.waiting.set(message, [...(this.waiting.get(message) ?? []), settle]);
-			try { send(message); } catch { settle(false); }
-		});
-	}
-
-	/** The session took a message with this text; the oldest submission of it is acknowledged. */
-	acknowledge(text: string): void {
-		this.waiting.get(text)?.[0]?.(true);
-	}
-}
-
-/** Wake-ups being submitted right now, and when one the session did not acknowledge may be submitted again. */
+/** Wake-ups being submitted right now, and when one an idle session did not start may be submitted again. */
 const deliveriesInFlight = new Set<string>();
 const deliveryRetry = new Map<string, { notBefore: number; pauseMs: number }>();
 
@@ -201,7 +170,7 @@ function wakeAnswer(brief: Record<string, unknown>): string[] {
 }
 
 /** The message that wakes the owner after a candidate was captured; it decides nothing and creates no successor. */
-export function captureMessage(runId: string, operationId: string, attempt: RuntimeAttempt, brief: Record<string, unknown>): string {
+export function captureMessage(runId: string, operationId: string, attempt: Pick<RuntimeAttempt, "attemptKey" | "candidateId" | "candidate" | "processState" | "acceptance">, brief: Record<string, unknown>): string {
 	const node = typeof brief.node === "string" ? brief.node : "unknown";
 	const decide = JSON.stringify(brief.decide ?? { op: "decide", runId, operationId });
 	const lines = [
@@ -436,11 +405,12 @@ function failCollection(deps: SweepDependencies, report: SweepReport, candidate:
 }
 
 /**
- * Wakes the owner for one attempt and records the delivery once the session has acknowledged it. A
+ * Wakes the owner for one attempt. The delivery is recorded only through the `confirm` callback, which the
+ * caller runs once the session started the message and the model answered it without a provider error;
+ * nothing here waits for that, so a wake-up queued behind a long turn never holds a sweep open. A
  * superseded attempt or a run that is no longer active is marked notified without a message: a late signal
- * must never revive or advance work that no longer exists. A wake-up the session did not acknowledge stays
- * pending and is submitted again after a growing pause, so a rejected prompt (Pi refuses one during
- * compaction) delays the wake-up instead of losing it; a repeat can duplicate a message, never work.
+ * must never revive or advance work that no longer exists. A wake-up an idle session did not start stays
+ * pending and is submitted again after a growing pause; a repeat can duplicate a message, never work.
  */
 async function deliverPending(deps: SweepDependencies, target: CollectionNotificationTarget, report: SweepReport, clock: () => number): Promise<boolean> {
 	const store = deps.store;
@@ -466,36 +436,48 @@ async function deliverPending(deps: SweepDependencies, target: CollectionNotific
 		return false;
 	}
 	const operation = store.getOperation(target.operationId);
-	let message: string;
+	let content: string;
+	let details: SupervisorMessageDetails;
+	const identity = { deliveryKey: attemptKey, runId: target.runId, operationId: target.operationId, node: operation.node, attemptKey };
 	if (attempt.candidate) {
-		message = captureMessage(target.runId, target.operationId, attempt, deps.brief(target.runId, target.operationId, attempt));
+		const brief = deps.brief(target.runId, target.operationId, attempt);
+		content = captureMessage(target.runId, target.operationId, attempt, brief);
+		const answer = brief.answer;
+		const answerBytes = typeof brief.answerBytes === "number" ? brief.answerBytes : typeof answer === "string" ? Buffer.byteLength(answer) : 0;
+		details = { kind: "worker-result", ...identity, candidateId: attempt.candidateId ?? null, candidateKind: attempt.candidate.kind ?? null, answerBytes };
 	} else if (attempt.outcome) {
-		message = failureMessage(target.runId, target.operationId, operation.node, attemptKey, attempt.outcome.kind === "failed" ? attempt.outcome.error : `worker ${attempt.processState} with no candidate`, CAPTURE_RECOVERY);
+		content = failureMessage(target.runId, target.operationId, operation.node, attemptKey, attempt.outcome.kind === "failed" ? attempt.outcome.error : `worker ${attempt.processState} with no candidate`, CAPTURE_RECOVERY);
+		details = { kind: "worker-result-failed", ...identity };
 	} else {
 		// Not settled: collection gave up and the attempt is still capturable by hand.
-		message = failureMessage(target.runId, target.operationId, operation.node, attemptKey, store.collectionState(attemptKey).failure ?? "automatic collection failed", GAVE_UP_RECOVERY);
+		content = failureMessage(target.runId, target.operationId, operation.node, attemptKey, store.collectionState(attemptKey).failure ?? "automatic collection failed", GAVE_UP_RECOVERY);
+		details = { kind: "worker-result-failed", ...identity };
 	}
+	// Recorded only once the model has answered the message, so a crash, a drop or a failed model call
+	// leaves it pending. An owner replaced meanwhile still gets its record: the message reached its session.
+	const confirm = () => { deliveryRetry.delete(attemptKey); store.markCollectionNotified(attemptKey); };
 	deliveriesInFlight.add(attemptKey);
-	let accepted = false;
+	let result: SubmissionResult;
 	try {
-		accepted = await deps.deliver(message);
+		result = await deps.deliver({ content, details }, confirm);
 	} catch {
-		accepted = false;
+		result = "not-acknowledged";
 	} finally {
 		deliveriesInFlight.delete(attemptKey);
 	}
-	if (!accepted) {
+	if (result === "not-acknowledged") {
 		const pauseMs = Math.min(WAKE_RETRY_CEILING_MS, retry ? retry.pauseMs * 2 : WAKE_RETRY_FLOOR_MS);
 		deliveryRetry.set(attemptKey, { notBefore: clock() + pauseMs, pauseMs });
 		report.skipped.push({ attemptKey, reason: "delivery-not-acknowledged" });
 		return false;
 	}
-	deliveryRetry.delete(attemptKey);
-	// Recorded only after the session acknowledged the message, so a crash or a rejection leaves it pending.
-	// An owner replaced during the wait still gets its record: the message did reach the session it was for.
-	store.markCollectionNotified(attemptKey);
-	report.delivered.push(attemptKey);
-	return true;
+	if (store.collectionState(attemptKey).notifiedAt) {
+		report.delivered.push(attemptKey);
+		return true;
+	}
+	// Submitted, queued, started or waiting for a successful turn: pending in the store until `confirm`.
+	report.skipped.push({ attemptKey, reason: `delivery-${result}` });
+	return false;
 }
 
 /** Owns the interval, the shared explicit sweep, and whether this owner is still the current one. */

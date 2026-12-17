@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { streamSimple as streamCompletions } from '@earendil-works/pi-ai/api/openai-completions';
+import { normalizeContext } from '@earendil-works/pi-ai/utils/transcript';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import registerClaude from '../claude-code-auth.ts';
 import { toolsFor } from './vm-tools.mjs';
@@ -75,8 +76,9 @@ export function route(selected, catalog) {
 
 export async function propose(binding, systemPrompt, content, apiKey, thinking, stream = binding.stream, tools = []) {
 	if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Missing VM provider credential');
-	const context = { systemPrompt, messages: [{ role: 'user', content, timestamp: Date.now() }] };
-	if (tools.length) context.tools = tools;
+	// Provider stream functions read the prompt and tools only from a leading system message; a raw
+	// Context reaching them directly would silently drop both.
+	const context = normalizeContext({ systemPrompt, messages: [{ role: 'user', content, timestamp: Date.now() }], ...(tools.length ? { tools } : {}) });
 	let responseStatus;
 	const options = {
 		apiKey, reasoning: thinking && thinking !== 'off' ? thinking : undefined,

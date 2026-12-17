@@ -106,7 +106,7 @@ async function toolIn(dir: string, invocations: { command: string; args: string[
 			const result = spawnSync(command, args, { encoding: "utf8", cwd: options?.cwd });
 			return { code: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", killed: false };
 		},
-		sendUserMessage() {},
+		sendMessage() {}, registerMessageRenderer() {},
 	} as unknown as ExtensionAPI);
 	return tool;
 }

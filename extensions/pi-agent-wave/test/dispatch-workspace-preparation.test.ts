@@ -31,7 +31,7 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 	let lastTask = "";
 	let vmInputs: unknown;
 	extension({
-		registerCommand() {}, registerTool(definition) { tool = definition; }, on() {}, sendUserMessage() {},
+		registerCommand() {}, registerTool(definition) { tool = definition; }, on() {}, sendMessage() {}, registerMessageRenderer() {},
 		exec: async (executable: string, args: string[], options?: { cwd?: string }) => {
 			invocations.push(args.includes("start") ? "start" : args.includes("init") ? "init" : executable);
 			if (args.includes("init")) {

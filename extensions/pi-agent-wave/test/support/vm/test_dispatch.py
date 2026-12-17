@@ -886,7 +886,7 @@ class MandatoryVM(unittest.TestCase):
             (root / '.codex').mkdir()
             source = root / '.codex/auth.json'
             source.write_text(json.dumps({'tokens': {'access_token': 'synthetic', 'refresh_token': 'private'}}))
-            env, links = core.provider_runtime_environment(root / 'attempt', root / 'home', root, 'openai-codex/gpt-5.4')
+            env, links = core.provider_runtime_environment(root / 'attempt', root / 'home', root, 'openai-codex/gpt-5.6-luna')
             copy = Path(env['CODEX_HOME']) / 'auth.json'
             self.assertEqual(json.loads(copy.read_bytes()), {'tokens': {'access_token': 'synthetic'}})
             self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
@@ -1108,7 +1108,7 @@ raise SystemExit(7)'''
         self.run_attempt(True, model='claude-code/claude-opus-5-5')
 
     def test_codex_session(self):
-        self.run_attempt(True, model='openai-codex/gpt-5.4')
+        self.run_attempt(True, model='openai-codex/gpt-5.6-luna')
 
     def test_exited_invalid_proposal_closes_real_session(self):
         self.run_attempt(True, model='openai-codex/invalid-reply')

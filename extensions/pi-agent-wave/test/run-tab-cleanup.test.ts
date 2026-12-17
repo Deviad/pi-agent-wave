@@ -105,7 +105,7 @@ describe("tab cleanup through the tool", () => {
 			const { default: extension } = await import(`../index.ts?tab-cleanup=${Date.now()}`);
 			let tool: Record<string, any> = {};
 			extension({
-				registerCommand() {}, on() {}, sendUserMessage() {},
+				registerCommand() {}, on() {}, sendMessage() {}, registerMessageRenderer() {},
 				registerTool(definition: Record<string, any>) { tool = definition; },
 				exec: async (command: string, args: string[]) => {
 					if (command === "herdr") { const result = await herdr.exec(command, args); return { code: result.exitCode, stdout: result.stdout, stderr: result.stderr, killed: false }; }

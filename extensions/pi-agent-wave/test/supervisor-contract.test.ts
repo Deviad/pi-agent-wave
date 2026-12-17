@@ -31,7 +31,7 @@ async function harness(dir: string): Promise<Record<string, any>> {
 	const { default: extension } = await import(`../index.ts?supervisor-contract=${Date.now()}-${Math.random()}`);
 	let tool: Record<string, any> = {};
 	extension({
-		registerCommand() {}, on() {}, sendUserMessage() {},
+		registerCommand() {}, on() {}, sendMessage() {}, registerMessageRenderer() {},
 		registerTool(definition: Record<string, any>) { tool = definition; },
 		exec: async (command: string, args: string[]) => {
 			if (!args.some((arg) => arg.endsWith("policy-resolver.mjs"))) throw new Error(`unexpected execution: ${command} ${args.join(" ")}`);

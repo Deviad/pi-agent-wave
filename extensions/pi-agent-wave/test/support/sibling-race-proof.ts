@@ -70,7 +70,7 @@ async function loadTool(dbPath: string): Promise<(params: Record<string, unknown
 	if (transport === "headless") { delete process.env.HERDR_ENV; delete process.env.HERDR_WORKSPACE_ID; delete process.env.HERDR_TAB_ID; }
 	const { default: extension } = await import(`../../index.ts?proof=${Date.now()}`);
 	let tool: any;
-	extension({ registerCommand() {}, registerTool(definition: unknown) { tool = definition; }, exec, sendUserMessage() {}, on() {} });
+	extension({ registerCommand() {}, registerTool(definition: unknown) { tool = definition; }, exec, sendMessage() {}, registerMessageRenderer() {}, on() {} });
 	if (!tool) throw new Error("delegate_graph tool did not register");
 	return async (params, onUpdate) => {
 		const result = await tool.execute("proof", params, undefined, onUpdate ?? (() => {}), ctx);
