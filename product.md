@@ -1,5 +1,11 @@
 # pi-agent-wave — Product Description
 
+The supervisor chooses a workflow and worker count to fit each task. A cohesive change can use one implementer; independent changes can run in parallel. Example team sizes are not quotas. Required review, test and audit roles remain separate from this choice.
+
+## Autonomous workflow — phased requirements
+
+[The autonomous workflows specification](specification-autonomous-workflows.md) defines the delivery gates, not a claim of availability. New ordinary build, research and operations runs get role instructions and current assignment facts by default, even with no approved guidance. Historical runs and independent reviews keep their existing behavior. Guidance is optional text, never permission. Public collection and background scheduling require separate explicit grants. Report evidence, missing checks, graph completion and actual publication distinctly. Each phase requires offline checks and separately authorized live trials before advancing.
+
 Wave includes retained candidate IDs in suggested integration and decision actions. An explicit ID is a precondition, not a selector: if the operation has no such retained candidate, Wave refuses before changing files, publishing, deciding or launching successors. Inspect the retained result before acting again. Older callers may omit the ID. Task authors see which workflows are unsupported and which refusals cannot be repaired by provider retry (`tasks/prd-candidate-id-hardening.md`).
 
 A rejected implementation retried by the operator carries the supervisor's rejection findings into the next worker's task, labelled as data beside the unchanged frozen task. Retrying without feedback repeats the same defect; oversized findings fail explicitly instead of truncating.

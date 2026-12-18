@@ -50,7 +50,29 @@ export interface RuntimeAttemptInput {
 }
 
 /** What the exclusive prompt process actually observed; recorded, never inferred. */
+export interface BuildProof {
+	readonly revision: string;
+	readonly snapshotSha256: string;
+	readonly checks: readonly { status: number; programSha256: string; outputSha256: string }[];
+}
+
+function parseBuildProof(value: unknown): BuildProof {
+	const proof = record(value);
+	const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+	if (Object.keys(proof).length !== 3 || typeof proof.revision !== 'string' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(proof.revision) ||
+		!hash(proof.snapshotSha256) || !Array.isArray(proof.checks) || proof.checks.length > 3) throw new Error('invalid build proof');
+	const checks = proof.checks.map((item: unknown) => {
+		const check = record(item);
+		const { status, programSha256, outputSha256 } = check;
+		if (Object.keys(check).length !== 3 || typeof status !== 'number' || !Number.isInteger(status) || status < -64 || status > 255 ||
+			!hash(programSha256) || !hash(outputSha256)) throw new Error('invalid build proof check');
+		return { status, programSha256, outputSha256 };
+	});
+	return { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks };
+}
+
 export interface RuntimeObservation {
+	readonly buildProof?: BuildProof;
 	readonly sessionId: string;
 	readonly requestId: string | null;
 	readonly sessionOrigin: RuntimeSessionOrigin | null;
@@ -266,7 +288,8 @@ export function parseRuntimeObservation(value: unknown): RuntimeObservation {
 	const status = input.captureStatus;
 	if (status !== "complete" && status !== "incomplete" && status !== "empty") throw new Error("invalid runtime capture status");
 	if (input.requestId !== null && typeof input.requestId !== "string") throw new Error("invalid runtime request id");
-	return { sessionId: nonempty(input.sessionId), requestId: input.requestId, sessionOrigin: origin, captureStatus: status, manifest: input.manifest === null || input.manifest === undefined ? null : parseRuntimeContent(input.manifest) };
+	const proof = input.buildProof === undefined ? {} : { buildProof: parseBuildProof(input.buildProof) };
+	return { ...proof, sessionId: nonempty(input.sessionId), requestId: input.requestId, sessionOrigin: origin, captureStatus: status, manifest: input.manifest === null || input.manifest === undefined ? null : parseRuntimeContent(input.manifest) };
 }
 
 export function parseRuntimeDecisionKind(value: unknown): RuntimeDecisionKind {

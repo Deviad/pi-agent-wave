@@ -10,6 +10,7 @@ const tool = (name, description, fields) => ({ name, description, parameters: ob
 
 export function toolsFor(policy) {
 	const tools = [];
+	if (policy.skills === true) tools.push(tool('load_skill', 'Read approved guidance by exact name and key.', { name: Type.String(), key: Type.String() }));
 	if (policy.reads > 0) {
 		const request = object({ read: text, offset: Type.Integer({ minimum: 0 }) });
 		tools.push(tool('read_files', 'Read snapshot slices at zero-based character offsets.', {
@@ -45,6 +46,7 @@ export function normalize(tools, call) {
 	}
 	const args = call.arguments;
 	switch (call.name) {
+		case 'load_skill': return { skill: args };
 		case 'read_files': return args.reads;
 		case 'run_check': case 'call_service': case 'submit_changes': return args;
 		case 'submit_plan':

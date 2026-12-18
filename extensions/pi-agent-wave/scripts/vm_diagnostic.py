@@ -97,7 +97,9 @@ def broker_code(error):
 _EXECUTION = frozenset(_BROKER_CODES.values()) | frozenset(_SETTLEMENT_CODES.values()) | {
     'ValueError', 'validation.unknown', 'validation.invalid-encoding', 'validation.invalid-json', 'broker.internal'}
 PROVIDER_FAILURE = re.compile(
-    r'VM provider (?:HTTP (?:[45][0-9]{2}|429 rate limited|400 unsupported model|400 check Claude headers|403 access denied)|stream failed|request failed|invalid event stream|invalid proposal JSON'
+    r'VM provider (?:HTTP (?:[45][0-9]{2}|429 rate limited|400 unsupported model|400 check Claude headers|403 access denied)|stream failed'
+    r'(?:: (?:no-response|incomplete|event (?:model_not_found|unsupported_model|invalid_request_error|invalid_api_key|context_length_exceeded|server_error|unknown)))?'
+    r'|request failed|invalid event stream|invalid proposal JSON'
     rf'(?: \({SHAPE} then {SHAPE}\))?)'
     rf'|VM provider invalid proposal \({REASON}(?: then {REASON})?\)'
     r'|VM execution invalid JSON'

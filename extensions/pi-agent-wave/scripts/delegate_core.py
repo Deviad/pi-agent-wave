@@ -1213,6 +1213,13 @@ def prepare_acpx_attempt(
             if getattr(args, 'vm_dns', None):
                 from ipaddress import IPv4Address
                 resource['vm_dns'] = str(IPv4Address(args.vm_dns))
+        workflow_file = run_dir / 'vm-workflow.json'
+        if workflow_file.exists():
+            config['workflow'] = json.loads(workflow_file.read_bytes())
+            if 'pagesDigest' in config['workflow']:
+                config['workflowPages'] = (run_dir / 'workflow-pages.json').read_bytes()
+            if 'skillsDigest' in config['workflow']:
+                config['workflowSkills'] = (run_dir / 'workflow-skills.json').read_bytes()
         configure(resource, config, vm_images, thinking, node_executable, applied=applied, inputs=inputs)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise DelegateError(f'[dispatch_precondition] VM preparation refused: {error}') from error
@@ -2480,8 +2487,11 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
     if not resource.get('vm_request'):
         config['agentFsExecutable'] = shutil.which('agentfs') or 'agentfs'
     if 'vm_exclusions' in resource:
-        config['vmProof'] = json.dumps({'backend': 'diskless-linux', 'revision': resource['base_revision'],
-                                        'checks': resource['vm_checks'], 'excluded': resource['vm_exclusions']}, sort_keys=True)
+        proof = {'backend': 'diskless-linux', 'revision': resource['base_revision'],
+                 'checks': resource['vm_checks'], 'excluded': resource['vm_exclusions']}
+        if 'vm_snapshot_sha256' in resource:
+            proof['snapshotSha256'] = resource['vm_snapshot_sha256']
+        config['vmProof'] = json.dumps(proof, sort_keys=True)
     if resource.get('vm_request'):
         # Settlement compares a second write against the same dispatch-frozen projection the guest was seeded
         # with (specification.md, second write pass); without it stageVmDelta refuses the applied destination.

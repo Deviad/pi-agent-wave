@@ -30,7 +30,7 @@ async function toolIn(dir: string, models: string[] = ["openai-codex/gpt-5.6-sol
 		tiers: { tools: { models, thinking: "off", session: true } },
 		roles: Object.fromEntries(ROLES.map((role) => [role, { tier: "tools" }])),
 	}));
-	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: { nosuchproviderxyz: { models: [{ id: 'dead-route', contextWindow: 128000, maxTokens: 16384 }] }, alibaba: { models: [{ id: 'live-route', contextWindow: 128000, maxTokens: 16384 }] } } }));
 	const { default: extension } = await import(`../index.ts?collect-convergence=${Date.now()}`);
 	let tool: Record<string, any>;
 	const fakePi = {

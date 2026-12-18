@@ -55,7 +55,7 @@ async function toolIn(dir: string, invocations: { command: string; args: string[
 		tiers: { tools: { models: [DEAD_ROUTE], thinking: "off", session: true } },
 		roles: Object.fromEntries(ROLES.map((role) => [role, { tier: "tools" }])),
 	}));
-	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: { nosuchproviderxyz: { models: [{ id: 'dead-route', contextWindow: 64000, maxTokens: 16000 }] } } }));
 	const { default: extension } = await import(`../index.ts?node-briefs=${Date.now()}-${Math.random()}`);
 	let tool: Record<string, any> = {};
 	extension({
@@ -259,7 +259,7 @@ test("a brief that overflows the transport budget refuses the dispatch without c
 	const { runId, operationId } = await implementOperation(tool, workspace);
 	await call(tool, "brief", { runId, operationId, brief: "x".repeat(49_000) }, workspace);
 	const dispatched = await call(tool, "dispatch", { runId, operationId, transport: "headless" }, workspace);
-	assert.match(String(dispatched.error), /VM task exceeds transport budget/);
+	assert.match(String(dispatched.error), /workflow_context_too_large.*briefs.*64000/);
 	const store = openStore();
 	const operation = store.getOperation(operationId);
 	assert.equal(operation.status, "pending", "the refusal consumes no attempt");

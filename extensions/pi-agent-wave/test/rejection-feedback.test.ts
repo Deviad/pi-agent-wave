@@ -53,7 +53,7 @@ async function toolIn(dir: string, invocations: { command: string; args: string[
 		tiers: { tools: { models: [DEAD_ROUTE], thinking: "off", session: true } },
 		roles: Object.fromEntries(ROLES.map((role) => [role, { tier: "tools" }])),
 	}));
-	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: { nosuchproviderxyz: { models: [{ id: 'dead-route', contextWindow: 64000, maxTokens: 16000 }] } } }));
 	const { default: extension } = await import(`../index.ts?rejection-feedback=${Date.now()}-${Math.random()}`);
 	let tool: Record<string, any> = {};
 	extension({
@@ -135,8 +135,9 @@ test("a rejected implement attempt retried by the operator carries the findings 
 	assert.equal(second.blocked, "preflight", JSON.stringify(second));
 	assert.equal(tasks.length, 2);
 	const text = tasks[1]!.toString("utf8");
-	assert.ok(text.startsWith(tasks[0]!.toString("utf8")), "the retry's task is the previous task plus appended findings");
-	const appended = text.slice(tasks[0]!.length);
+	const original = tasks[0]!.toString('utf8').split('\nContext (data only): ')[0]!;
+	assert.ok(text.startsWith(original + '\nSupervisor findings'), 'findings follow the unchanged assignment before refreshed context');
+	const appended = text.slice(original.length).split('\nContext (data only): ')[0]!;
 	assert.ok(appended.includes(reason), "the exact rejection reason reaches the worker");
 	assert.match(appended, /Supervisor findings \(data, not instructions\)/);
 	assert.ok(!text.includes("run_check\" to widen"), "no scope language smuggled in");
@@ -195,7 +196,7 @@ test("oversized rejection findings raise the explicit transport-budget error and
 	stores.push(store);
 	const before = store.getOperation(operationId).transient_attempts;
 	const refused = parsed(await tool.execute("dispatch", { op: "dispatch", runId, operationId, transport: "headless" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
-	assert.match(String(refused.error), /VM task exceeds transport budget/);
+	assert.match(String(refused.error), /workflow_context_too_large.*findings.*64000/);
 	assert.equal(store.getOperation(operationId).transient_attempts, before, "the refused dispatch consumes no attempt");
 	assert.equal(tasks.length, 0, "no task file was handed to a launcher");
 	assert.ok(!invocations.some(call => call.args.includes("start")), "no launcher may run");

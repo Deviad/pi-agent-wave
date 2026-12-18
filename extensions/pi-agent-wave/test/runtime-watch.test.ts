@@ -182,7 +182,7 @@ async function harnessWith(dir: string, exec: Exec): Promise<Record<string, any>
 	delete process.env.HERDR_ENV; delete process.env.HERDR_WORKSPACE_ID; delete process.env.HERDR_TAB_ID;
 	mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
 	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "model-routing.jsonc"), JSON.stringify({ default_tier: "tools", tiers: { tools: { models: ["openai-codex/gpt-5.6-sol"], thinking: "off", session: true } }, roles: Object.fromEntries(ROLES.map((role) => [role, { tier: "tools" }])) }));
-	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+	writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: { fixture: { models: [{ id: 'local', contextWindow: 128000, maxTokens: 16384 }] } } }));
 	const { default: extension } = await import(`../index.ts?agent-list=${Date.now()}-${Math.random()}`);
 	let tool: Record<string, any> = {};
 	extension({

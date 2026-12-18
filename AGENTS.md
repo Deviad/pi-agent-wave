@@ -1,5 +1,11 @@
 # pi-agent-wave development contract
 
+Choose the authorized graph by deliverable. For build and research explain the worker count and dependencies in the plan decision reason. Keep dependent work together, split only for worthwhile independent results and parallelize only offered siblings. Example counts are not quotas. Preserve frozen routes, joins, operations commands and mandatory gates.
+
+For repository tasks omit `workspaceRoot`. Do not pair it with `dispatchWorkspaceRoot`. Start deliberate whole-home builds outside a checkout. A finished sibling with a retained candidate awaiting decision is not a live process: handle the candidate through normal integration and decision gates.
+
+Ordinary autonomous workflows ([technical contract](specification.md#autonomous-workflow--implementation-contract), [requirements and gates](specification-autonomous-workflows.md)) freeze skill documents and model limits at initialization. Never infer a missing model window or reread operator skills at dispatch. Keep paged reports broker-only, sharing the existing snapshot budget. Render current decisions as data, not grants; preserve independent reviews and marker-free historical runs.
+
 Follow [Before dispatch](extensions/pi-agent-wave/README.md#before-dispatch). VM independent review is read-only: repository build init with `reviewPaths` and `evidenceOnly:true`, no terminal, named inputs, services or briefs. Use an ordinary build for executed tests. Never request host commands or arbitrary host paths. For ordinary workers freeze inputs at init or attach explicitly authorized supported services.
 
 Fix dispatch prerequisites before launch; a pre-launch block is not a failed attempt. Ownership refusals are permanent; use a fresh run for changed scope, never feedback. On denied authorization stop for operator guidance, never switch models. Accept credible build review `FAIL` with findings for repair. Reserve `retry` for eligible failures or interruptions on the frozen route, not semantic verdicts.

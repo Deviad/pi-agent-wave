@@ -7,6 +7,23 @@ import { test } from "node:test";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { parseRuntimeStagingManifest, stageVmDelta } from "../lib/runtime-staging.ts";
 
+test('read-only VM settlement retains snapshot-bound check hashes, not exclusions, and refuses a different base', () => {
+	const root = mkdtempSync(join(tmpdir(), 'wave-vm-proof-'));
+	try {
+		const workerResultPath = join(root, 'result');
+		writeFileSync(workerResultPath, JSON.stringify({ schemaVersion: 2, resultContract: 'runtime-v1', attemptKey: 'worker', outputDir: root,
+			output: { outcome: { kind: 'exited', exitCode: 0 }, capture: { sessionId: 'session', captureStatus: 'complete' } } }));
+		writeFileSync(join(root, 'public-answer.txt'), 'Checked.\nVERDICT: PASS');
+		const proof = { revision: 'a'.repeat(40), snapshotSha256: 'b'.repeat(64),
+			checks: [{ status: 0, programSha256: 'c'.repeat(64), outputSha256: 'd'.repeat(64) }] };
+		const config = parseRuntimeSettleConfig({ schemaVersion: 1, attemptKey: 'worker', workerResultPath, kind: 'research', baseDir: root,
+			baseRevision: proof.revision, ownedPaths: [], readOnly: true, snapshotPath: null, vmProof: JSON.stringify({ ...proof, excluded: ['private'] }),
+			evidencePath: join(root, 'evidence'), dbPath: join(root, 'graph.db') });
+		assert.throws(() => settleRuntimeWorker({ ...config, baseRevision: 'e'.repeat(40) }), /invalid build proof revision/);
+		assert.deepEqual(settleRuntimeWorker(config).observation.buildProof, proof);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("VM operations observe staged checkpoint, never an existing host destination", () => {
 	const root = mkdtempSync(join(tmpdir(), "wave-vm-op-"));
 	try {

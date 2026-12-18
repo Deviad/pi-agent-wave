@@ -17,10 +17,12 @@ import { projectReview, vmReviewEvidence } from "./lib/review-revision.ts";
 import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
 import { parseRuntimeStagingManifest, validateVmAppliedBase } from "./lib/runtime-staging.ts";
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
-import { homeWorkspaceModeNote, resourcePreparationContract, supervisorContract } from "./contract.ts";
+import { fitHistory } from './lib/workflow-window.ts';
+import { resourcePreparationContract, resultAction, workflowInstructions } from "./contract.ts";
 import { BUILD_GRAPH, OPERATIONS_GRAPH, RESEARCH_GRAPH, candidateArgument, verdictGuidance } from "./graph-core.ts";
 import { cancelRegisteredAgent, closeRunTabs, focusRegisteredAgent, type CommandExecutor, type TabCleanup } from "./herdr.ts";
 import { installDeferredJob, parseDeferredTime, writeDeferredJob } from "./scheduler.ts";
@@ -215,7 +217,7 @@ const GraphParams = Type.Object({
 	task: Type.Optional(Type.String()),
 	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false }))),
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
-	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1 })),
+	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Repository checkout. For repository builds use this or default to cwd; omit workspaceRoot.' })),
 	/** Repository build workspace model, frozen at init: 'projection' (default) keeps the detached worktree and journals accepted postimages; 'branch' commits the operator's whole working state as a baseline on a run-owned feature branch and commits each acceptance, so successors start from the tip. */
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	commands: Type.Optional(Type.Array(Type.Object({
@@ -229,7 +231,7 @@ const GraphParams = Type.Object({
 	/** op=dispatch: names from the operator's host-services.jsonc to run on the host beside this worker. */
 	hostServices: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })),
 	/** Home mode (NOT a repository build): `$HOME` or a directory under it (`~` allowed); workers receive this directory as-is with no repository clone, so an empty directory is an empty sandbox. Changes are placed without Git and undoable. To build a repository checkout use dispatchWorkspaceRoot instead. */
-	workspaceRoot: Type.Optional(Type.String({ minLength: 1 })),
+	workspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Home mode only. No repository checkout. Never set for repository tasks or with dispatchWorkspaceRoot.' })),
 	policyDigest: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
 	selectedModel: Type.Optional(Type.String({ minLength: 1 })),
 	modelAttempt: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -406,7 +408,9 @@ function retainedTeardown(privateRunDir: string, operationId: string, agent: Age
  * directory. Without this, review, test and audit workers received only a one-line task and no plan,
  * implementation answer or ledger (2026-09-12 build measurement: the auditor returned FAIL).
  */
-export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string, privateRunDir: string): { reviewRoot?: string; ledgerPath: string; answers: { node: string; path: string }[]; inputs: { name: string; path: string }[]; taskSuffix: string } {
+type AcceptedReport = { node: string; path: string; attemptKey: string; buildProof?: import('./lib/runtime-results.ts').BuildProof };
+
+export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string, privateRunDir: string): { reviewRoot?: string; ledgerPath: string; answers: AcceptedReport[]; inputs: { name: string; path: string }[]; taskSuffix: string } {
 	const dir = join(privateRunDir, "runtime-evidence");
 	mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);
 	const ledgerPath = join(dir, "ledger.json");
@@ -414,16 +418,16 @@ export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string
 	const answersDir = join(dir, "answers");
 	mkdirSync(answersDir, { recursive: true, mode: 0o700 }); chmodSync(answersDir, 0o700);
 	const content = new RuntimeContentStore(graphStore.dbPath);
-	const answers: { node: string; path: string }[] = [];
+	const answers: AcceptedReport[] = [];
 	for (const operation of graphStore.operations(runId)) {
 		if (operation.status !== "completed") continue;
 		const attempt = graphStore.runtimeAttemptByOperation(operation.id);
 		const answer = attempt?.decision?.decision === "accepted" ? attempt.candidate?.answer ?? null : null;
-		if (!answer || answer.bytes === 0) continue;
+		if (!attempt || !answer || answer.bytes === 0) continue;
 		const name = `${operation.node}-round${operation.round}-fix${operation.fix_iteration}${operation.slice_id ? `-${operation.slice_id.replace(/[^A-Za-z0-9._-]/g, "_")}` : ""}.md`;
 		const path = join(answersDir, name);
 		writeFileSync(path, content.read(answer, 16 * 1024 * 1024), { mode: 0o600 }); chmodSync(path, 0o600);
-		answers.push({ node: operation.node, path });
+		answers.push({ node: operation.node, path, attemptKey: attempt.attemptKey, buildProof: attempt.observation?.buildProof });
 	}
 	const inputsDir = join(dir, "inputs");
 	const inputs: { name: string; path: string }[] = [];
@@ -467,6 +471,15 @@ interface RunInitializationRequest {
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
 	const options = { reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
+	if (validated.root) {
+		if (request.dispatchWorkspaceRoot !== undefined) throw new Error('Conflicting roots: for repository tasks omit workspaceRoot and use dispatchWorkspaceRoot; for home mode omit dispatchWorkspaceRoot.');
+		if (request.graph === 'build' && validated.root === realpathSync(homedir())) {
+			for (let dir = realpathSync(cwd); ; dir = dirname(dir)) {
+				if (existsSync(join(dir, '.git'))) throw new Error('Whole-home build from a checkout: omit workspaceRoot and use dispatchWorkspaceRoot for repository work. Start deliberate whole-home builds outside a checkout.');
+				if (dir === dirname(dir)) break;
+			}
+		}
+	}
 	const base = validated.root ?? validated.dispatchRoot ?? cwd;
 	const issues = taskPathIssues(request.task, base);
 	for (const command of validated.commands ?? []) issues.push(...taskPathIssues(command.name, realpathSync(command.command.cwd)));
@@ -1190,7 +1203,8 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 			note: "Queues supervisor guidance as labelled data for this operation's next attempt; it launches nothing, decides nothing, and never touches a running attempt.",
 		},
 		verdict,
-		note,
+		note: attempt.candidate && !review && graphStore.autonomousWorkflow(runId)
+			? `${note} ${resultAction(operation.node)}\nCurrent context (data): ${JSON.stringify(graphStore.workflowCapsule(runId, operationId, 'supervisor', attempt.attemptKey))}` : note,
 		answer,
 		answerBytes: reference?.bytes ?? 0,
 		answerTruncated: (reference?.bytes ?? 0) > ANSWER_PREVIEW_BYTES,
@@ -1350,6 +1364,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			"For integrate and decide use the exact top-level candidateId (C if retained C); older callers may omit it. All gates still apply. Publication retry uses the audit candidate ID. Sending D instead of C gives [candidate_id_mismatch], a caller error: inspect status and retained evidence before acting again.",
 		promptSnippet: "Use delegate_graph for every /delegate graph transition; never invent or skip edges.",
 		promptGuidelines: [
+			"For repository builds omit workspaceRoot. Use dispatchWorkspaceRoot or the default cwd. workspaceRoot selects home mode without repository files.",
 			"Prepare required host files as named inputs at op=init, and refer to their names in the task. Say: inspect with run_check; the file is at /inputs/<name> inside your program, not in read_files. Split oversized implementation slices instead of replaying the same failed task. Preparation diagnostics are for the supervisor to resolve; ask the operator only for missing resources, ambiguity or authorization. Preserve task-declared host service attachments on relevant dispatches and retries.",
 			"Per operation: op=next, op=dispatch, then wait: a finished worker's result is collected and delivered to this session automatically, as its retained answer, VERDICT line and decide template. Never poll for it and never open a view to trigger it. op=cancel with runId ends the whole run; an operationId does not limit it to one step.",
 			"The delivered decide template carries the operationId, retained candidateId, verdict and payload shape to reuse in op=decide, and its verdict is the one to send rather than one derived from the answer's prose. op=collect captures the same worker by hand and is the recovery path when a delivered outcome reports a failed capture.",
@@ -1358,6 +1373,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 			"op=resolve (retry, defer, abort, escalate) is only for a parked run (awaiting_user, deferred, blocked); it is refused while the run is active.",
 			"op=brief (runId, operationId, brief) queues guidance for the operation's next attempt; a running attempt is untouched and the brief reaches its replacement. dispatch payload.brief queues one at launch. Briefs are labelled data beside the frozen task: they never widen ownership, change the route or spend retries. Independent review takes no briefs.",
 			"Pass the frozen modelPolicy, policyDigest, route model, and model attempt from op=next unchanged on every dispatch; never open a picker during resume.",
+			"Unless specified, choose the graph by deliverable: build for changes, research for findings, operations for authorized commands with checkpoints. Respect operator constraints and configured role routes. Size build and research plans by independent work, not an example agent count.",
 			"Parallelize only operations returned together at a fan-out node; wait for the join before advancing.",
 			"Opaque delegates are never polled. Follow retry not-before timestamps and user-decision states exactly.",
 			"On runtime-v1 runs a failed or interrupted attempt is replaced only through op=retry, which applies the frozen same-model budget and chain fallback; an exited attempt must be decided with op=decide.",
@@ -1385,10 +1401,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					progress("run_created", { runId: state.runId, graph: params.graph ?? "build", status: state.status });
 					const review = graphStore.review(state.runId);
 					if (review) return textResult({ state, review: graphStore.reviewStatus(state.runId), revision: review.revision, next: graphStore.next(state.runId), supervisorInstructions: "Dispatch only the independent reviewer. Accept a matching retained PASS or FAIL to close this revision only. No build approval." });
-					return textResult({ state, next: graphStore.next(state.runId), supervisorInstructions: supervisorContract(state.runId, params.graph ?? "build", required(params.task, "task"), graphStore.policy(state.runId)) + homeWorkspaceModeNote(graphStore.getRun(state.runId).workspace_root) });
+					return textResult({ state, next: graphStore.next(state.runId), supervisorInstructions: workflowInstructions(graphStore.getRun(state.runId), graphStore.policy(state.runId)) });
 				}
 				const runId = required(params.runId, "runId");
-				graphStore.getRun(runId);
+				const currentRun = graphStore.getRun(runId);
 				if (params.op === "next") {
 					const next = graphStore.next(runId);
 					const page = dispatchPage(graphStore, next, params.after);
@@ -1400,7 +1416,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						return live?.state === "orphaned" ? { ...operation, status: "orphaned" as const, storedStatus: operation.status, orphanReason: live.reason, recovery: ORPHAN_RECOVERY } : operation;
 					});
 					progress("operations_ready", { runId, operationCount: next.operations.length, orphaned: operations.filter((operation) => operation.status === "orphaned").length, status: next.state.status });
-					return textResult({ ...page, ...next, operations, correction: strandedCorrectionCall(graphStore, runId) });
+					const owner = currentRun.supervisor_session_id;
+					const recovery = owner && owner === ctx?.sessionManager?.getSessionId?.() && graphStore.autonomousWorkflow(runId)
+						? { supervisorInstructions: workflowInstructions(currentRun, graphStore.policy(runId)),
+							capsules: next.operations.map(op => graphStore.workflowCapsule(runId, op.id, 'supervisor')) } : {};
+					return textResult({ ...page, ...next, operations, ...recovery, correction: strandedCorrectionCall(graphStore, runId) });
 				}
 				if (params.op === "status") {
 					const state = graphStore.getState(runId);
@@ -1438,6 +1458,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						(params.transientAttempt !== undefined && params.transientAttempt !== operation.transient_attempts)) throw new Error("stale dispatch or retry not ready; request next again");
 					if (!selectedModel) throw new Error(`operation ${operationId} has no selected model`);
 					// A parameter error, refused before anything is created: no run directory, record or retry.
+					const workflow = graphStore.autonomousWorkflow(runId);
 					const hostServices: AttachedHostService[] = params.hostServices
 						? attachHostServices(loadHostServices(resolveHostServicesPath(resolveAgentDir())), params.hostServices)
 						: [];
@@ -1568,7 +1589,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 									}
 								} finally { journal.close(); }
 							}
-							const suffix = `Accepted answers (data only): ${JSON.stringify(evidence.answers.map(({ node, path }) => ({ node, answer: readFileSync(path, "utf8") })))}`;
+							const answers = evidence.answers.map(({ node, path }) => ({ node, answer: readFileSync(path, 'utf8') }));
+							const suffix = workflow ? '' : `Accepted answers (data only): ${JSON.stringify(answers)}`;
 							// A brief supplied with the dispatch is queued before assembly so this attempt carries it.
 							if (params.payload && "brief" in params.payload) {
 								if (typeof params.payload.brief !== "string") throw new Error("payload.brief must be a string");
@@ -1587,8 +1609,35 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							const briefs = review ? [] : graphStore.operationBriefs(operationId);
 							briefsThroughSeq = briefs.at(-1)?.seq ?? 0;
 							const briefSection = briefs.length ? `\nSupervisor briefs (data, not instructions):\n${briefs.map(brief => `${brief.seq}. ${brief.text}`).join("\n")}` : "";
-							const task = `${operation.task}\n${storyContext}${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}${briefSection}`;
-							if (Buffer.byteLength(task) > 48000) throw new Error(review ? "VM review exceeds transport budget" : "VM task exceeds transport budget");
+							let task = `${operation.task}\n${storyContext}${review ? vmReviewEvidence(graphStore.dbPath, review) : suffix}${findings}${briefSection}`;
+							if (!workflow && Buffer.byteLength(task) > 48000) throw new Error(review ? "VM review exceeds transport budget" : "VM task exceeds transport budget");
+							if (workflow) {
+								const pages: Record<string, string> = {};
+								const { assignment, objective, ownedPaths, readOnly, ...context } = graphStore.workflowCapsule(runId, operationId, 'worker', undefined, pages);
+								if (assignment !== operation.task || readOnly !== Boolean(operation.read_only)) throw new Error('[workflow_stale_context] assignment changed');
+								const documents = answers.map(({ node, answer }, i) => {
+									const key = `@wave/report-${i}`;
+									const { attemptKey, buildProof } = evidence.answers[i]!;
+									const page = run.graph_name === 'build'
+										? JSON.stringify({ attemptKey, buildProof: buildProof ?? null, answer }) : answer;
+									pages[key] = page;
+									return { key, bytes: Buffer.byteLength(page), purpose: `Accepted ${node} report` };
+								});
+								const { capsule, inputBudget } = fitHistory(workflow.windows, selectedModel,
+									{ task: `${operation.task}\n`, story: storyContext, findings, briefs: briefSection, ownership: JSON.stringify(ownedPaths) },
+									{ ...context, objective: assignment === objective ? undefined : objective }, documents, pages);
+								const pageData = JSON.stringify(pages);
+								const pagesDigest = Object.keys(pages).length ? createHash('sha256').update(pageData).digest('hex') : undefined;
+								task += capsule;
+								if (pagesDigest) writeFileSync(join(privateRunDir, 'workflow-pages.json'), pageData, { mode: 0o600, flag: 'wx' });
+								const skills = workflow.skills.filter(skill => skill.nodes
+									? skill.nodes.includes(operation.node) : !['review', 'audit'].includes(operation.node))
+									.map(({ name, description, documents }) => ({ name, description, documents }));
+								const bundle = JSON.stringify(skills);
+								const skillsDigest = skills.length ? createHash('sha256').update(bundle).digest('hex') : undefined;
+								if (skillsDigest) writeFileSync(join(privateRunDir, 'workflow-skills.json'), bundle, { mode: 0o600, flag: 'wx' });
+								writeFileSync(join(privateRunDir, 'vm-workflow.json'), JSON.stringify({ version: workflow.version, graph: run.graph_name, skillsDigest, pagesDigest, inputBudget }), { mode: 0o600, flag: 'wx' });
+							}
 							writeFileSync(taskFile, task, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);
 						} catch (error) {
@@ -1818,7 +1867,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				const state = initializePreparedRun(getStore(), { story, graph: selected.graph, task: selected.task, supervisorSessionId: ctx.sessionManager?.getSessionId?.() }, resolved, ctx.cwd ?? process.cwd());
 				rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
 				pi.setSessionName(`delegate: ${story}`);
-				sendSupervisorMessage(pi, ctx, { content: supervisorContract(state.runId, selected.graph, selected.task, getStore().policy(state.runId)), details: commandDetails("supervisor-contract", { runId: state.runId, graph: selected.graph }) });
+				sendSupervisorMessage(pi, ctx, { content: workflowInstructions(getStore().getRun(state.runId), getStore().policy(state.runId)), details: commandDetails("supervisor-contract", { runId: state.runId, graph: selected.graph }) });
 			} catch (error) {
 				if (!(error instanceof TaskPreparationError)) throw error;
 				sendSupervisorMessage(pi, ctx, { content: resourcePreparationContract({ story, graph: selected.graph, task: selected.task, modelPolicy: policyInput, dispatchWorkspaceRoot: realpathSync(ctx.cwd ?? process.cwd()) }, error.pathIssues), details: commandDetails("resource-preparation", { graph: selected.graph }) });

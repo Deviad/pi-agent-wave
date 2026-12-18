@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 from http.client import HTTPConnection, HTTPException
 import json
+import os
 import re
 import shlex
 import shutil
@@ -131,6 +132,12 @@ def operation_program(command, repo, spec):
     return f'import os; os.execv({executable!r}, {[executable, *args]!r})'
 
 
+def build_identity(revision, source, applied):
+    frozen = json.dumps(source, sort_keys=True, separators=(',', ':')).encode()
+    return {'revision': revision, 'snapshotSha256': hashlib.sha256(frozen).hexdigest(),
+            'projectedPaths': sorted(item['path'] for item in applied or [] if item['revision'] == revision)}
+
+
 def configure(resource, config, images, thinking, node_executable, *, applied=None, inputs=None):
     root = Path(resource['attempt_dir'])
     repo = Path(resource['base_dir'])
@@ -173,6 +180,30 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                 'owned': owned, 'readOnly': resource['read_only'], 'policy': POLICY, 'source': source, 'thinking': thinking,
                 'images': images, 'pi': pi}
     spec['graphNode'] = config['node']
+    if 'workflow' in config:
+        workflow = config['workflow']
+        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest'} != {'version', 'graph', 'inputBudget'}
+                or type(workflow['inputBudget']) is not int or workflow['inputBudget'] <= 0
+                or type(workflow['version']) is not int or workflow['version'] != 1
+                or workflow['graph'] not in ('build', 'research', 'operations')):
+            raise ValueError('invalid VM workflow')
+        if 'pagesDigest' in workflow:
+            pages = config.pop('workflowPages')
+            if hashlib.sha256(pages).hexdigest() != workflow['pagesDigest']:
+                raise ValueError('workflow_pages_integrity')
+            with (root / 'workflow-pages.json').open('xb') as private:
+                os.fchmod(private.fileno(), 0o600)
+                private.write(pages)
+        if 'skillsDigest' in workflow:
+            bundle = config.pop('workflowSkills')
+            if hashlib.sha256(bundle).hexdigest() != workflow['skillsDigest']:
+                raise ValueError('skill_integrity')
+            with (root / 'workflow-skills.json').open('xb') as private:
+                os.fchmod(private.fileno(), 0o600)
+                private.write(bundle)
+        spec['workflow'] = workflow
+        if workflow['graph'] == 'build' and resource['base_revision'] != 'vm-create-only':
+            spec['buildInput'] = build_identity(resource['base_revision'], source, applied)
     spec['verdicts'] = config.get('verdicts')
     if pin is not None:
         spec['generation'] = pin
@@ -283,6 +314,8 @@ def collect(resource):
                 raise TimeoutError('VM verification timed out') from error
     result = recover(path.with_suffix('.db'), request, None, verify)
     resource['vm_checks'] = [check_proof(check) for check in request.get('checks', [])]
+    if 'buildInput' in spec:
+        resource['vm_snapshot_sha256'] = spec['buildInput']['snapshotSha256']
     delta = None if spec['readOnly'] else {
         'attemptKey': spec['attempt'], 'baseRevision': spec['revision'], 'ownedPaths': spec['owned'],
         'edits': result['owned'], 'excluded': result['excluded'], 'policy': spec['policy'],

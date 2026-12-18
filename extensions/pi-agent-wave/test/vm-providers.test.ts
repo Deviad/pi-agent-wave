@@ -17,6 +17,41 @@ test('Claude rejection categories expose neither server detail nor credentials',
 	}
 });
 
+test('Codex distinguishes missing response, incomplete stream and provider events without exposing details', async () => {
+	const binding = route('openai-codex/gpt-5.6-luna');
+	for (const [status, event, category] of [
+		[undefined, undefined, 'no-response'], [200, undefined, 'incomplete'],
+		[undefined, { type: 'error', code: 'model_not_found' }, 'event model_not_found'],
+		[200, { type: 'error', error: { code: 'context_length_exceeded' } }, 'event context_length_exceeded'],
+		[200, { type: 'response.created' }, 'incomplete'],
+		[200, { type: 'response.failed', response: { error: { code: 'private' } } }, 'event unknown'],
+		[200, { type: 'error', code: 'model_not_found\nprivate' }, 'event unknown'],
+	] as const) {
+		await assert.rejects(propose(binding, '', '', 'synthetic', 'off', (_, __, options) => ({
+			[Symbol.asyncIterator]: async function* () {},
+			result: async () => {
+				if (status) options.onResponse({ status });
+				if (event) options.onProviderStreamEvent(event);
+				return { stopReason: 'error', errorMessage: 'private' };
+			},
+		})), { message: `VM provider stream failed: ${category}` });
+	}
+});
+
+test('only Alibaba completions with native tools override parallel calls', async () => {
+	const binding = route('openai-codex/gpt-5.6-luna');
+	for (const [provider, api, enabled] of [['alibaba', 'openai-completions', true], ['alibaba', 'openai-responses', false], ['other', 'openai-completions', false]] as const) {
+		const model = { ...binding.model, provider, api };
+		await propose({ ...binding, model }, '', '', 'synthetic', 'off', (_, __, options) => {
+			const payload = { parallel_tool_calls: true, input: 'original' };
+			if (enabled) assert.deepEqual(options.onPayload(payload), { parallel_tool_calls: false, input: 'original' });
+			else assert.equal(options.onPayload, undefined);
+			assert.equal(payload.parallel_tool_calls, true);
+			return { [Symbol.asyncIterator]: async function* () {}, result: async () => ({ role: 'assistant', provider, model: model.id, stopReason: 'stop', content: [{ type: 'text', text: 'ok' }] }) };
+		}, toolsFor({ readOnly: true }));
+	}
+});
+
 test('VM keeps Codex HTTP status when the SDK strips the prefix', async () => {
 	const binding = route('openai-codex/gpt-5.6-luna');
 	await assert.rejects(propose(binding, '', '', 'synthetic', 'off', (_, __, options) => ({
@@ -35,7 +70,8 @@ function requestTools(body: { tools?: { name: string }[]; input?: { type?: strin
 
 const custom = 'openai-codex/test-next-model';
 const entry = { id: custom.split('/')[1], name: 'Test model', api: 'openai-codex-responses', contextWindow: 42000, maxTokens: 3000 };
-const catalog = { providers: { 'openai-codex': { models: [entry] } } };
+const astra = 'openai-codex/gpt-6.3-astra';
+const catalog = { providers: { 'openai-codex': { models: [entry, { ...entry, id: 'gpt-6.3-astra' }] } } };
 
 test('Codex projects only the selected capabilities, never a custom endpoint or credentials', () => {
 	const unsafe = { ...entry, baseUrl: 'https://invalid.invalid', apiKey: 'secret', headers: { secret: 'private' } };
@@ -49,7 +85,7 @@ test('Codex projects only the selected capabilities, never a custom endpoint or 
 	}
 });
 
-for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-luna', custom]) {
+for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-luna', custom, astra]) {
 	test(`VM ${selected} uses the exact catalog entry without host tools`, async () => {
 		const binding = route(selected, catalog);
 		assert.equal(`${binding.model.provider}/${binding.model.id}`, selected);
@@ -62,7 +98,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 		});
 		assert.equal(response.content[0].text, 'ok');
 		await assert.rejects(propose(binding, '', '', '', 'off'));
-		for (const [detail, expected] of [['429 rate_limit_error secret', 'VM provider HTTP 429 rate limited'], ['401 sensitive body', 'VM provider HTTP 401'], ['token 401 secret', 'VM provider stream failed']]) {
+		for (const [detail, expected] of [['429 rate_limit_error secret', 'VM provider HTTP 429 rate limited'], ['401 sensitive body', 'VM provider HTTP 401'], ['token 401 secret', selected.startsWith('openai-codex/') ? 'VM provider stream failed: no-response' : 'VM provider stream failed']]) {
 			await assert.rejects(propose(binding, '', '', 'synthetic', 'off', () => ({
 				[Symbol.asyncIterator]: async function* () {},
 				result: async () => ({ stopReason: 'error', errorMessage: detail }),
@@ -117,14 +153,16 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			assert.ok(address && typeof address !== 'string');
 			const model = { ...binding.model, baseUrl: `http://127.0.0.1:${address.port}` };
 			const claim = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } })).toString('base64url');
-			for (const effort of selected === custom ? ['high', 'xhigh'] : ['off']) {
+			for (const effort of selected.startsWith('openai-codex/') ? [undefined, 'off', 'low', 'medium', 'high', 'xhigh'] : ['off']) {
 				const response = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, effort,
 					(m, context, options) => binding.stream(m, context, { ...options, transport: 'sse' }));
 				assert.equal(response.content[0].text, 'ok');
 				const body = JSON.parse(request);
 				assert.equal(body.model, selected.split('/')[1]);
 				assert.equal(requestTools(body).length, 0);
-				if (selected === custom) assert.equal(body.reasoning.effort, effort);
+				if (selected.startsWith('openai-codex/')) {
+					assert.equal(body.reasoning.effort, !effort || effort === 'off' ? 'low' : effort);
+				}
 				const tools = toolsFor({ readOnly: true });
 				const native = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, effort,
 					(m, context, options) => binding.stream(m, context, { ...options, transport: 'sse' }), tools);

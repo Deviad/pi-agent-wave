@@ -16,7 +16,23 @@ VM progress is available in status, watch, the agent list and worker tabs. `vmPr
 
 This document is the reference for installing, configuring, and operating the package. The repository root README covers the product overview and the Air journey.
 
+For reasoning-capable `openai-codex` models, VM requests use `low` when thinking is off or omitted. Explicit effort settings keep their existing mappings.
+
+For Codex, `stream failed: no-response` means no response or stream callback was observed; it does not diagnose a network failure. `incomplete` means a callback was observed but no successful result followed. `event` reports an allowlisted error code or `unknown`. These labels omit provider messages and do not change retry policy.
+
 ## Before dispatch
+
+Unless the operator specifies the graph, choose build for changes, research for findings, or operations for authorized commands with checkpoints. The supervisor decides how many implementation or search workers to request through `payload.slices`. Keep dependent changes in one slice; split independent work only when the benefit outweighs coordination cost. Explain the count in the plan decision reason. Schedule offered siblings within capacity and wait for the join. This is planning guidance, not a concurrency setting. It does not change mandatory roles, command counts, frozen model selection or retry limits.
+
+Use `dispatchWorkspaceRoot` alone for repository work, or omit both roots to use the current checkout. Supplying both roots fails before capture. To build against the entire home directory, start outside a checkout and specify `workspaceRoot` only. Alibaba native chat requests with tools set `parallel_tool_calls: false`; multiple returned calls still fail validation and receive only the existing correction budget.
+
+In ordinary repository builds, `buildInput` gives the base Git revision, source snapshot SHA-256 and projected paths. The snapshot covers supplied source, not a worker’s proposed edits or named inputs. Accepted report pages link `attemptKey` to `buildProof` (revision, snapshot hash and ordered check statuses and hashes). A null proof means unavailable. Compare check numbers only within one attempt. Recheck disputed output when possible: hashes do not show what was printed. The audit evaluates the evidence independently; `GREEN` is a test verdict, not an audit verdict.
+
+For new ordinary runs, use a registered Codex or Claude model or declare both `contextWindow` and `maxTokens` on the selected catalog entry. Wave freezes these values at initialization. `workflow_capabilities_missing` means the selected model has no valid pair; correct its catalog and start a fresh run. For `workflow_context_too_large`, shorten the named section or start a run with a larger window. Admission compares UTF-8 bytes against the window less the output reservation; it does not enforce provider output limits.
+
+Optional `wave-workflow-skills.json` in the agent directory is a version 1 JSON object with a `skills` array. Each entry declares `name`, `description`, optional `nodes`, and `documents` containing `key`, `file` and `sha256` under `skills/<name>/`. Approve only text you want sent to the model. Omit the file for no guidance. Review and audit need explicit node selection. A worker can use `load_skill` up to six times per attempt, including misses. Guidance is data, never permission to execute a script.
+
+The assignment includes up to 8 KiB of serialized history. Use `read_files` with the listed report or history key and a character offset to read more. The eight reads are shared with snapshot files, not a separate allowance; each slice returns at most 8192 characters. A listed document alone is not evidence that the worker read it.
 
 | Request or outcome | What it means | What to do |
 | --- | --- | --- |

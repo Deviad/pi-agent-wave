@@ -194,8 +194,11 @@ describe("store: the run's workspace root", () => {
 		const store = new GraphStore({ dbPath: join(root, "graph.db") });
 		try {
 			mkdirSync(join(home, ".config"));
-			assert.equal(store.getRun(store.initRun("home", "build", "Edit config", undefined, undefined, { workspaceRoot: home }).runId).workspace_root, home);
-			assert.equal(store.getRun(store.initRun("sub", "research", "Read config", undefined, undefined, { workspaceRoot: join(home, ".config") }).runId).workspace_root, join(home, ".config"));
+			const build = store.initRun("home", "build", "Edit config", undefined, undefined, { workspaceRoot: home });
+			const research = store.initRun("sub", "research", "Read config", undefined, undefined, { workspaceRoot: join(home, ".config") });
+			assert.equal(store.getRun(build.runId).workspace_root, home);
+			assert.equal(store.getRun(research.runId).workspace_root, join(home, ".config"));
+			for (const run of [build, research]) assert.deepEqual(store.autonomousWorkflow(run.runId), { version: 1, skills: [], windows: {} });
 			assert.equal(store.getRun(store.initRun("plain", "build", "Normal run").runId).workspace_root, null);
 			assert.throws(() => store.initRun("outside", "build", "x", undefined, undefined, { workspaceRoot: root }), /under HOME/);
 			assert.throws(() => store.initRun("missing", "build", "x", undefined, undefined, { workspaceRoot: join(home, "absent") }), /existing directory/);
@@ -295,7 +298,7 @@ describe("dispatch of a home run", () => {
 				tiers: { tools: { models: [DEAD_ROUTE], thinking: "off", session: true } },
 				roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])),
 			}));
-			writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+			writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: { nosuchproviderxyz: { models: [{ id: 'dead-route', contextWindow: 128000, maxTokens: 16384 }] } } }));
 			const invocations: { command: string; args: string[]; cwd?: string }[] = [];
 			let workerTask = "";
 			const { default: extension } = await import(`../index.ts?home-dispatch=${Date.now()}`);
@@ -317,6 +320,16 @@ describe("dispatch of a home run", () => {
 			} as unknown as ExtensionAPI);
 			const call = async (params: Record<string, unknown>) => JSON.parse((await tool.execute("call", params, undefined, () => {}, { cwd: sessionDir } as ExtensionContext)).content[0].text);
 
+			const ambiguous = { op: 'init', story: 'ambiguous', graph: 'build', task: 'Fix quantities', workspaceRoot: '~' };
+			const deliberate = await call({ ...ambiguous, story: 'whole-home', task: 'Update home settings' });
+			assert.ok(deliberate.state?.runId, JSON.stringify(deliberate));
+			assert.match(deliberate.supervisorInstructions, /verified outputs/);
+			execFileSync('git', ['init', '-q', sessionDir]);
+			for (const request of [ambiguous, { ...ambiguous, dispatchWorkspaceRoot: sessionDir }]) {
+				const refused = await call(request);
+				assert.match(String(refused.error), /omit workspaceRoot.*dispatchWorkspaceRoot/);
+				assert.equal(refused.runId, undefined);
+			}
 			const init = await call({ op: "init", story: "home-dispatch", graph: "build", task: "Edit configuration", workspaceRoot: join(home, "workspace") });
 			assert.equal(init.error, undefined, JSON.stringify(init));
 			assert.ok(init.supervisorInstructions.includes("workspaceRoot selects home mode"), `init surfaces the home-mode trap note when the workspace contains .git: ${init.supervisorInstructions.slice(-260)}`);

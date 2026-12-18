@@ -22,7 +22,7 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 	process.env.PI_WAVE_VM_IMAGES = fx.root;
 	process.env.DELEGATE_GRAPH_DB = join(fx.root, "graph.db");
 	writeFileSync(join(fx.agentDir, "model-routing.jsonc"), JSON.stringify({ default_tier: "tools", tiers: { tools: { models: [MODEL], thinking: "off", session: true } }, roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])) }));
-	writeFileSync(join(fx.agentDir, "models.json"), JSON.stringify({ providers: {} }));
+	writeFileSync(join(fx.agentDir, "models.json"), JSON.stringify({ providers: { nosuchproviderxyz: { models: [{ id: 'preparation-fixture', contextWindow: 128000, maxTokens: 16384 }] } } }));
 	const loaded = await import(`../index.ts?preparation=${fx.root}`);
 	const { default: extension } = loaded;
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0] | undefined;
@@ -188,6 +188,18 @@ test("VM refuses independent review that requires execution", async () => {
 		const beforeDispatch = [...fx.invocations];
 		assert.match(String((await fx.execute({ op: "dispatch", ...run })).error), /evidenceOnly/);
 		assert.deepEqual(fx.invocations, beforeDispatch);
+	} finally { fx.cleanup(); }
+});
+
+test('independent review refuses a combined evidence payload above the transport limit before launch', async () => {
+	const fx = await fixture(undefined, false);
+	try {
+		const reviewPaths = ['first.txt', 'second.txt'];
+		for (const path of reviewPaths) writeFileSync(join(fx.workspace, path), 'x'.repeat(25000));
+		const run = await fx.init('build', { reviewPaths, evidenceOnly: true });
+		const result = await fx.execute({ op: 'dispatch', ...run });
+		assert.match(String(result.error), /VM review exceeds transport budget/);
+		assert.equal(fx.launches, 0);
 	} finally { fx.cleanup(); }
 });
 

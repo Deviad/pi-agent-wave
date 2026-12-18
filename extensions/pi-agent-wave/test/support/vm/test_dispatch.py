@@ -31,6 +31,168 @@ def latest_transcript_with(states, kind, attempts=200):
 
 
 class MandatoryVM(unittest.TestCase):
+    def test_attempt_skill_budget_and_integrity(self):
+        import hashlib
+        import vm_broker as broker
+        text = 'private guidance'
+        doc = dict(key='main', bytes=len(text), sha256=hashlib.sha256(text.encode()).hexdigest(), text=text)
+        raw = json.dumps([dict(name='testing', description='test', documents=[doc])]).encode()
+        spec = dict(workflow=dict(version=1, graph='research', skillsDigest=hashlib.sha256(raw).hexdigest()),
+                    graphNode='search', readOnly=True, owned=[], source={})
+        hit = dict(skill=dict(name='testing', key='main'))
+        miss = dict(skill=dict(name='testing', key='../other'))
+        final = dict(answer='done', program='')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            skills = path.with_name('workflow-skills.json')
+            skills.write_bytes(raw)
+            skills.chmod(0o600)
+            def run():
+                return broker.proposal(spec, ['task'], lambda _: {}, evidence_path=path)
+            with patch.object(broker, 'ask', side_effect=[miss] + [hit]*5 + [final]) as ask:
+                self.assertEqual(run(), final)
+                first, second, last = (ask.call_args_list[i].args for i in (0, 1, -1))
+                self.assertNotIn(text, first[1])
+                self.assertIn('skill_unavailable', second[1])
+                self.assertIn(text, last[1])
+                self.assertTrue(first[4]['skills'])
+                self.assertFalse(last[4].get('skills'))
+                self.assertTrue(last[4]['check'])
+            with patch.object(broker, 'ask', return_value=hit):
+                with self.assertRaisesRegex(ValueError, 'exhausted'):
+                    run()
+            with patch.object(broker, 'ask', return_value=dict(skill=dict(name='testing', key=42))):
+                with self.assertRaisesRegex(ValueError, 'invalid skill query'):
+                    run()
+            skills.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'skill_integrity'):
+                run()
+            skills.chmod(0o600)
+            damaged = raw.replace(b'private guidance', b'altered guidance')
+            skills.write_bytes(damaged)
+            with patch.dict(spec['workflow'], skillsDigest=hashlib.sha256(damaged).hexdigest()):
+                with self.assertRaisesRegex(ValueError, 'skill_integrity'):
+                    run()
+            skills.write_bytes(raw + b' ')
+            with patch.object(broker, 'ask') as ask:
+                with self.assertRaisesRegex(ValueError, 'skill_integrity'):
+                    run()
+                ask.assert_not_called()
+
+    def test_workflow_pages_share_snapshot_budget(self):
+        import vm_broker as broker
+        import hashlib
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            path = Path(root) / 'evidence'
+            key = '@wave/history'
+            text = '庭' * 9000
+            raw = json.dumps({key: text}).encode()
+            page = path.with_name('workflow-pages.json')
+            page.write_bytes(raw)
+            page.chmod(0o600)
+            spec = dict(workflow=dict(version=1, graph='build', pagesDigest=hashlib.sha256(raw).hexdigest()),
+                        graphNode='implement', readOnly=False, owned=['result'], source={})
+            for _ in range(2):
+                with patch.object(broker, 'ask', side_effect=[[{'read': key, 'offset': 8192}], {'answer': 'done', 'program': 'pass'}]) as ask:
+                    broker.proposal(spec, ['task'], evidence_path=path)
+                    self.assertEqual(ask.call_args.args[4]['reads'], 7)
+                    self.assertEqual(json.loads(ask.call_args.args[1])['slices'][0]['text'], text[8192:])
+                    self.assertEqual(spec['source'], {})
+            page.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'workflow_pages_integrity'):
+                broker.proposal(spec, ['task'], evidence_path=path)
+            page.chmod(0o600)
+            with patch.dict(spec['source'], {key: 'existing'}):
+                with self.assertRaisesRegex(ValueError, 'workflow_pages_integrity'):
+                    broker.proposal(spec, ['task'], evidence_path=path)
+            page.write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'workflow_pages_integrity'):
+                broker.proposal(spec, ['task'], evidence_path=path)
+
+    def test_workflow_wire_budget_precedes_provider_launch(self):
+        import vm_broker as broker
+        spec = dict(model='offline/model', pi='unused', thinking=None, workflow=dict(inputBudget=50))
+        with patch.object(broker, 'native_catalog', return_value=False), patch.object(broker, 'schema', return_value=[]), \
+                patch.object(broker.subprocess, 'run') as launch:
+            with self.assertRaisesRegex(ValueError, 'largest section request'):
+                broker.ask(spec, '庭' * 200, 'guide', 0)
+            spec['workflow']['inputBudget'] = 4096
+            with self.assertRaises(broker.ProposalDeadline):
+                broker.ask(spec, '庭' * 200, 'guide', 0)
+            launch.assert_not_called()
+        policy = dict(node='search', readOnly=True, verdicts=None, reads=0, check=False, services=['lookup'])
+        spec['workflow']['graph'] = 'research'
+        self.assertIn('2 remaining', broker.workflow_system(spec, policy, 0, 1, ''))
+        with self.assertRaisesRegex(ValueError, 'unsupported workflow role'):
+            broker.workflow_system(spec, dict(policy, node='implement'), 0, 0, '')
+
+    def test_proof_keeps_snapshot_optional_for_older_attempts(self):
+        with tempfile.TemporaryDirectory() as root:
+            resource = dict(base_dir=root, run_dir=root, vm_request='vm.json', base_revision='base',
+                            acpx_attempt_key='fixture', worker_result='answer', vm_checks=[], vm_exclusions=[])
+            for digest in (None, 'a' * 64):
+                if digest:
+                    resource['vm_snapshot_sha256'] = digest
+                config = core.runtime_settle_config(resource, 'coding', None, Path(root) / 'evidence')
+                expected = dict(backend='diskless-linux', revision='base', checks=[], excluded=[])
+                if digest:
+                    expected['snapshotSha256'] = digest
+                self.assertEqual(json.loads(config['vmProof']), expected)
+
+    def test_audit_input_identity_and_check_scope(self):
+        import vm_broker as broker
+        import vm_dispatch as vm
+        revision = 'a' * 40
+        source = {'a': 'one', 'b': 'two'}
+        applied = [{'revision': revision, 'path': 'a'}, {'revision': 'b' * 40, 'path': 'b'}]
+        identity = vm.build_identity(revision, source, applied)
+        self.assertEqual(identity['projectedPaths'], ['a'])
+        self.assertEqual(identity, vm.build_identity(revision, dict(reversed(source.items())), applied))
+        self.assertNotEqual(identity['snapshotSha256'], vm.build_identity(revision, {'a': 'other'}, applied)['snapshotSha256'])
+        spec = dict(workflow={'version': 1, 'graph': 'build'}, buildInput=identity, graphNode='audit',
+                    readOnly=True, source=source, owned=[], verdicts=['PASS', 'FAIL'])
+        with patch.object(broker, 'ask', return_value={'answer': 'audit', 'program': ''}) as ask:
+            broker.proposal(spec, ['objective'])
+            self.assertEqual(json.loads(ask.call_args.args[1])['buildInput'], identity)
+            self.assertIn('attempt-local', ask.call_args.args[2])
+            self.assertIn('GREEN', ask.call_args.args[2])
+
+    def test_workflow_role_and_remaining_tools(self):
+        import vm_broker as broker
+        roles = {'build': ['thinker_plan', 'implement', 'review', 'test', 'audit'],
+                 'research': ['thinker_split', 'search', 'thinker_synthesize'],
+                 'operations': ['source_search', 'thinker_synthesize', 'audit']}
+        for graph, nodes in roles.items():
+            for node in nodes:
+                writable = node in ('implement', 'source_search')
+                spec = dict(workflow={'version': 1, 'graph': graph}, graphNode=node,
+                            verdicts=['PASS', 'FAIL'] if node in ('review', 'test', 'audit') else None,
+                            readOnly=not writable, owned=['result'] if writable else [], source={})
+                final = {'answer': 'observed', 'program': 'pass' if writable else ''}
+                with self.subTest(graph=graph, node=node), patch.object(broker, 'ask', side_effect=[{'check': 'pass'}] * 3 + [final]) as ask:
+                    broker.proposal(spec, ['objective'], lambda _: {})
+                    for i, call in enumerate(ask.call_args_list):
+                        payload, system = json.loads(call.args[1]), call.args[2]
+                        self.assertEqual(payload['owned'], spec['owned'])
+                        self.assertIn(f'{graph}/{node}', system)
+                        self.assertIn('Blocked:', system)
+                        self.assertIn('Example:', system)
+                        if node in ('thinker_plan', 'thinker_split'):
+                            self.assertIn('one slice', system)
+                            self.assertIn('coordination cost', system)
+                        self.assertIn('submit_', system)
+                        self.assertEqual('run_check' in system, i < 3)
+                        if i < 3:
+                            self.assertIn(f'{3-i} remaining', system)
+                    with patch.object(broker, 'ask', return_value=final) as once:
+                        broker.proposal(spec, ['objective'])
+                        self.assertNotIn('run_check', once.call_args.args[2])
+        with patch.object(broker, 'ask', return_value=final) as legacy:
+            del spec['workflow']
+            broker.proposal(spec, ['objective'])
+            self.assertNotIn('Blocked:', legacy.call_args.args[2])
+
     def test_transcript_is_lossy_private_and_redacted(self):
         import io
         import vm_draft as draft
@@ -177,12 +339,15 @@ class MandatoryVM(unittest.TestCase):
             path = Path(tmp) / 'vm.json'
             for enabled in (False, True):
                 with patch.object(broker, 'provider_call', return_value=1), draft.preview(path, 'digest') if enabled else nullcontext():
-                    self.assertEqual(broker.ask(spec, 'prompt', 'system', 50), 'same')
+                    payload = json.dumps({'task': 'prompt', 'guidance': [{'text': 'private-guidance'}]})
+                    self.assertEqual(broker.ask(spec, payload, 'system', 50), 'same')
             self.assertEqual(requests[0], requests[1])
             latest_transcript_with(states, 'proposal')
             # Parity is not enough: the request must still be present at the later checkpoint.
             self.assertIn('request', kinds(states[-1]), 'the request vanished from the proposal snapshot')
             self.assertNotIn('private-envelope', json.dumps(states))
+            self.assertIn('private-guidance', requests[-1][1]['input'])
+            self.assertNotIn('private-guidance', json.dumps(states))
 
     def test_transcript_request_missing_from_proposal_snapshot_fails(self):
         """Negative control: a request that disappears must fail, not pass on history."""
@@ -345,6 +510,8 @@ class MandatoryVM(unittest.TestCase):
             for stderr, expected in [('VM provider HTTP 401\n', 'HTTP 401'),
                                      ('VM provider HTTP 429 rate limited\n', 'HTTP 429 rate limited'),
                                      ('VM provider stream failed\n', 'stream failed'),
+                                     ('VM provider stream failed: event model_not_found\n', 'stream failed: event model_not_found'),
+                                     ('VM provider stream failed: event private\n', 'request failed'),
                                      ('VM provider HTTP 401\nsecret\n', 'request failed'),
                                      ('secret', 'request failed')]:
                 failure = subprocess.CompletedProcess([], 1, '', stderr)
@@ -1123,6 +1290,36 @@ raise SystemExit(7)'''
     def test_online_service_and_binary(self):
         self.run_attempt(False, online=True)
 
+    def test_collect_retains_verified_snapshot_identity(self):
+        import vm_dispatch as vm
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            identity = vm.build_identity('a' * 40, {}, None)
+            spec = dict(policy=vm.POLICY, attempt='fixture', revision='a' * 40, readOnly=True,
+                        buildInput=identity, source={})
+            path.write_text(json.dumps(spec))
+            path.with_suffix('.execution').write_text(json.dumps(dict(spec, kind='execute', command='pass')))
+            resource = dict(vm_request=str(path), acpx_attempt_key='fixture', base_revision=spec['revision'], read_only=True)
+            with patch.object(vm, 'recover', side_effect=lambda db, request, token, verify: verify({})):
+                self.assertEqual(vm.collect(resource), ([], None))
+            self.assertEqual(resource['vm_snapshot_sha256'], identity['snapshotSha256'])
+
+    def test_workflow_transport_validation(self):
+        import vm_dispatch as vm
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            resource = dict(attempt_dir=tmp, base_dir=tmp, owned_paths=[], read_only=True,
+                            base_revision='vm-create-only', acpx_attempt_key='fixture')
+            workflow = dict(version=1, graph='research', inputBudget=50000)
+            config = dict(node='search', selectedModel='offline/model', noTerminal=False)
+            for extra, data, error in [({'inputBudget': True}, {}, 'invalid VM workflow'),
+                                       ({'pagesDigest': 'wrong'}, {'workflowPages': b'{}'}, 'workflow_pages_integrity'),
+                                       ({'skillsDigest': 'wrong'}, {'workflowSkills': b'[]'}, 'skill_integrity')]:
+                with self.assertRaisesRegex(ValueError, error):
+                    vm.configure(resource, dict(config, workflow={**workflow, **extra}, **data),
+                                 os.environ['WAVE_TEST_IMAGE_DIR'], None, 'node')
+            self.assertEqual(list(root.iterdir()), [])
+
     def test_detached_build(self):
         self.run_attempt(False, detached=True)
 
@@ -1144,7 +1341,16 @@ raise SystemExit(7)'''
                 subprocess.run(['git', *args], check=True)
             os.environ.update(HOME=str(root), DELEGATE_GRAPH_DB=str(root / 'graph.db'),
                               PI_WAVE_VM_IMAGES=os.environ['WAVE_TEST_IMAGE_DIR'])
+            if mode == 'home':
+                workflow = dict(version=1, graph='build', inputBudget=1000000)
+                (private / 'vm-workflow.json').write_text(json.dumps(workflow))
             if detached:
+                import hashlib
+                workflow = dict(version=1, graph='build', inputBudget=1000000)
+                for name, raw in [('pages', b'{"@wave/history":"test"}'), ('skills', b'[]')]:
+                    (private / f'workflow-{name}.json').write_bytes(raw)
+                    workflow[name + 'Digest'] = hashlib.sha256(raw).hexdigest()
+                (private / 'vm-workflow.json').write_text(json.dumps(workflow))
                 source = repo
                 repo = root / 'build-worktrees' / 'run_fixture'
                 repo.parent.mkdir(mode=0o700)
@@ -1286,6 +1492,13 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 resource, environment = core.prepare_acpx_attempt(private, args, {'run_label': uuid.uuid4().hex}, 'fixture', model, task, node)
                 if (private / 'vm-build.json').exists():
                     frozen = json.loads((Path(resource['attempt_dir']) / 'vm.json').read_text())
+                    if detached:
+                        self.assertEqual(frozen['workflow'], workflow)
+                        self.assertIn('buildInput', frozen)
+                        for name in ('pages', 'skills'):
+                            copy = Path(resource['attempt_dir']) / f'workflow-{name}.json'
+                            self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+                            self.assertEqual(copy.read_bytes(), (private / copy.name).read_bytes())
                     self.assertEqual(frozen.get('generation'), generation)
                     self.assertEqual(frozen['source']['module.py'], 'x=1\n')
                     self.assertNotIn('journeys', frozen['source'])

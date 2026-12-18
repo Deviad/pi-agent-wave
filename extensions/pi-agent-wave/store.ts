@@ -8,6 +8,11 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { assertCurrentReview, freezeReview, type Review } from "./lib/review-revision.ts";
+import { resolveAgentDir } from './lib/agent-paths.mjs';
+import { renderCapsule, type WorkflowFact } from './lib/workflow-capsule.ts';
+import { freezeWindows } from './lib/workflow-window.ts';
+import { freezeSkills } from './lib/workflow-skills.ts';
+import { eligible, readWorkflow } from './lib/workflow-eligibility.ts';
 import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
 import { automaticTransportFailure, classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
 import { parseAcpAgent, parseAcpxState, type AcpAgent, type AcpxState } from "./lib/acpx-types.ts";
@@ -1434,6 +1439,7 @@ export class GraphStore {
 		const inputs = parseRunInputs(options.inputs ?? []);
 		const runId = `run_${randomUUID()}`;
 		const original = graphDefinition(graph);
+		const workflow = eligible(graph, Boolean(options.reviewPaths)) ? { autonomousWorkflow: { version: 1, windows: freezeWindows(policy.routes.flatMap(route => route.chain)), skills: freezeSkills(resolveAgentDir()) } } : {};
 		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
 		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
 		const review: Review | undefined = options.reviewPaths ? { ...freezeReview(this.dbPath, dispatchRoot!, options.reviewPaths, task, inputs, options.evidenceOnly ?? false), previousRunId: options.previousRunId } : undefined;
@@ -1480,7 +1486,7 @@ export class GraphStore {
 			if (options.workspaceModel !== undefined && !repository) throw new Error('workspaceModel applies to repository build runs only');
 			if (workspaceModel === 'branch' && repository && !existsSync(join(repository, '.git'))) throw new Error('branch workspace model requires a Git root');
 			const workspace = repository ? { workspaceModel, buildTree: existsSync(join(repository, '.git')) ? (workspaceModel === 'branch' ? freezeBranchTree(this.dbPath, runId, repository, runBranchName(runId, story)) : freezeBuildTree(this.dbPath, runId, repository)) : null } : {};
-			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace };
+			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace, ...workflow };
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
 				graph,
@@ -1613,6 +1619,46 @@ export class GraphStore {
 			if (result.state === 'applied') removeBuildTree(tree);
 			return result;
 		} finally { journal.close(); }
+	}
+
+	workflowCapsule(runId: string, operationId: string, audience: 'worker' | 'supervisor', expectedAttempt?: string, pages?: Record<string, string>) {
+		this.db.exec('BEGIN');
+		try {
+			const run = this.getRun(runId);
+			const op = this.getOperation(operationId);
+			const attempt = this.db.query<{ attempt_key: string; examined_revision: string | null }, [string, string]>(
+				'SELECT attempt_key,examined_revision FROM runtime_attempts WHERE run_id=? AND operation_id=? ORDER BY rowid DESC LIMIT 1').get(runId, operationId);
+			if (op.run_id !== runId || !this.autonomousWorkflow(runId) || (expectedAttempt !== undefined && expectedAttempt !== attempt?.attempt_key)) {
+				throw new Error('[workflow_stale_context] mismatched operation or attempt');
+			}
+			const journal = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_integrations'").get();
+			const facts = this.db.query<WorkflowFact, [string]>(`SELECT o.id,o.node,a.examined_revision AS revision,
+				dense_rank() OVER (ORDER BY coalesce(d.decided_at,a.finished_at)) AS sequence,
+				d.decision,d.verdict,d.reason AS feedback,
+				CASE WHEN json_extract(a.outcome_json,'$.kind') IN ('failed','interrupted') THEN 1 ELSE 0 END AS failed,
+				${journal ? "CASE WHEN d.decision='accepted' AND i.state='applied' THEN 1 ELSE 0 END" : '0'} AS applied
+				FROM runtime_attempts a JOIN operations o ON o.id=a.operation_id AND o.run_id=a.run_id
+				LEFT JOIN runtime_decisions d ON d.attempt_key=a.attempt_key AND d.candidate_id=a.candidate_id
+				${journal ? 'LEFT JOIN runtime_integrations i ON i.id=d.integration_id' : ''}
+				WHERE a.run_id=? AND (d.decision IS NOT NULL OR json_extract(a.outcome_json,'$.kind') IN ('failed','interrupted'))
+				AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)
+				ORDER BY coalesce(d.decided_at,a.finished_at) DESC,o.id,a.attempt_key`).all(runId);
+			const revision = attempt?.examined_revision ?? null;
+			const inline = audience === 'worker' ? facts.map(fact => fact.feedback &&
+				(op.task.includes(fact.feedback) || (fact.id === op.id && fact.decision === 'rejected'))
+				? { ...fact, feedback: null } : fact) : facts;
+			const capsule = renderCapsule(op, run.task, audience, revision, inline);
+			if (pages && capsule.history.omitted.decisions) pages['@wave/history'] = JSON.stringify(facts);
+			return capsule;
+		} finally { this.db.exec('ROLLBACK'); }
+	}
+
+	autonomousWorkflow(runId: string) {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
+		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) {
+			throw new Error('[dispatch_precondition] Missing or conflicting graph definition');
+		}
+		return readWorkflow(JSON.parse(row.definition_json));
 	}
 
 	vmGeneration(runId: string): VmGeneration | null {

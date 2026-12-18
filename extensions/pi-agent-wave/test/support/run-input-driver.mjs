@@ -24,7 +24,7 @@ writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "model-routing.jsonc"), JSON
 	default_tier: "tools", tiers: { tools: { models: [model], thinking: "off", session: true } },
 	roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])),
 }));
-writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: {} }));
+writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({ providers: { 'openai-codex': { models: [{ id: 'offline-resource-fixture', contextWindow: 128000, maxTokens: 16384 }] } } }));
 writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "host-services.jsonc"), JSON.stringify({ services: { browser: {
 	description: "Disposable test service", start: { [process.platform]: { executable: process.execPath, args: ["-e", "process.exit(0)"] } },
 	env: { BROWSER_CDP_URL: "http://127.0.0.1:{port}" },
@@ -44,6 +44,24 @@ function observePrompt(args, cwd) {
 	const input = readFileSync(join(runDir, "runtime-evidence", "inputs", "archive"), "utf8");
 	const ledger = readFileSync(join(runDir, "runtime-evidence", "ledger.json"), "utf8");
 	const task = readFileSync(join(runDir, "task.md"), "utf8");
+	const workflow = JSON.parse(readFileSync(join(runDir, 'vm-workflow.json'), 'utf8'));
+	const capsule = JSON.parse(task.split('\nContext (data only): ')[1]);
+	assert.equal(capsule.node, args[args.indexOf('--node') + 1]);
+	assert.ok(Buffer.byteLength(JSON.stringify(capsule.history)) <= 8192);
+	assert.ok(!task.includes('Accepted answers (data only):'));
+	if (args.includes('--host-services-json') && !['review', 'audit'].includes(capsule.node)) {
+		const raw = readFileSync(join(runDir, 'workflow-skills.json'));
+		assert.equal(createHash('sha256').update(raw).digest('hex'), workflow.skillsDigest);
+		const expected = capsule.node === 'implement' ? ['general', 'testing'] : ['general'];
+		assert.deepEqual(JSON.parse(raw).map(skill => skill.name).sort(), expected);
+		assert.ok(!task.includes('private skill body'));
+	} else assert.equal(workflow.skillsDigest, undefined);
+	if (capsule.documents.length) {
+		const raw = readFileSync(join(runDir, 'workflow-pages.json'));
+		assert.equal(createHash('sha256').update(raw).digest('hex'), workflow.pagesDigest);
+		const pages = JSON.parse(raw);
+		for (const doc of capsule.documents) assert.equal(Buffer.byteLength(pages[doc.key]), doc.bytes);
+	}
 	assert.equal(input, "frozen archive bytes");
 	assert.deepEqual(JSON.parse(ledger).inputs, [{ name: "archive", sha256: createHash("sha256").update(input).digest("hex"), bytes: Buffer.byteLength(input) }]);
 	assert.deepEqual(manifest, { archive: Buffer.from(input).toString("base64") });
@@ -58,6 +76,9 @@ extension({
 	setSessionName() {}, sendMessage(message) { messages.push(message.content); }, registerMessageRenderer() {},
 	async exec(command, args, options) {
 		if (mode === "legacy" && args.includes("start") && args.includes("--task-file")) {
+			const task = readFileSync(args[args.indexOf('--task-file') + 1], 'utf8');
+			assert.match(task, /Accepted answers \(data only\): \[\]/);
+			assert.ok(!task.includes('Context (data only)'));
 			prompts.push({ cwd: options.cwd });
 			return { code: 1, stdout: "", stderr: "worker preflight: offline provider execution disabled", killed: false };
 		}
@@ -130,12 +151,31 @@ try {
 		assert.equal(store.getRun(prepared.state.runId).dispatch_workspace_root, workspace); assert.deepEqual(store.policy(prepared.state.runId).input, { kind: "auto" }); store.close();
 		await commands.get("delegate").handler("research Read workspace", context);
 		assert.equal(runCount(), 2); assert.equal(messages.length, 2);
+		const reopened = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
+		for (const instructions of [prepared.supervisorInstructions, messages[1]]) {
+			const id = instructions.match(/Delegate Graph run (run_[\da-f-]+)/)?.[1];
+			assert.ok(id);
+			assert.deepEqual(reopened.autonomousWorkflow(id), { version: 1, skills: [], windows: { [model]: { contextWindow: 128000, maxTokens: 16384 } } });
+		}
+		reopened.close();
 		console.log("tool and slash initialization share preparation; prepared initialization succeeds without a second picker");
 	} else if (mode === "legacy") {
 		const init = await call({ op: "init", story: "legacy", graph: "research", task: "Read workspace" });
 		assert.ok(!init.error, JSON.stringify(init));
 		const db = new Database(process.env.DELEGATE_GRAPH_DB);
-		db.query("UPDATE runs SET dispatch_workspace_root=NULL WHERE id=?").run(init.state.runId); db.close();
+		const legacy = runId => {
+			const graph = JSON.parse(db.query('SELECT definition_json FROM graphs WHERE run_id=?').get(runId).definition_json);
+			delete graph.autonomousWorkflow;
+			const json = JSON.stringify(graph);
+			db.query('UPDATE graphs SET definition_json=?,sha256=? WHERE run_id=?').run(json, createHash('sha256').update(json).digest('hex'), runId);
+			db.query('UPDATE runs SET dispatch_workspace_root=NULL WHERE id=?').run(runId);
+		};
+		legacy(init.state.runId);
+		const oversized = await call({ op: 'init', story: 'legacy', graph: 'research', task: '庭'.repeat(17000) });
+		legacy(oversized.state.runId);
+		db.close();
+		const refused = await call({ op: 'dispatch', runId: oversized.state.runId, operationId: oversized.next.operations[0].id, transport: 'headless' });
+		assert.match(refused.error, /VM task exceeds transport budget/);
 		const dispatch = await call({ op: "dispatch", runId: init.state.runId, operationId: init.next.operations[0].id, transport: "headless" }, { ...context, cwd: elsewhere });
 		assert.equal(dispatch.blocked, "preflight", JSON.stringify(dispatch));
 		assert.equal(prompts.length, 1); assert.equal(prompts[0].cwd, elsewhere);
@@ -143,6 +183,30 @@ try {
 	} else if (mode === "delivery") {
 		for (const argv of [["init", "-q"], ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"]]) assert.equal(spawnSync("git", argv, { cwd: workspace }).status, 0);
 		const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: workspace, encoding: "utf8" }).stdout.trim();
+		const catalog = join(process.env.PI_CODING_AGENT_DIR, 'models.json');
+		const original = readFileSync(catalog);
+		const limits = JSON.parse(original);
+		const task = 'Read archive. ' + '庭'.repeat(17000);
+		for (const window of [40000, 128000]) {
+			writeFileSync(source, 'frozen archive bytes');
+			limits.providers['openai-codex'].models[0].contextWindow = window;
+			writeFileSync(catalog, JSON.stringify(limits));
+			const init = await call({ op: 'init', story: 'window', graph: 'research', task, inputs: [{ name: 'archive', path: source }] });
+			writeFileSync(catalog, original);
+			assert.ok(!init.error, JSON.stringify(init));
+			const result = await call({ op: 'dispatch', runId: init.state.runId, operationId: init.next.operations[0].id, transport: 'headless' });
+			if (window === 40000) assert.match(result.error, /workflow_context_too_large.*40000/);
+			else assert.equal(result.blocked, 'preflight', JSON.stringify(result));
+		}
+		const skills = ['general', 'testing'].map(name => {
+			const directory = join(process.env.PI_CODING_AGENT_DIR, 'skills', name);
+			mkdirSync(directory, { recursive: true });
+			const text = `private skill body for ${name}`;
+			writeFileSync(join(directory, 'SKILL.md'), text);
+			const documents = [{ key: 'main', file: 'SKILL.md', sha256: createHash('sha256').update(text).digest('hex') }];
+			return { name, description: name, documents, nodes: name === 'testing' ? ['implement'] : undefined };
+		});
+		writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'wave-workflow-skills.json'), JSON.stringify({ version: 1, skills }), { mode: 0o600 });
 		const commandCwd = join(root, "operational-workspace"); mkdirSync(commandCwd);
 		for (const graph of [BUILD_GRAPH, RESEARCH_GRAPH, OPERATIONS_GRAPH]) {
 			writeFileSync(source, "frozen archive bytes");

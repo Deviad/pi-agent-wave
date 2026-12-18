@@ -109,6 +109,7 @@ assert json.dumps(spec,sort_keys=True)==frozen, 'proposal changed frozen settlem
 		assert.equal(auth, 'Bearer synthetic');
 		const body = JSON.parse(request);
 		assert.equal(body.model, id);
+		assert.equal(body.parallel_tool_calls, provider === 'alibaba' ? false : undefined);
 		assert.equal(body.tools.length, 1);
 		assert.equal(body.tools[0].function.name, 'submit_changes');
 	});

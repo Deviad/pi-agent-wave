@@ -81,6 +81,22 @@ test("writable graphs receive retained-candidate instructions without a separate
 	assert.doesNotMatch(supervisorContract("run_x", "research", "Read one file"), /one writer per path/i);
 });
 
+test('owner recovers the autonomous action contract from full next, never compact or foreign next', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'owner-contract-')); dirs.push(dir);
+	const originalEnv = { ...process.env };
+	try {
+		const tool = await harness(dir);
+		const call = async (params: object, owner = 'owner') => parsed(await tool.execute('contract', params, undefined, () => {}, { cwd: dir, sessionManager: { getSessionId: () => owner } }));
+		const init = await call({ op: 'init', story: 'workflow', graph: 'build', task: 'Check the file' });
+		const params = { op: 'next', runId: init.state.runId };
+		const recovered = await call(params);
+		assert.equal(recovered.supervisorInstructions, init.supervisorInstructions);
+		for (const rule of [/same candidateId/, /never batch/i, /autoDispatch:true/, /explicit dispatch/, /review:FAIL/, /test:NOT_OK/, /audit:FAIL parks/, /denied authorization/, /publication conflict/]) assert.match(init.supervisorInstructions, rule);
+		assert.equal((await call(params, 'other')).supervisorInstructions, undefined);
+		assert.equal((await call({ ...params, compact: true })).supervisorInstructions, undefined);
+	} finally { process.env = originalEnv; }
+});
+
 test("op=decide refuses recovery choices with a message that names op=resolve", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "supervisor-decide-")); dirs.push(dir);
 	const originalEnv = { ...process.env };

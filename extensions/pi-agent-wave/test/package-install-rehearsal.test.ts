@@ -1,4 +1,5 @@
 import { describe, expect, test } from "./test-api.mjs";
+import assert from 'node:assert/strict';
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -134,7 +135,7 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 		process.env.PATH = `${runtimeBin}:${previous.PATH ?? ""}`;
 		await loader.reload();
 		const loaded = loader.getExtensions();
-		expect(loaded.errors).toEqual([]);
+		checkLoadErrors(loaded.errors);
 		expect(loaded.extensions).toHaveLength(5);
 		expect(loaded.extensions.every((extension: any) => extension.resolvedPath.startsWith(packageRoot))).toBe(true);
 		const tools = loaded.extensions.flatMap((extension: any) => [...extension.tools.keys()]);
@@ -164,6 +165,15 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 		process.env = previous;
 	}
 }
+
+function checkLoadErrors(errors: readonly unknown[]) {
+	if (errors.length) throw new Error(`Installed extension load failed: ${JSON.stringify(errors)}`);
+	expect(errors).toEqual([]);
+}
+
+test('loader failure diagnostics include the failing extension and reason', () => {
+	assert.throws(() => checkLoadErrors([{ path: 'example.ts', error: 'missing dependency' }]), /example\.ts.*missing dependency/);
+});
 
 const installTest = (globalThis as any).Bun ? test.skip : test;
 

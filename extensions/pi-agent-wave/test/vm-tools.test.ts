@@ -45,6 +45,16 @@ test('incomplete or different streamed arguments cannot be repaired into executa
 	for (const raw of ['', '{"slices":', '{"slices":[]}']) assert.equal((await streamPlan(raw)).arguments, null);
 });
 
+test('load_skill is a strict, opt-in query and never interpreted as a path', () => {
+	const tools = toolsFor({ ...plan, skills: true });
+	const args = { name: 'testing', key: '../other' };
+	assert.deepEqual(normalize(tools, call('load_skill', args)), { skill: args });
+	assert.throws(() => normalize(toolsFor(plan), call('load_skill', args)));
+	for (const bad of [{ ...args, path: '/' }, { name: 'testing' }, { ...args, key: 1 }]) {
+		assert.throws(() => normalize(tools, call('load_skill', bad)));
+	}
+});
+
 test('capability and verdict boundaries', () => {
 	const review = toolsFor({ readOnly: true, verdicts: ['PASS', 'FAIL'] });
 	assert.deepEqual(review.map(t => t.name), ['submit_review']);

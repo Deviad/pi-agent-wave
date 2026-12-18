@@ -32,7 +32,7 @@ test("branch dispatch: tip revision, no projection file for the write successor"
 	process.env.PI_WAVE_VM_IMAGES = root;
 	process.env.DELEGATE_GRAPH_DB = dbPath;
 	writeFileSync(join(agentDir, "model-routing.jsonc"), JSON.stringify({ default_tier: "tools", tiers: { tools: { models: [MODEL], thinking: "off", session: true } }, roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])) }));
-	writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {} }));
+	writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { nosuchproviderxyz: { models: [{ id: 'branch-dispatch-fixture', contextWindow: 128000, maxTokens: 16384 }] } } }));
 	const loaded = await import(`../index.ts?branch-dispatch=${root}`);
 	const { default: extension } = loaded;
 	let tool: Parameters<ExtensionAPI["registerTool"]>[0] | undefined;

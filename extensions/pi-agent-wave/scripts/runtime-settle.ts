@@ -145,7 +145,15 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit
 		: config.kind === "operational" && manifest && answer
 			? parseRuntimeCandidate({ kind: "operational", answer, artifacts: [manifest, ...files], baseRevision: config.baseRevision, checkpoint })
 			: config.kind === "research" && answer ? parseRuntimeCandidate({ kind: "research", answer, sources: [] }) : null;
+	// Older settlements have no snapshot binding. Do not copy exclusions or arbitrary proof fields into reports.
+	const proof: unknown = config.vmProof?.startsWith('{') ? JSON.parse(config.vmProof) : null;
+	let buildProof;
+	if (proof && typeof proof === 'object' && 'snapshotSha256' in proof) {
+		if (!('revision' in proof) || proof.revision !== config.baseRevision || !('checks' in proof)) throw new Error('invalid build proof revision');
+		buildProof = { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks: proof.checks };
+	}
 	const observation = parseRuntimeObservation({
+		buildProof,
 		sessionId: typeof capture.sessionId === "string" ? capture.sessionId : typeof output.sessionId === "string" ? output.sessionId : "",
 		requestId: typeof capture.requestId === "string" ? capture.requestId : null,
 		sessionOrigin: capture.sessionOrigin ?? null,

@@ -1,4 +1,4 @@
-import type { FrozenPolicy, GraphKind, ModelPolicyInput } from "./types.ts";
+import type { FrozenPolicy, GraphKind, ModelPolicyInput, NodeName, RunRow } from "./types.ts";
 import type { TaskPathIssue } from "./lib/task-host-paths.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -36,7 +36,42 @@ export function homeWorkspaceModeNote(root: string | null): string {
 	return `\n\nNote: workspaceRoot selects home mode — workers receive ${root} as-is with no repository clone, so an empty directory is an empty sandbox. This directory contains .git; to build or read a repository checkout, re-init with dispatchWorkspaceRoot instead of workspaceRoot.`;
 }
 
-/** Returns the complete supervisor contract injected by the /delegate command. */
+const binding = 'For staged changes, integrate the exact retained candidate first, then use the same candidateId on the dependent decision. Never batch these calls.';
+const auditFailure = 'An audit:FAIL parks the run; report the evidence gap.';
+const checks = 'As supervisor, size the plan to the objective, not an example headcount. Use one slice for cohesive or dependent work. Split only when independent outputs or evidence justify the coordination cost. Give each slice a distinct responsibility and measurable checks. Explain the worker count and dependencies in the decision reason.';
+const evidence = 'Evaluate the retained evidence and use the delivered verdict and decision template; never infer success from exit status.';
+
+export function resultAction(node: NodeName): string {
+	switch (node) {
+		case 'thinker_plan': case 'thinker_split': return checks;
+		case 'implement': case 'source_search': return binding;
+		case 'review': case 'test': return `Accept credible ${node === 'review' ? 'review:FAIL' : 'test:NOT_OK'} with actionable feedback, not rejection. Let the graph select repair.`;
+		case 'audit': return auditFailure;
+		default: return evidence;
+	}
+}
+
+/** Shared by initialization and the owning session's full next/recovery view. */
+export function workflowInstructions(run: RunRow, policy: FrozenPolicy): string {
+	const graph = run.graph_name;
+	const planning = graph === 'operations' ? 'Use the frozen source commands and checkpoints.' : `Use payload.slices with id, name and task${graph === 'build' ? ' and disjoint ownedPaths' : ''}. ${checks}`;
+	const decisions = graph === 'build' ? `${resultAction('review')} ${resultAction('test')} ${auditFailure}`
+		: graph === 'operations' ? `Check source_search DONE/BLOCKED and checkpoint evidence. Supply DONE only for complete synthesis. ${auditFailure}`
+		: 'Reconcile cited search results and gaps before accepting synthesis.';
+	const report = graph === 'build' && !run.workspace_root
+		? 'Report accepted audit, graph completion and publication separately. A publication conflict is not delivery. Respect revision gates; retry publication only for eligible conflicts using the accepted audit candidateId. Stale or missing gates need a fresh run.'
+		: 'Report actual graph state, verified outputs and unresolved gaps separately.';
+	return `Delegate Graph run ${run.id} started for: ${run.task}
+1. Read the objective, constraints and capsule. Use delegate_graph op=next and its actual op=dispatch actions. Preserve frozen routes and IDs; never invent an attempt, candidate or edge. Run independent siblings returned together in parallel within capacity; wait for the join. Reassess after results, using only graph-authorized successors and repairs. Never drop mandatory gates.
+2. Verify launch, then wait for delivery. Never poll, duplicate a dispatch or infer success from silence. Use op=collect for failed capture. Repair preparation blockers before redispatch; they spend no attempt.
+3. Evaluate the retained answer. ${planning}${graph === 'research' ? '' : ` Use op=integrate before op=decide accepted for staged changes. ${binding}`}
+4. ${evidence} Use op=decide accepted or rejected with a reason. ${decisions}
+5. Only where authorized in the owning session use autoDispatch:true for eligible read-only successors. Check what advanced first. Writable work needs op=next and explicit dispatch. Never replay ambiguous claims. Preserve authorized services on relevant dispatches and retries; never assume grants.
+6. Continue reversible work within scope. Use op=retry only for eligible failures, never for denied authorization or permanent ownership refusal. Stop at exhausted budgets, ambiguity, missing prerequisites or permission. Report evidence, remaining work and the smallest operator decision. Do not claim a parked state unless recorded.
+7. ${report} Never commit, push or expand scope as a workaround.${policyPreview(policy)}${homeWorkspaceModeNote(run.workspace_root)}`;
+}
+
+/** Legacy supervisor contract for runs without a frozen workflow. */
 export function supervisorContract(runId: string, graph: GraphKind, task: string, policy?: FrozenPolicy): string {
 	const topology = graph === "build"
 		? "Thinker -> parallel Implementers (join) -> Reviewer -> Tester -> evidence audits. Reviewer FAIL returns to Implementers (max 2 fix iterations per round). Tester NOT_OK returns through Implementers and Reviewer (max 3 rounds)."

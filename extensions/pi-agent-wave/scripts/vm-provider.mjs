@@ -59,7 +59,13 @@ export function route(selected, catalog) {
 			// No subscription prices supplied by the catalog.
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		} : provider.getModels().find(m => `${m.provider}/${m.id}` === selected);
-		if (model) return { model, stream: provider.streamSimple.bind(provider) };
+		if (model) {
+			// Avoid the SDK's default `none` for Codex reasoning models.
+			const selectedModel = model.reasoning
+				? { ...model, thinkingLevelMap: { ...model.thinkingLevelMap, off: 'low' } }
+				: model;
+			return { model: selectedModel, stream: provider.streamSimple.bind(provider) };
+		}
 	} else if (selected.startsWith('claude-code/')) {
 		let binding;
 		registerClaude({ registerCommand() {}, registerProvider(provider, spec) {
@@ -80,10 +86,21 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 	// Context reaching them directly would silently drop both.
 	const context = normalizeContext({ systemPrompt, messages: [{ role: 'user', content, timestamp: Date.now() }], ...(tools.length ? { tools } : {}) });
 	let responseStatus;
+	let codexStage = 'no-response';
 	const options = {
 		apiKey, reasoning: thinking && thinking !== 'off' ? thinking : undefined,
-		onResponse({ status }) { responseStatus = status; },
+		onResponse({ status }) { responseStatus = status; codexStage = 'incomplete'; },
+		onProviderStreamEvent(event) {
+			codexStage = 'incomplete';
+			if (event?.type !== 'error' && event?.type !== 'response.failed') return;
+			const code = event.response?.error?.code ?? event.error?.code ?? event.code;
+			const known = ['model_not_found', 'unsupported_model', 'invalid_request_error', 'invalid_api_key', 'context_length_exceeded', 'server_error'];
+			codexStage = `event ${known.includes(code) ? code : 'unknown'}`;
+		},
 	};
+	if (tools.length && binding.model.provider === 'alibaba' && binding.model.api === 'openai-completions') {
+		options.onPayload = payload => ({ ...payload, parallel_tool_calls: false });
+	}
 	const events = stream(binding.model, context, options);
 	const fragments = new Map();
 	const fd = Number(process.env.WAVE_DRAFT_FD), call = Number(process.env.WAVE_DRAFT_CALL);
@@ -134,6 +151,7 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 		if (status === '400' && /model_not_found|model.*not supported/i.test(detail)) {
 			throw new ProviderFailure('VM provider HTTP 400 unsupported model');
 		}
+		if (!status && binding.model.provider === 'openai-codex') throw new ProviderFailure(`VM provider stream failed: ${codexStage}`);
 		throw new ProviderFailure(status ? `VM provider HTTP ${status}` : 'VM provider stream failed');
 	}
 	if (message.role !== 'assistant' || !['stop', 'toolUse'].includes(message.stopReason) || message.provider !== binding.model.provider ||
@@ -158,7 +176,17 @@ class ProviderFailure extends Error {}
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
 	try {
 		const [, , selected, system, thinking] = process.argv;
-		if (selected === '--catalog-transport') {
+		if (selected === '--workflow-windows') {
+			const models = JSON.parse(readFileSync(0, 'utf8'));
+			const limits = {};
+			for (const name of models) {
+				try {
+					const { contextWindow, maxTokens } = route(name, {}).model;
+					limits[name] = { contextWindow, maxTokens };
+				} catch { /* Custom models require an explicit catalog entry. */ }
+			}
+			console.log(JSON.stringify(limits));
+		} else if (selected === '--catalog-transport') {
 			console.log(catalogBinding(system) ? 'native' : 'cli');
 		} else if (selected === '--resolve-codex') {
 			const entry = codexCatalogEntry(system);
