@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import * as zlib from 'node:zlib';
@@ -6,6 +7,48 @@ import assert from 'node:assert/strict';
 import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
 import { route, propose, codexCatalogEntry } from '../scripts/vm-provider.mjs';
 import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
+
+test('tool-only events send fixed throttled markers; a full pipe never changes the proposal', () => {
+	const script = `
+import { propose, route } from './vm-provider.mjs';
+const binding = route('openai-codex/gpt-5.6-luna');
+const raw = JSON.stringify({ answer: 'private-canary\\u001b', program: '' });
+let clock = 0;
+Object.defineProperty(performance, 'now', { value: () => clock });
+const message = await propose(binding, '', '', 'synthetic', 'off', () => ({
+	async *[Symbol.asyncIterator]() {
+		yield { type: 'toolcall_delta', contentIndex: 0, delta: raw.slice(0, 3) };
+		clock = 999;
+		yield { type: 'toolcall_delta', contentIndex: 0, delta: raw.slice(3) };
+		clock = 1000;
+		yield { type: 'toolcall_delta', contentIndex: 0, delta: '' };
+	},
+	result: async () => ({ role: 'assistant', provider: binding.model.provider, model: binding.model.id,
+		stopReason: 'toolUse', content: [{ type: 'toolCall', arguments: JSON.parse(raw) }] }),
+}), [{ name: 'submit_changes' }]);
+if (message.content[0].rawArguments !== raw) throw Error('proposal changed');
+console.log(JSON.stringify(message));`;
+	// Use real inherited nonblocking descriptors, including EAGAIN with no active reader.
+	const driver = `import os, subprocess, sys
+cmd = [sys.argv[1], '--experimental-strip-types', '--input-type=module', '-e', sys.argv[2]]
+baseline = subprocess.check_output(cmd, timeout=10)
+for full in (False, True):
+    r, w = os.pipe()
+    os.set_blocking(w, False)
+    if full:
+        try:
+            while True: os.write(w, b'x')
+        except BlockingIOError: pass
+    result = subprocess.check_output(cmd, env=dict(os.environ, WAVE_ACTIVITY_FD=str(w)), pass_fds=(w,), timeout=10)
+    os.close(w)
+    assert result == baseline
+    with os.fdopen(r, 'rb') as pipe:
+        data = pipe.read()
+        assert (data and not data.strip(b'x')) if full else data == b'..'`;
+	execFileSync('python3', ['-IB', '-c', driver, process.execPath, script], {
+		cwd: new URL('../scripts/', import.meta.url), env: { PATH: process.env.PATH, HOME: process.env.HOME },
+	});
+});
 
 test('Claude rejection categories expose neither server detail nor credentials', async () => {
 	const binding = route('claude-code/claude-opus-5-5');

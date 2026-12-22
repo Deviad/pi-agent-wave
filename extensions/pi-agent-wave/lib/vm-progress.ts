@@ -30,28 +30,45 @@ function parse(input: unknown, digest: string) {
 	return { sequence, at, phase, calls, snapshot, reads, repeats, correction, reason };
 }
 
-export type VmProgress = NonNullable<ReturnType<typeof parse>>;
+export type VmProgress = NonNullable<ReturnType<typeof parse>> & { readonly lastEventAt?: number | null };
 const latest = new Map<string, VmProgress>();
+
+function readPrivateSnapshot(path: string): unknown {
+	try {
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const stat = fstatSync(fd);
+			if (!stat.isFile() || stat.size > 1024 || stat.mode & 0o077) return;
+			const bytes = Buffer.alloc(stat.size);
+			if (readSync(fd, bytes) === bytes.length) return JSON.parse(bytes.toString());
+		} finally { closeSync(fd); }
+	} catch { return; }
+}
 
 /** Each supervisor attempt has one private directory. No stream text is parsed as telemetry. */
 export function readProgress(directory: string, name: string, key: string): VmProgress | undefined {
 	if (!isAbsolute(directory) || !/^[\w-]+$/.test(name) || !key) return;
 	const digest = createHash('sha256').update(key).digest('hex');
-	const previous = latest.get(digest);
-	try {
-		const fd = openSync(join(directory, 'acpx', name, 'vm-progress.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-		try {
-			const stat = fstatSync(fd);
-			if (!stat.isFile() || stat.size > 1024 || stat.mode & 0o077) return previous;
-			const bytes = Buffer.alloc(stat.size);
-			if (readSync(fd, bytes) !== bytes.length) return previous;
-			const next = parse(JSON.parse(bytes.toString()), digest);
-			if (!next || (previous && (previous.sequence >= next.sequence || ['finished', 'failed'].includes(previous.phase)))) return previous;
-			if (latest.size >= 256) latest.delete(latest.keys().next().value ?? '');
-			latest.set(digest, next);
-			return next;
-		} finally { closeSync(fd); }
-	} catch { return previous; }
+	const folder = join(directory, 'acpx', name);
+	let milestone = latest.get(digest);
+	const next = parse(readPrivateSnapshot(join(folder, 'vm-progress.json')), digest);
+	if (next && (!milestone || (milestone.sequence < next.sequence && !['finished', 'failed'].includes(milestone.phase)))) {
+		if (!milestone && latest.size >= 256) latest.delete(latest.keys().next().value ?? '');
+		milestone = next;
+		latest.set(digest, milestone);
+	}
+	if (milestone?.phase !== 'provider' || !milestone.calls) return milestone;
+
+	// Activity can advance while the same milestone is cached. Never advance the milestone clock with it.
+	const sample = readPrivateSnapshot(join(folder, 'vm-activity.json'));
+	if (!isRecord(sample) || Object.keys(sample).length !== 3 || sample.attempt !== digest || sample.call !== milestone.calls ||
+		(sample.lastEventAt !== null && !numberIn(sample.lastEventAt, milestone.at, Date.now()))) {
+		return { ...milestone, lastEventAt: undefined };
+	}
+	if (milestone.lastEventAt != null && (sample.lastEventAt === null || sample.lastEventAt <= milestone.lastEventAt)) return milestone;
+	const progress = { ...milestone, lastEventAt: sample.lastEventAt };
+	latest.set(digest, progress);
+	return progress;
 }
 
 export function activeProgress(agent: AgentRow | undefined, attempt: RuntimeAttempt | undefined) {
@@ -65,5 +82,7 @@ export function renderProgress(p: VmProgress | undefined, now = Date.now()): str
 	const age = Math.max(0, Math.floor((now - p.at) / 1000));
 	const snapshot = p.snapshot === 'indexed' ? `indexed, ${p.reads}/8 reads used, ${p.repeats} repeated` :
 		p.snapshot === 'inline' ? 'inline; reads not offered' : 'unknown';
-	return `${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''} · last progress ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
+	const stream = p.phase !== 'provider' ? '' : p.lastEventAt === undefined ? ' · stream activity unknown' :
+		p.lastEventAt === null ? ' · no stream event yet' : ` · last stream event ${Math.max(0, Math.floor((now - p.lastEventAt) / 1000))}s ago`;
+	return `${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · last progress ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
 }

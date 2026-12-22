@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { finalizeRunDirectory, retainedDebugEvidence } from "../index.ts";
 import { GraphStore } from "../store.ts";
+import { failureDiagnostic } from "../lib/failure-diagnostic.ts";
 
 const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
@@ -36,6 +37,34 @@ describe("run directory finalization", () => {
 				const op = `op_bad${i}`;
 				const tampered = store.retainRunEvidence(runId, `failure-${op}.json`, JSON.stringify({ runId, operationId: op, attemptKey, untrustedDebugEvidence: { ...evidence, proposalRejections } }));
 				assert.equal(retainedDebugEvidence(store, runId, op, attemptKey, tampered), undefined);
+			}
+		} finally { store.close(); }
+	});
+	test('only bound fixed causes and safe rejection history are rendered; earlier corrections are not causes', () => {
+		const { store, runId } = fixture();
+		try {
+			const identity = { runId, operationId: 'op_a', attemptKey: 'attempt-a' };
+			const binding = createHash('sha256').update(identity.attemptKey).digest('hex');
+			const proposalRejections = [{ call: 1, reason: 'schema-policy', detail: 'tool-unavailable' }, { call: 3, reason: 'schema-policy', detail: 'missing-field' }];
+			const debug = { binding, checks: [], proposalRejections };
+			const write = (vmFailure: string, untrustedDebugEvidence: unknown = debug) => store.retainRunEvidence(runId, 'failure-op_a.json', JSON.stringify({ ...identity, vmFailure, untrustedDebugEvidence, reason: 'token=secret-canary /Users/private' }));
+			const report = (error = '') => failureDiagnostic(store.dbPath, identity, error);
+			assert.match(report('application test timed out: secret-canary'), /application test timeout.*reported.*unverified/);
+			assert.match(report('VM provider stream failed'), /cause unknown/);
+			const path = write('inventory.unowned-change');
+			assert.deepEqual(retainedDebugEvidence(store, runId, identity.operationId, identity.attemptKey, path), debug);
+			assert.match(report(), /unowned-change.*ownership.*call 1: tool-unavailable.*call 3: missing-field.*attempt-a/);
+			assert.doesNotMatch(report(), /secret-canary|Users|consecutive/);
+			assert.match(failureDiagnostic(store.dbPath, { ...identity, attemptKey: 'superseded' }), /cause unknown/);
+			for (const [cause, match] of [['provider.stream', /provider stream/], ['verification.timeout', /verification timed out/], ['guest.program-failed', /guest execution/], ['snapshot.invalid-offset', /frozen inventory/], ['inventory.missing-owned-edit', /owned edit/]] as const) {
+				write(cause);
+				assert.match(report(), match);
+			}
+			for (const injected of [{ call: 3, reason: 'syntax', raw: 'secret-canary' }, { call: 0, reason: 'syntax' }, { call: null, reason: 'schema-policy', detail: 'secret-canary' }]) {
+				write('secret-canary', { ...debug, proposalRejections: [injected] });
+				assert.equal(retainedDebugEvidence(store, runId, identity.operationId, identity.attemptKey, path), undefined);
+				assert.match(report(), /cause unknown/);
+				assert.doesNotMatch(report(), /secret-canary/);
 			}
 		} finally { store.close(); }
 	});

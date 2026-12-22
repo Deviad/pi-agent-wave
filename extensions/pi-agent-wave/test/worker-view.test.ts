@@ -1,8 +1,68 @@
 import test from 'node:test';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GraphStore } from '../store.ts';
+import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
+import { renderStatus } from '../commands.ts';
+import { blockerFor, lifecycleFor } from '../lib/worker-lifecycle.ts';
 import assert from 'node:assert/strict';
 import { ensureViewer, viewerLabel, viewerState, terminalText } from '../lib/worker-view.ts';
 
 const view = { workspace: 'w1', db: '/private/db', key: 'attempt', role: 'reviewer' };
+
+test('read-only viewer follows publication until capture; status agrees without Herdr', { timeout: 15000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), 'wave-view-'));
+	const dbPath = join(root, 'graph.db');
+	const store = new GraphStore({ dbPath });
+	t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+	const model = 'openai-codex/gpt-5.6-sol';
+	const { runId } = store.initRun('viewer', 'build', 'Plan', {
+		input: { kind: 'model', model, reason: 'test' },
+		routes: [{ role: 'thinker', tier: 'exact', chain: [model], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null }],
+	});
+	const operation = store.next(runId).operations[0];
+	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: 'thinker', modelAttempt: 0, transientAttempt: 0, selectedModel: model, agent: 'codex' });
+	const attemptKey = identity.attemptKey;
+	const agentId = store.registerAgent({ runId, name: 'planner', node: operation.node, role: 'thinker', transport: 'headless', currentTask: operation.task,
+		acpAgent: identity.agent, acpxRecordId: 'record', acpxSessionId: 'session', acpxState: 'alive', acpxAttemptKey: attemptKey,
+		agentFsSessionId: 'session', agentFsDbPath: join(root, 'delta.db'), acpxCancelScript: join(root, 'cancel.sh') });
+	const initial = store.beginRuntimeAttempt({ identity, sessionId: 'session', requestId: null, policyDigest: store.policy(runId).digest, agentId });
+	const viewer = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('../scripts/worker-view.ts', import.meta.url))], {
+		env: { WAVE_VIEW_DB: dbPath, WAVE_VIEW_KEY: attemptKey },
+	});
+	t.after(() => { if (viewer.exitCode === null) viewer.kill(); });
+	const closed = once(viewer, 'close');
+	viewer.stdin.end();
+	let published = false, captured = false;
+	for await (const frame of viewer.stdout.setEncoding('utf8')) {
+		if (!published) {
+			assert.match(frame, /Running · \d+s/);
+			assert.match(renderStatus(store, runId), /process=Running/);
+			writeFileSync(join(root, 'worker-result.json'), '{}');
+			published = true;
+		} else {
+			assert.match(frame, /Finished — awaiting capture/);
+			assert.doesNotMatch(frame, /\d+s ·/);
+			const status = renderStatus(store, runId);
+			assert.equal(status.match(/Finished — awaiting capture/g)?.length, 3);
+			assert.deepEqual(store.runtimeAttempt(attemptKey), initial);
+			const saved = store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'exited', exitCode: 0 },
+				candidate: { kind: 'research', answer: store.retainRuntimeContent(Buffer.from('plan')), sources: [] } });
+			assert.equal(lifecycleFor(store, saved).viewer, 'close');
+			assert.equal(renderStatus(store, runId).match(/Saved — awaiting decision/g)?.length, 3);
+			captured = true;
+		}
+	}
+	assert.equal((await closed)[0], 0);
+	assert.ok(captured);
+	store.decideRuntimeCandidate({ attemptKey, decision: 'rejected', reason: 'sensitive-canary' });
+	assert.equal(blockerFor(store, runId), `rejected ${operation.id}`);
+	assert.doesNotMatch(renderStatus(store, runId), /sensitive-canary/);
+});
 
 test('viewer starts unfocused once across resume, never passes task or identity into shell', async () => {
 	const tabs: {label: string}[] = [];
@@ -37,9 +97,10 @@ test('failed pane launch cleans only its newly created tab, falls back inline', 
 });
 
 test('only successful capture exits, not failure, cancellation or empty exit', () => {
-	assert.equal(viewerState(null, null, null), 'running');
-	assert.equal(viewerState(null, null, 'failed'), 'failed');
-	assert.equal(viewerState('exited', 'candidate', null), 'captured');
-	for (const kind of ['failed','cancelled','interrupted','exited']) assert.equal(viewerState(kind, null, null), 'failed');
+	const row = { run_status: 'blocked', operation_status: 'running' };
+	assert.equal(viewerState(row).label, 'Unknown');
+	assert.equal(viewerState({ ...row, collection_failed_at: 'failed' }).viewer, 'dismiss');
+	assert.equal(viewerState({ ...row, kind: 'exited', candidate_id: 'candidate', decision: 'accepted' }).viewer, 'close');
+	for (const kind of ['failed','cancelled','interrupted','exited']) assert.equal(viewerState({ ...row, kind }).viewer, 'dismiss');
 	assert.equal(terminalText('\x1b]52;bad\x07\r\u009b'), ']52;bad');
 });

@@ -444,6 +444,105 @@ class MandatoryVM(unittest.TestCase):
             self.assertTrue(big['truncated'])
             self.assertLessEqual(sum(len(e['text']) for e in big['entries']), 48000)
 
+    def test_native_activity_is_live_private_and_call_bound(self):
+        import hashlib
+        import time
+        import vm_broker as broker
+        import vm_draft as draft
+        import vm_progress as progress
+        writers = []
+        digest = hashlib.sha256(b'private-attempt').hexdigest()
+
+        def snapshot(call, seen):
+            for _ in range(200):
+                if target.exists():
+                    state = json.loads(target.read_bytes())
+                    if state['call'] == call and (state['lastEventAt'] is not None) == seen:
+                        self.assertEqual(state, dict(attempt=digest, call=call, lastEventAt=state['lastEventAt']))
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                        return state['lastEventAt']
+                time.sleep(0.01)
+            self.fail('missing live activity snapshot')
+
+        def run(argv, *, env, pass_fds, **kwargs):
+            fd = int(env['WAVE_ACTIVITY_FD'])
+            writers.append(fd)
+            self.assertFalse(os.get_blocking(fd))
+            self.assertEqual(set(pass_fds), {int(env['WAVE_DRAFT_FD']), fd})
+            call = len(writers)
+            snapshot(call, False)
+            if call == 2:
+                raise subprocess.TimeoutExpired(argv, 1)
+            before = time.time_ns() // 1_000_000
+            os.write(fd, b'.')
+            self.assertGreaterEqual(snapshot(call, True), before)
+            return subprocess.CompletedProcess(argv, 0, 'envelope', '')
+
+        spec = dict(model='fixture/model', pi='pi', providerNode='node', thinking=None)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(broker, 'native_catalog', return_value=True), \
+                patch.object(broker.subprocess, 'run', run), patch.object(broker, 'assistant_message', return_value={}), \
+                patch.object(broker, 'decode', return_value='same'):
+            path = Path(tmp) / 'vm.json'
+            target = path.with_name('vm-activity.json')
+            with progress.tracking(path, 'private-attempt'), draft.preview(path, digest):
+                self.assertEqual(broker.ask(spec, 'prompt', 'system', time.monotonic() + 10), 'same')
+                with self.assertRaises(OSError):
+                    os.get_blocking(writers[-1])
+                progress.mark('check')
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    broker.ask(spec, 'prompt', 'system', time.monotonic() + 10)
+                with self.assertRaises(OSError):
+                    os.get_blocking(writers[-1])
+
+    def test_activity_discards_stale_calls_and_retains_only_latest(self):
+        import vm_progress as progress
+        state = dict(attempt='digest', calls=1, phase='provider')
+        observer = progress._Activity(Path('vm.json'), state)
+        observer.observe(1, None)
+        for timestamp in range(1000):
+            observer.observe(1, timestamp)
+        self.assertEqual(observer.latest, dict(attempt='digest', call=1, lastEventAt=999))
+        state['phase'] = 'check'
+        observer.observe(1, 1000)
+        self.assertEqual(observer.latest['lastEventAt'], 999)
+        state.update(calls=2, phase='provider')
+        observer.observe(2, None)
+        observer.observe(1, 1001)
+        self.assertEqual(observer.latest, dict(attempt='digest', call=2, lastEventAt=None))
+
+    def test_activity_pipe_failure_and_cli_leave_milestones_unchanged(self):
+        import threading
+        import vm_progress as progress
+        sequences = []
+        for native, broken in [(True, False), (True, True), (False, False)]:
+            finished = threading.Event()
+            milestones = []
+
+            def capture(path, state):
+                if path.name == 'vm-progress.json':
+                    milestones.append((state['sequence'], state['phase'], state['calls']))
+                    if state['phase'] == 'finished':
+                        finished.set()
+
+            with tempfile.TemporaryDirectory() as tmp, patch.object(progress, '_write', capture):
+                with progress.tracking(Path(tmp) / 'vm.json', 'key'):
+                    progress.mark('provider')
+                    env = {}
+                    with patch.object(os, 'pipe', side_effect=OSError) if broken else nullcontext(), \
+                            progress.activity(native, env) as writer:
+                        if native and not broken:
+                            os.write(writer, b'.')
+                        else:
+                            self.assertIsNone(writer)
+                            self.assertEqual(env, {})
+                    progress.mark('returned')
+                    progress.mark('check')
+                    progress.mark('check_return')
+                self.assertTrue(finished.wait(2))
+            sequences.append(milestones)
+        self.assertEqual(sequences[0], sequences[1])
+        self.assertEqual(sequences[0], sequences[2])
+
     def test_progress_counters_and_slow_or_broken_observer(self):
         import threading
         import vm_broker as broker
@@ -709,7 +808,9 @@ class MandatoryVM(unittest.TestCase):
                 with self.assertRaisesRegex(broker.ProviderFailure, 'snapshot.unknown-key then blocks'):
                     broker.session(path, spec, 'task', Path(tmp))
                 data = vm_evidence.load(path, 'test')
-                self.assertEqual(data['proposalRejections'], [{'namespace': namespace}, {'shape': 'text+toolCall'}])
+                self.assertEqual(data['proposalRejections'], [
+                    dict(call=1, reason='snapshot.unknown-key', namespace=namespace),
+                    dict(call=2, reason='blocks', shape='text+toolCall')])
                 self.assertNotIn('canary', str(data) + str(marks.call_args_list) + ask.call_args.args[2])
                 self.assertIsNone(vm_evidence.load(path, 'another-attempt'))
                 resource = dict(vm_request=str(path), acpx_attempt_key='test', attempt_dir=tmp, run_dir=tmp)
@@ -726,8 +827,13 @@ class MandatoryVM(unittest.TestCase):
         for name, offset, code in [('secret-canary', 0, 'snapshot.unknown-key'), ('asset', 0, 'snapshot.unknown-key'),
                                    ('empty', 0, 'snapshot.invalid-offset'), ('dir/file', 50000, 'snapshot.invalid-offset')]:
             bad = [first, dict(read=name, offset=offset)]
-            with patch.object(broker, 'ask', side_effect=[bad, [first], final]) as ask, patch.object(broker, 'mark') as mark:
-                self.assertEqual(broker.proposal(spec, 'task'), final)
+            with patch.object(broker, 'ask', side_effect=[bad, [first], final]) as ask, patch.object(broker, 'mark') as mark, \
+                    tempfile.TemporaryDirectory() as tmp:
+                import vm_evidence
+                path = Path(tmp) / 'vm.json'
+                self.assertEqual(broker.proposal(dict(spec, attempt='fixture'), 'task', evidence_path=path), final)
+                if code == 'snapshot.invalid-offset':
+                    self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [dict(call=1, reason=code)])
                 original, retry, done = [c.args for c in ask.call_args_list]
                 self.assertEqual(original[3], retry[3])
                 self.assertEqual([c[4]['reads'] for c in (original, retry, done)], [8, 6, 5])
@@ -781,10 +887,19 @@ class MandatoryVM(unittest.TestCase):
             schemas = [json.loads(t.args[0][-1].split('matching one schema: ')[1]) for t in turns]
             self.assertEqual([s[0]['parameters']['properties']['reads']['maxItems'] for s in schemas[:-1]], [8, 6, 5])
             self.assertEqual([tool['name'] for tool in schemas[-1]], ['submit_changes'])
-        with patch.object(broker.subprocess, 'run', return_value=repeat) as run:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run', return_value=repeat) as run:
+            import vm_evidence
+            path = Path(tmp) / 'vm.json'
+            spec['attempt'] = 'fixture'
             with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
-                broker.proposal(spec, 'task')
+                broker.proposal(spec, 'task', evidence_path=path)
             self.assertEqual(run.call_count, 10)
+            self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                dict(call=n, reason='schema-policy', detail='tool-unavailable') for n in (9, 10)])
+            guidance = run.call_args.args[0][-1].split('previous reply')[1]
+            self.assertIn('tool-unavailable', guidance)
+            self.assertIn('submit_changes', guidance)
+            self.assertNotIn('read_files', guidance)
 
     def test_pi_reasons_survive_capture_without_echoing_rejected_data(self):
         import io
@@ -806,6 +921,16 @@ class MandatoryVM(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'vm.json'
             path.write_text(json.dumps(spec))
+            import vm_evidence
+            missing = reply(json.dumps(dict(name='submit_changes', arguments=dict(answer=secret))))
+            with patch.object(broker.subprocess, 'run', side_effect=[bad, read, missing]) as run:
+                with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
+                    broker.proposal(spec, 'task', evidence_path=path)
+                self.assertEqual(run.call_count, 3)
+                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                    dict(call=1, reason='schema-policy', detail='tool-unavailable'),
+                    dict(call=3, reason='schema-policy', detail='missing-field')])
+                self.assertNotIn(secret, str(run.call_args_list))
             capture = Path(tmp) / 'worker.stdout.ndjson'
             for replies, expected in [([bad, read, duplicate], 'schema-policy then duplicate-key'),
                                       ([syntax, bad], 'syntax then schema-policy'),
@@ -843,6 +968,61 @@ class MandatoryVM(unittest.TestCase):
             self.assertEqual([t['name'] for t in json.loads(prompt.split('matching one schema: ')[1])],
                              ['read_files', 'run_check', 'submit_changes'])
 
+    def test_exhausted_tools_are_not_advised_and_service_does_not_reset_correction(self):
+        import vm_broker as broker
+        import vm_evidence
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, source={}, owned=[],
+                    readOnly=False, interactive=['fixture'])
+
+        def reply(name, **args):
+            text = json.dumps(dict(name=name, arguments=args))
+            message = dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                           content=[dict(type='text', text=text)])
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(type='message_end', message=message)), '')
+
+        check = reply('run_check', check='pass')
+        service = reply('call_service', service='fixture', message='ping')
+        final = reply('submit_changes', answer='ok', program='pass')
+        for replies in ([check] * 4 + [service, check], [check] * 3 + [service] * 4 + [final]):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run', side_effect=replies) as run:
+                path = Path(tmp) / 'vm.json'
+                checks, exchanges = [], []
+                def propose():
+                    return broker.proposal(spec, 'task', lambda p: checks.append(p) or {},
+                                           lambda s, m: exchanges.append((s, m)) or 'ok', evidence_path=path)
+                if replies[-1] is check:
+                    with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
+                        propose()
+                    calls = [4, 6]
+                    self.assertEqual(exchanges, [('fixture', 'ping')])
+                else:
+                    self.assertEqual(propose(), dict(answer='ok', program='pass'))
+                    calls = [7]
+                    self.assertEqual(exchanges, [('fixture', 'ping')] * 3)
+                    self.assertNotIn('call_service', run.call_args.args[0][-1])
+                self.assertEqual(checks, ['pass'] * 3)
+                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                    dict(call=n, reason='schema-policy', detail='tool-unavailable') for n in calls])
+                guidance = run.call_args_list[calls[0]].args[0][-1]
+                self.assertIn('tool-unavailable', guidance)
+                self.assertNotIn('run_check', guidance)
+                self.assertIn('submit_changes', guidance)
+
+    def test_validator_output_is_not_a_proposal_on_protocol_failure(self):
+        import vm_broker as broker
+        import vm_evidence
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, source={}, owned=[], readOnly=False)
+        for raw in ['{}', '[]', 'not-json', '{"rejected":"canary"}', '{"rejected":[]}',
+                    '{"rejected":"missing-field","program":"pass","answer":"ok"}',
+                    '{"rejected":"canary","rejected":"missing-field"}']:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run') as provider, \
+                    patch('vm_proposal.run', return_value=subprocess.CompletedProcess([], 0, raw)):
+                path = Path(tmp) / 'vm.json'
+                with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(validator-failure\)$'):
+                    broker.proposal(spec, 'task', evidence_path=path)
+                provider.assert_not_called()
+                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [dict(call=None, reason='validator-failure')])
+
     def test_native_planner_correction_never_runs_an_unvalidated_call(self):
         import vm_broker as broker
         spec = dict(model='openai-codex/custom', pi='pi', providerNode='node', thinking='high',
@@ -856,6 +1036,39 @@ class MandatoryVM(unittest.TestCase):
         final = dict(type='toolCall', name='submit_plan', arguments=plan, rawArguments=json.dumps(plan))
         check = dict(type='toolCall', name='run_check', arguments=dict(check='pass'), rawArguments='{"check":"pass"}')
         with patch.dict(os.environ, {'CODEX_HOME': 'fixture'}):
+            import vm_evidence
+            incomplete = dict(slices=[dict(id='canary', name='UI', task='edit')])
+            bad = reply(dict(final, arguments=incomplete, rawArguments=json.dumps(incomplete)))
+            with tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run', side_effect=[bad, reply(final)]) as run:
+                path = Path(tmp) / 'vm.json'
+                result = broker.proposal(dict(spec, attempt='fixture'), 'task', self.fail, evidence_path=path)
+                self.assertEqual(json.loads(result['answer']), plan)
+                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                    dict(call=1, reason='schema-policy', detail='missing-field')])
+                self.assertIn('missing-field', run.call_args.args[0][-3])
+                self.assertNotIn('canary', str(run.call_args_list))
+            unavailable = reply(dict(final, name='private-canary'))
+            malformed = reply(dict(final, rawArguments='{"slices":'))
+            with tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run', side_effect=[unavailable, malformed]) as run:
+                path = Path(tmp) / 'vm.json'
+                with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then syntax'):
+                    broker.proposal(dict(spec, attempt='fixture'), 'task', self.fail, evidence_path=path)
+                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                    dict(call=1, reason='schema-policy', detail='tool-unavailable'), dict(call=2, reason='syntax')])
+                self.assertNotIn('private-canary', str(run.call_args_list))
+            with patch.object(broker.subprocess, 'run', return_value=reply(final)) as run, \
+                    patch('vm_proposal.run', return_value=subprocess.CompletedProcess([], 0, 'null')):
+                with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
+                    broker.proposal(spec, 'task', self.fail)
+                self.assertEqual(run.call_count, 2)
+            for raw in ['{}', '[]', 'not-json', '{"rejected":"canary"}', '{"rejected":[]}',
+                        '{"rejected":"missing-field","answer":"ok","program":""}',
+                        '{"rejected":"canary","rejected":"missing-field"}']:
+                with self.subTest(raw=raw), patch.object(broker.subprocess, 'run', return_value=reply(final)) as run, \
+                        patch('vm_proposal.run', return_value=subprocess.CompletedProcess([], 0, raw)):
+                    with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(validator-failure\)$'):
+                        broker.proposal(spec, 'task', self.fail)
+                    self.assertEqual(run.call_count, 1)
             with patch.object(broker.subprocess, 'run', side_effect=[reply(dict(final, arguments={})), reply(final, check)]):
                 with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(argument-integrity then blocks\)$'):
                     broker.proposal(spec, 'task', self.fail)
@@ -1323,6 +1536,9 @@ raise SystemExit(7)'''
     def test_detached_build(self):
         self.run_attempt(False, detached=True)
 
+    def test_corrected_proposal_stages_only_valid_owned_bytes(self):
+        self.run_attempt(False, model='offline/correction')
+
     def run_attempt(self, review, applied=False, mode='repository', model='offline/fixture', online=False, generation=None, detached=False):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             root = Path(tmp).resolve()
@@ -1358,16 +1574,18 @@ raise SystemExit(7)'''
                 os.chdir(repo)
             task = private / 'task'
             task.write_text('edit fixture')
+            corrected = model == 'offline/correction'
+            owned = ['screen.py', 'strings.json'] if corrected else ['screen.py']
             if mode == 'repository' and (not review or applied):
                 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-                (private / 'vm-build.json').write_text(json.dumps(dict(revision=revision, owned=[] if applied else ['screen.py'])))
+                (private / 'vm-build.json').write_text(json.dumps(dict(revision=revision, owned=[] if applied else owned)))
                 (repo / 'module.py').write_text('private-staged')
                 subprocess.run(['git', 'add', 'module.py'], check=True)
                 (repo / 'module.py').write_text('private-unstaged')
                 (repo / 'journeys').write_text('private-untracked')
             provider_id, model_id = model.split('/', 1)
             args = core.build_parser().parse_args(['start', str(private), 'implementer', '--node', 'implement', '--model', model,
-                                                   '--access-mode', 'owned-write', '--owned-paths-json', '["screen.py"]'])
+                                                   '--access-mode', 'owned-write', '--owned-paths-json', json.dumps(owned)])
             command = 'import sys; sys.dont_write_bytecode=False; import module, os; assert os.getuid()==65534 and len(open("large").read())==262144; open("screen.py","w").write("after")'
             if not review or applied:
                 (private / 'vm-inputs.json').write_text(json.dumps({'sample': 'YWJj'}))
@@ -1429,6 +1647,9 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 args.vm_nat = True
                 args.vm_dns = '1.1.1.1'
                 command = 'import socket; assert socket.getaddrinfo("pypi.org",443); open("screen.py","wb").write(bytes([255,0]))'
+            if corrected:
+                labels = (json.dumps({'label': 'Caffè "A"\\B'}, ensure_ascii=False) + '\n').encode()
+                command += f"; open('strings.json','xb').write({labels!r})"
             if command:
                 call = dict(name='submit_changes', arguments=dict(answer=answer, program=command))
             else:
@@ -1446,7 +1667,13 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             trap.chmod(0o700)
             fake = root / 'pi'
             provider = '#!/bin/sh\nset -eu\ncase " $* " in *" --no-tools "*) :;; *) exit 1;; esac\n'
-            if online:
+            if corrected:
+                rejected = json.loads(json.dumps(event))
+                rejected['message']['content'][0]['text'] = json.dumps(dict(name='submit_changes', arguments={
+                    'program': "open('screen.py','w').write('rejected'); raise RuntimeError('must not execute')"}))
+                provider += ('grep -q screen.py\ncase "$*" in *"previous reply was invalid (schema-policy: missing-field)"*) :;;\n'
+                             '*) cat <<\'EOF\'\n' + json.dumps(rejected) + '\nEOF\nexit 0;;\nesac\n')
+            elif online:
                 query = json.loads(json.dumps(event))
                 query['message']['content'][0]['text'] = json.dumps(dict(name='call_service', arguments=dict(service='talk', message='question')))
                 provider += ('if ! grep -q fixture-response; then\ncat <<\'EOF\'\n' + json.dumps(query) + '\nEOF\nexit 0\nfi\n')
@@ -1541,6 +1768,9 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             if result.returncode and debug.is_file():
                 self.fail(json.loads(debug.read_bytes()).get('broker', 'VM worker failed'))
             self.assertEqual(result.returncode, 0)
+            if corrected:
+                self.assertEqual(json.loads(debug.read_bytes())['proposalRejections'],
+                                 [dict(call=1, reason='schema-policy', detail='missing-field')])
             # Start collection in a fresh interpreter, without the proposal provider.
             fake.write_text('#!/bin/sh\nexit 99\n')
             output = private / 'collected.json'
@@ -1565,8 +1795,14 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                     self.assertEqual(json.loads(record['vmProof'])['excluded'], [])
                 else:
                     self.assertEqual(json.loads(record['vmProof'])['excluded'][0]['source'], 'module.py')
-                self.assertEqual(record['stagedFiles'], 1)
+                self.assertEqual(record['stagedFiles'], len(owned))
                 self.assertEqual(record['candidate']['kind'], 'coding')
+                if corrected:
+                    content = root / 'runtime-content'
+                    manifest = json.loads((content / record['observation']['manifest']['sha256']).read_bytes())
+                    changes = {item['path']: (content / item['after']['sha256']).read_bytes() for item in manifest['changes']}
+                    self.assertEqual(changes, {'screen.py': b'after', 'strings.json': labels})
+                    self.assertFalse((repo / 'strings.json').exists())
             self.assertEqual((repo / 'screen.py').read_text(), 'after' if applied else 'before')
             if detached:
                 self.assertEqual((source / 'screen.py').read_text(), 'before')

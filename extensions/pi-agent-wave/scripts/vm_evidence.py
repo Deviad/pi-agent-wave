@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, quote_plus
 
 from stopped_tree import valid
+from vm_diagnostic import DETAIL_HINTS, HINTS
 
 MASK = '[redacted]'
 LIMIT = 65536
@@ -196,9 +197,16 @@ def _publish(target, state):
     os.replace(out.name, target)
 
 
-def record_rejection(path, attempt, category):
-    if path is None:
+def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, namespace=None):
+    if path is None or reason not in HINTS:
         return
+    category = dict(call=call if type(call) is int and call > 0 else None, reason=reason)
+    if reason == 'schema-policy' and detail in DETAIL_HINTS:
+        category['detail'] = detail
+    if reason == 'blocks' and shape and re.fullmatch(r'empty|(?:text|toolCall|other)(?:\+(?:text|toolCall|other)){0,2}(?:\+more)?', shape):
+        category['shape'] = shape
+    if reason == 'snapshot.unknown-key' and namespace in ('declared-input', 'tracked-but-absent', 'unknown'):
+        category['namespace'] = namespace
     try:
         state = load(path, attempt) or dict(binding=_binding(attempt), checks=[])
         state['proposalRejections'] = [*state.get('proposalRejections', []), category][-2:]

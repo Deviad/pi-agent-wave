@@ -2,6 +2,9 @@ import { activeProgress, renderProgress } from './lib/vm-progress.ts';
 import { createHash } from "node:crypto";
 import type { GraphStore } from "./store.ts";
 import { modelPolicyLabel } from "./herdr.ts";
+import { classifyFailure } from "./retry.ts";
+import { turnEndFor } from "./lib/turn-end.ts";
+import { attemptDiagnosis, blockerFor, workerLifecycle } from "./lib/worker-lifecycle.ts";
 import { ORPHAN_RECOVERY, readProcessTable, runLiveness } from "./lib/liveness.ts";
 import { candidateArgument, verdictGuidance } from "./graph-core.ts";
 
@@ -77,7 +80,11 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 	const policy = modelPolicyLabel(frozen.input);
 	const workspace = store.getRun(runId).workspace_root;
 	const agents = store.agents(runId);
-	const operations = store.operations(runId, true);
+	const operations = store.next(runId).operations;
+	const liveness = runLiveness(store, runId, options.processes ?? readProcessTable);
+	const originalBlocker = blockerFor(store, runId);
+	const byAgent = new Map<string, string>();
+	const byOperation = new Map<string, string>();
 	const latestByAgent = new Map<string, PolicyEvent>();
 	for (const event of store.events(runId, 10_000)) {
 		const selected = eventPolicy(JSON.parse(event.payload_json) as Record<string, unknown>);
@@ -101,19 +108,27 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 	const review = store.reviewStatus(runId);
 	if (review) lines.splice(1, 0, `independent review ${review.revision} | ${review.current ? "current" : "historical, not approval"} | verdict=${review.verdict ?? "pending"}${review.blocker ? ` | ${review.blocker}` : ""}`);
 	{
-		for (const operation of store.next(runId).operations) {
+		for (const operation of operations) {
 			const attempt = operation.runtimeAttempt;
 			if (attempt?.outcome?.kind === "failed" && !attempt.candidate) {
-				const action = state.status === "active" && store.canRetryFailedAttempt(runId, operation, attempt.outcome.error) ? "retry" : "cancel";
-				lines.push(`${operation.id} | failure=${attempt.outcome.error}${["terminal", "cancelled"].includes(state.status) ? "" : ` | next=op=${action}`}`);
+				const { error } = attempt.outcome;
+				const reason = error.startsWith('ACPX worker failed while prompting') ? 'ACPX worker failed while prompting' : classifyFailure(error).reason;
+				const action = state.status === 'active' ? (store.canRetryFailedAttempt(runId, operation, error) ? 'retry' : 'cancel') : null;
+				lines.push(`${operation.id} | failure=${reason}${action ? ` | next=op=${action}` : ''}`);
 			}
 			if (attempt) {
 				const collection = store.collectionState(attempt.attemptKey);
 				const worker = agents.find(agent => agent.id === attempt.agentId);
-				if (worker?.run_directory && attempt.processState === 'running' && !collection.failedAt) {
+				const live = liveness.get(operation.id);
+				const evidence = live?.state === 'awaiting-collect' && !turnEndFor(worker?.acpx_cancel_script).ended ? undefined : live;
+				const lifecycle = workerLifecycle({ runStatus: state.status, operationStatus: operation.status, attempt, collection,
+					liveness: evidence, advice: store.parkedAdvice(attempt.attemptKey), blocker: originalBlocker, diagnosis: attemptDiagnosis(store.dbPath, attempt) });
+				byOperation.set(operation.id, lifecycle.label);
+				if (attempt.agentId) byAgent.set(attempt.agentId, lifecycle.label);
+				if (worker?.run_directory && lifecycle.timer) {
 					lines.push(`${operation.id} | ${renderProgress(activeProgress(worker, attempt))}`);
 				}
-				lines.push(`${operation.id} | process=${attempt.processState} | acceptance=${attempt.acceptance} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts}${collection.failedAt && !attempt.outcome ? " failed, op=collect to recover" : ""} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision ? `${attempt.decision.decision}: ${attempt.decision.reason}` : "-"}`);
+				lines.push(`${operation.id} | process=${lifecycle.label} | acceptance=${attempt.acceptance} | ${lifecycle.detail} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision?.decision ?? "-"}`);
 			}
 		}
 	}
@@ -134,7 +149,7 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 				selected?.tier ?? route?.tier,
 				model,
 				chainLength ? `${attempt + 1}/${chainLength}` : "-",
-				agent.status,
+				byAgent.get(agent.id) ?? agent.status,
 				taskSummary(agent.current_task),
 				agent.last_activity_at,
 			]
@@ -143,15 +158,16 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		);
 	}
 	if (operations.length > 0) {
-		const liveness = runLiveness(store, runId, options.processes ?? readProcessTable);
 		let orphaned = 0;
 		lines.push("", "current operations:");
 		for (const operation of operations) {
 			const route = store.routeForNode(runId, operation.node);
-			const blocker = (operation.status === "failed" || operation.status === "blocked") && operation.last_error ? ` | blocker=${operation.last_error}` : "";
+			const label = byOperation.get(operation.id);
+			const blocker = !label && (operation.status === "failed" || operation.status === "blocked") && operation.last_error ? ` | blocker=${operation.last_error}` : "";
 			const live = liveness.get(operation.id);
-			if (live?.state === "orphaned") orphaned += 1;
-			const shown = live?.state === "orphaned" ? `orphaned (${live.reason})` : operation.status;
+			const missing = live?.state === "orphaned" && label === 'Worker missing — checking outcome';
+			if (missing) orphaned += 1;
+			const shown = label ? `${missing ? `orphaned (${live.reason}) | ` : ''}${label} | graph=${operation.status}` : operation.status;
 			const briefs = store.operationBriefs(operation.id).length;
 			lines.push(`${operation.id} | ${operation.node} | ${shown}${blocker}${briefs ? ` | briefs=${briefs}` : ""} | policy=${policy} | tier=${cell(route?.tier)} | chain=${cell(route?.chain.join(","))} | ${taskSummary(operation.task)}`);
 		}

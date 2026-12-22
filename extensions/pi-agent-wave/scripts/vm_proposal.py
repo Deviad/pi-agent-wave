@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from subprocess import SubprocessError, TimeoutExpired, run
 
-from vm_diagnostic import HINTS
+from vm_diagnostic import DETAIL_HINTS, HINTS
 
 
 class ProposalDeadline(TimeoutError):
@@ -13,7 +13,8 @@ class ProposalDeadline(TimeoutError):
 
 
 class Rejection(ValueError):
-    def __init__(self, reason, blocks=None):
+    def __init__(self, reason, blocks=None, *, detail=None):
+        self.detail = detail if reason == 'schema-policy' and detail in DETAIL_HINTS else None
         self.shape = None
         if blocks is not None:
             kinds = [b['type'] if b['type'] in ('text', 'toolCall') else 'other' for b in blocks[:3]]
@@ -24,31 +25,63 @@ class Rejection(ValueError):
         super().__init__(self.reason)
 
 
+class CatalogFailure(Rejection):
+    """No provider invocation occurred for this turn."""
+
+
 def schema(spec, deadline, **request):
+    failure = Rejection if 'call' in request else CatalogFailure
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ProposalDeadline()
     try:
         payload = json.dumps(request, allow_nan=False)
     except (ValueError, RecursionError):
-        raise Rejection('syntax') from None
+        raise failure('syntax' if 'call' in request else 'validator-failure') from None
     try:
         result = run([spec.get('schemaNode', 'node'), str(Path(__file__).with_name('vm-tools.mjs'))],
                      input=payload, text=True, capture_output=True, timeout=remaining, check=True,
                      env={'PATH': os.environ.get('PATH', '')})
-        value = json.loads(result.stdout)
+        value = json.loads(result.stdout, object_pairs_hook=unique_object)
     except TimeoutExpired:
         raise
-    except (OSError, SubprocessError, ValueError, RecursionError):
-        raise Rejection('validator-failure') from None
+    except (OSError, SubprocessError, ValueError, TypeError, RecursionError):
+        raise failure('validator-failure') from None
     if 'call' not in request:
-        if not isinstance(value, list) or not value:
-            raise Rejection('validator-failure')
+        if not isinstance(value, list) or not value or not all(
+                isinstance(tool, dict) and set(tool) == {'name', 'description', 'parameters'}
+                and isinstance(tool['name'], str) and isinstance(tool['description'], str)
+                and isinstance(tool['parameters'], dict) for tool in value):
+            raise CatalogFailure('validator-failure')
     elif value is None:
         raise Rejection('schema-policy')
-    elif not isinstance(value, (dict, list)):
+    elif isinstance(value, dict) and 'rejected' in value:
+        tag = value['rejected']
+        if len(value) != 1 or not isinstance(tag, str) or (tag != 'schema-policy' and tag not in DETAIL_HINTS):
+            raise Rejection('validator-failure')
+        raise Rejection('schema-policy', detail=tag)
+    elif not normalized(request['call'], value):
         raise Rejection('validator-failure')
     return value
+
+
+def normalized(call, value):
+    """Check the validator's output envelope, not the tool availability policy."""
+    name = call['name']
+    args = call['arguments']
+    if name == 'read_files':
+        return isinstance(value, list) and bool(value) and value == args.get('reads') and all(
+            isinstance(item, dict) and set(item) == {'read', 'offset'} for item in value)
+    if not isinstance(value, dict):
+        return False
+    if name == 'load_skill':
+        return value == {'skill': args} and set(args) == {'name', 'key'}
+    if not all(isinstance(field, str) for field in value.values()):
+        return False
+    if name in ('submit_plan', 'submit_review', 'submit_answer'):
+        return set(value) == {'answer', 'program'} and value['program'] == '' and bool(value['answer'].strip())
+    keys = {'run_check': {'check'}, 'call_service': {'service', 'message'}, 'submit_changes': {'answer', 'program'}}
+    return set(value) == keys.get(name) and value == args
 
 
 def unique_object(pairs):

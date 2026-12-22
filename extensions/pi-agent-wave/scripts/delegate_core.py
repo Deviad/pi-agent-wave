@@ -1915,6 +1915,33 @@ def vm_provider_failure(resource: dict[str, Any]) -> str | None:
     return message if isinstance(message, str) and TERMINAL_FAILURE.fullmatch(message) else None
 
 
+def vm_failure_category(resource: dict[str, Any], error: Exception, code: str, cause: str | None) -> str | None:
+    """Display metadata only. Never change the error used by retry classification."""
+    path = Path(resource['vm_request'])
+    try:
+        if (path.parent != Path(resource['attempt_dir']) or path.is_symlink() or
+                json.loads(path.read_bytes())['attempt'] != resource['acpx_attempt_key']):
+            return None
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None
+    if code.startswith('inventory.'):
+        return code
+    if type(error) is TimeoutError and error.args == ('VM verification timed out',):
+        return 'verification.timeout'
+    # Only vm_provider_failure's anchored terminal allowlist reaches here, never a draft or earlier correction.
+    if not cause:
+        return None
+    if cause.startswith('VM execution failed: '):
+        return cause.removeprefix('VM execution failed: ')
+    if cause == 'VM proposal deadline exceeded':
+        return 'provider.deadline'
+    if cause.startswith('VM provider invalid proposal'):
+        return 'proposal.invalid'
+    if cause.startswith(('VM provider stream failed', 'VM provider invalid event stream')):
+        return 'provider.stream'
+    return 'provider.request' if cause.startswith('VM provider ') else None
+
+
 def _stream_tail(path: Path, limit: int) -> str:
     """The final `limit` stream lines, each truncated to the diagnostic event window and redacted.
 
@@ -2200,6 +2227,8 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
         **startup_evidence,
     }
     if vm:
+        if resource.get('vm_failure_category'):
+            bundle['vmFailure'] = resource['vm_failure_category']
         if debug:
             bundle['untrustedDebugEvidence'] = debug
         for key in ('reason', 'workerResult', 'stderrTail', 'closeStderrTail', 'recentEvents', 'untrustedDebugEvidence'):
@@ -2533,6 +2562,7 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
                 missing_execution = (isinstance(error, FileNotFoundError) and
                                      error.filename == str(Path(resource['vm_request']).with_suffix('.execution')))
                 cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
+                resource['vm_failure_category'] = vm_failure_category(resource, error, code, cause)
                 from vm_evidence import settlement_trace
                 resource['vm_settlement_trace'] = settlement_trace(error, code)
                 raise DelegateError(cause or f'VM settlement refused: {code}') from None

@@ -394,7 +394,9 @@ test("a failed capture on an active run stays inspectable and keeps one legal re
 	// 1. A read-only status renders the run and the failed attempt without throwing.
 	const status = renderStatus(store, run.runId);
 	assert.ok(status.includes(operation.id), status);
-	assert.match(status, /process=failed/);
+	assert.match(status, /process=Failed/);
+	assert.match(status, /cause unknown/);
+	assert.ok(status.includes(input.identity.attemptKey));
 
 	// 2. The settlement failure is permanent, so retry parks for the operator instead of spending the
 	// transient budget, and op=resolve retry is then accepted under the frozen policy.

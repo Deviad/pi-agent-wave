@@ -155,7 +155,8 @@ describe("supervisor UX", () => {
 		const status = renderStatus(store, state.runId);
 		const log = renderLog(store, state.runId);
 		expect(status).toContain(`policy=Strong | digest=${digest}`);
-		expect(status).toContain(`${operation.id} | process=running | acceptance=unavailable`);
+		expect(status).toContain(`${operation.id} | process=Unknown | acceptance=unavailable`);
+		expect(status).toContain('attempt-directory-unrecorded');
 		expect(status).toContain(`thinker-1 | thinker_plan | herdr | Strong | reasoning | ${SOL_MODEL} | 1/2 |`);
 		expect(status).toContain("2026-08-17T12:00:00.000Z");
 		expect(log).toContain("runtime_attempt_registered");

@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+## Worker lifecycle amendment
+
+Pausing stops advancement, not capture. The open owning session saves late results, closes successful viewers and requests read-only advice automatically while parked. Summary availability and decisions are independent. Resume preserves pending work. Distinguish provider activity, VM milestones, capture, failures and approval on every display. This supersedes active-only capture; see `tasks/prd-worker-lifecycle-reliability.md`.
+
 The supervisor chooses a workflow and worker count to fit each task. A cohesive change can use one implementer; independent changes can run in parallel. Example team sizes are not quotas. Required review, test and audit roles remain separate from this choice.
 
 ## Autonomous workflow — phased requirements

@@ -1,3 +1,4 @@
+import { AdviceChannel, type AdviceRequest } from './advice-channel.ts';
 import { randomUUID } from "node:crypto";
 import type { MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -15,7 +16,7 @@ export const SUPERVISOR_ACK_TIMEOUT_MS = 5000;
 /** The pause before a dropped message is submitted again, once. */
 export const SUPERVISOR_DROP_RETRY_MS = 5000;
 
-export type SupervisorMessageKind = "worker-result" | "worker-result-failed" | "supervisor-contract" | "resource-preparation" | "resume";
+export type SupervisorMessageKind = "parked-summary" | "worker-result" | "worker-result-failed" | "supervisor-contract" | "resource-preparation" | "resume";
 
 /** Identifiers only: never a credential and never a host path. */
 export interface SupervisorMessageDetails {
@@ -38,7 +39,7 @@ export interface SupervisorMessage {
 }
 
 /** A command-triggered message gets a key that lives only as long as this session. */
-export function commandDetails(kind: Exclude<SupervisorMessageKind, "worker-result" | "worker-result-failed">, fields: { runId?: string; graph?: string; operationId?: string } = {}): SupervisorMessageDetails {
+export function commandDetails(kind: Exclude<SupervisorMessageKind, "worker-result" | "worker-result-failed" | "parked-summary">, fields: { runId?: string; graph?: string; operationId?: string } = {}): SupervisorMessageDetails {
 	return { kind, deliveryKey: `${kind}-${randomUUID()}`, ...fields };
 }
 
@@ -48,6 +49,7 @@ export function sanitizeForDisplay(text: string): string {
 }
 
 const LABELS: Record<SupervisorMessageKind, string> = {
+	"parked-summary": "parked summary · advisory only",
 	"worker-result": "worker result captured",
 	"worker-result-failed": "worker result not captured",
 	"supervisor-contract": "supervisor contract",
@@ -68,8 +70,12 @@ function failureReason(content: string): string {
 
 /** The one-line summary a collapsed message shows. */
 export function summaryLine(content: string, details: SupervisorMessageDetails): string {
-	const parts = [`[delegate-graph] ${LABELS[details.kind]}`, shortRun(details.runId)];
-	if (details.kind === "worker-result") {
+	const label = details.kind === 'worker-result-failed' && details.deliveryKey === details.attemptKey && content.startsWith('[delegate-graph] worker failure retained:')
+		? 'worker failure retained' : LABELS[details.kind];
+	const parts = [`[delegate-graph] ${label}`, shortRun(details.runId)];
+	if (details.kind === "parked-summary") {
+		parts.push(details.operationId ?? "unknown", details.candidateId ?? "failed");
+	} else if (details.kind === "worker-result") {
 		parts.push(details.node ?? "unknown", details.candidateKind ?? "none");
 		if (typeof details.answerBytes === "number") parts.push(`${details.answerBytes} bytes`);
 	} else if (details.kind === "worker-result-failed") {
@@ -93,6 +99,7 @@ export function supervisorDetails(value: unknown): SupervisorMessageDetails | nu
 	const deliveryKey: unknown = Reflect.get(value, "deliveryKey");
 	if (!isKind(kind) || typeof deliveryKey !== "string") return null;
 	const text = (key: string): string | undefined => { const field: unknown = Reflect.get(value, key); return typeof field === "string" ? field : undefined; };
+	if (kind === 'parked-summary' && (!deliveryKey || !text('attemptKey') || !text('operationId') || !text('runId'))) return null;
 	const bytes: unknown = Reflect.get(value, "answerBytes");
 	return {
 		kind, deliveryKey, runId: text("runId"), graph: text("graph"), operationId: text("operationId"), node: text("node"),
@@ -201,11 +208,50 @@ export class SupervisorMessenger {
 	private readonly ackTimeoutMs: number;
 	private readonly dropRetryMs: number;
 	private readonly now: () => number;
+	readonly advice: AdviceChannel;
+
+	submitAdvice(request: AdviceRequest): void { this.advice.enqueue(request); }
+	blocksTools(): boolean { return this.advice.blocksTools(); }
+
+	/** Pi passes the history, not just the queued messages. Only the current, isolated claim may supply advice. */
+	filterContext<M extends { role: string; customType?: string; details?: unknown }>(messages: M[], current: (details: SupervisorMessageDetails) => boolean): M[] {
+		let lastAnswer = messages.length - 1;
+		while (lastAnswer >= 0 && messages[lastAnswer]?.role !== 'assistant') lastAnswer--;
+		let advisory: M | undefined;
+		let mixed = false;
+		const keep = messages.filter((message, index) => {
+			const wave = message.role === 'custom' && message.customType === SUPERVISOR_MESSAGE_TYPE;
+			const details = wave ? supervisorDetails(message.details) : null;
+			if (details?.kind === 'parked-summary') {
+				if (index > lastAnswer && this.advice.matches(details.deliveryKey)) {
+					if (!current(details) || advisory) { this.advice.interrupt(true); advisory = undefined; }
+					else advisory = message;
+				}
+				return false;
+			}
+			if (details && !current(details)) {
+				const entry = this.entries.get(details.deliveryKey);
+				if (entry) {
+					clearTimeout(entry.timer);
+					entry.ackWaiter?.('held');
+					this.entries.delete(details.deliveryKey);
+				}
+				return false;
+			}
+			if (index > lastAnswer && (message.role === 'user' || message.role === 'custom')) mixed = true;
+			return true;
+		});
+		if (!this.blocksTools()) return keep;
+		if (mixed) { this.advice.interrupt(); return keep; }
+		const system = keep.filter(message => message.role === 'system');
+		return advisory ? [...system, advisory] : system;
+	}
 
 	constructor(options: MessengerOptions = {}) {
 		this.ackTimeoutMs = options.ackTimeoutMs ?? SUPERVISOR_ACK_TIMEOUT_MS;
 		this.dropRetryMs = options.dropRetryMs ?? SUPERVISOR_DROP_RETRY_MS;
 		this.now = options.now ?? Date.now;
+		this.advice = new AdviceChannel(() => this.compacting ? null : this.session, this.ackTimeoutMs, this.dropRetryMs);
 	}
 
 	/** The session messages go to; a new session forgets every entry of the previous one. */
@@ -215,6 +261,7 @@ export class SupervisorMessenger {
 	}
 
 	reset(): void {
+		this.advice.reset();
 		for (const entry of [...this.entries.values(), ...this.lapsed.values()]) {
 			if (entry.timer) clearTimeout(entry.timer);
 			entry.ackWaiter?.("not-acknowledged");
@@ -282,9 +329,11 @@ export class SupervisorMessenger {
 
 	/** `message_start`: a Wave message the session started, or a user prompt that releases held messages. */
 	messageStart(message: { role: string; customType?: string; details?: unknown }): void {
-		if (message.role === "user") { this.release(); return; }
-		if (message.role !== "custom" || message.customType !== SUPERVISOR_MESSAGE_TYPE) return;
-		const details = supervisorDetails(message.details);
+		if (message.role === "user") { this.advice.otherPrompt(true); this.release(); return; }
+		if (message.role !== "custom") return;
+		const details = message.customType === SUPERVISOR_MESSAGE_TYPE ? supervisorDetails(message.details) : null;
+		if (details?.kind === 'parked-summary') { this.advice.start(details.deliveryKey); return; }
+		this.advice.otherPrompt(false);
 		if (!details) return;
 		const key = details.deliveryKey;
 		let entry = this.entries.get(key);
@@ -303,8 +352,8 @@ export class SupervisorMessenger {
 	}
 
 	/** `message_end`: an assistant message confirms every started message, unless the provider failed. */
-	messageEnd(message: { role: string; stopReason?: string }): void {
-		if (message.role !== "assistant") return;
+	messageEnd(message: { role: string; stopReason?: string; content?: unknown }): void {
+		if (message.role !== "assistant" || this.advice.answer(message)) return;
 		for (const [key, entry] of [...this.entries]) {
 			if (entry.state !== "started" && entry.state !== "provider-error") continue;
 			if (message.stopReason === "error") {
@@ -321,6 +370,7 @@ export class SupervisorMessenger {
 
 	/** `agent_settled`: a queued message the run never started was dropped. */
 	agentSettled(): void {
+		this.advice.settled();
 		for (const [key, entry] of [...this.entries]) {
 			if (entry.state !== "queued") continue;
 			entry.drops += 1;
@@ -367,6 +417,7 @@ export class SupervisorMessenger {
 	endCompaction(): void {
 		if (!this.compacting) return;
 		this.compacting = false;
+		this.advice.pump();
 		const now = this.now();
 		for (const [key, entry] of this.entries) {
 			if (entry.state === "retry-scheduled" && !entry.timer && (entry.dueAt ?? 0) <= now) this.resubmit(key, entry);

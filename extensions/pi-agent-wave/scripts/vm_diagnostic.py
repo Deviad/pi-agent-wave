@@ -61,6 +61,10 @@ HINTS = {
     'stop': '',
     'validator-failure': '',
 }
+DETAIL_HINTS = {
+    'tool-unavailable': 'Choose only from the tools offered this turn. If no further inspection is available, submit the final response.',
+    'missing-field': 'Include every required field, including those in nested objects and array items.',
+}
 REASON = '(?:' + '|'.join(map(re.escape, HINTS)) + ')'
 SHAPE = r'(?:empty|fence|object|array|prose)'
 _BROKER_CODES = {

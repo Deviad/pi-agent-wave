@@ -79,7 +79,7 @@ test("op=watch renders what each running worker is doing from its own terminal a
 		store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
 		const before = parsed(await tool.execute("watch", { op: "watch", runId }, undefined, () => {}, ctx));
 		assert.equal(before.agents.length, 1);
-		assert.deepEqual([before.agents[0].agentName, before.agents[0].processState, before.agents[0].paneId, before.agents[0].lastActivity], ["worker-1", "running", "w1:p9", null], "an unreadable pane reports no activity and never falls back to a file");
+		assert.deepEqual([before.agents[0].agentName, before.agents[0].processState, before.agents[0].paneId, before.agents[0].lastActivity], ["worker-1", "Running", "w1:p9", null], "an unreadable pane reports no activity and never falls back to a file");
 
 		// The stream file the display path used to read; it must stay unread now that the pane is the source.
 		const streamFile = join(attemptDir, "runtime-output", "worker.stdout.ndjson");
@@ -94,7 +94,7 @@ test("op=watch renders what each running worker is doing from its own terminal a
 		assert.equal(progress.at(-1)?.kind, "watch");
 		assert.deepEqual((progress.at(-1)?.agents as Record<string, unknown>[])[0]?.lastActivity, "Reading the design notes first");
 		const rendered = renderWatch(watchRun(store, runId));
-		assert.match(rendered, /^run run_[^\n]* \| node=thinker_split \| status=active\nworker-1 \| thinker_split \| running \| Reading the design notes first\n/);
+		assert.match(rendered, /^run run_[^\n]* \| node=thinker_split \| status=active\nworker-1 \| thinker_split \| Running \| Reading the design notes first\n/);
 		assert.match(rendered, /    \u2713 read docs\/design\.md/);
 		// The pane keeps rendering after the file is deleted, because the file was never the source.
 		rmSync(streamFile);
@@ -140,13 +140,13 @@ test("/graph watch --follow keeps the overview on screen, refreshes on r, opens 
 		const before = widgets.length;
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.ok(widgets.length > before, "the widget redraws on the interval while the run is active");
-		assert.match(widgets.at(-1)![1]!, /^1\. worker-1 \| thinker_split \| running \| Reading the corpus$/);
+		assert.match(widgets.at(-1)![1]!, /^1\. worker-1 \| thinker_split \| Running \| Reading the corpus$/);
 		assert.deepEqual(handler!("r"), { consume: true });
 		assert.deepEqual(handler!("1"), { consume: true });
 		assert.match(widgets.at(-1)!.at(-1)!, /^selecting: 1_ \(Enter opens, Esc clears\)$/, "the pending digit is shown");
 		assert.deepEqual(handler!("\r"), { consume: true });
 		assert.match(widgets.at(-1)![0]!, /^agent 1: worker-1 \| keys: q back to list, r refresh, Esc cancels the run's workers$/, "Enter opens the worker's details in the follow view");
-		assert.match(widgets.at(-1)![3]!, /^process running \| acceptance unavailable$/);
+		assert.match(widgets.at(-1)![3]!, /^process Running \| acceptance unavailable$/);
 		assert.ok(widgets.at(-1)!.some((line) => line.includes("Reading the corpus")), "details render what the worker's pane is showing");
 		assert.equal(notices.some((notice) => /no pane to focus|agent_not_found/.test(notice)), false, "no Herdr focus is attempted");
 		assert.deepEqual(handler!("q"), { consume: true });
@@ -162,7 +162,9 @@ test("/graph watch --follow keeps the overview on screen, refreshes on r, opens 
 		await new Promise((resolve) => setTimeout(resolve, 150));
 		assert.equal(widgets.length, settled, "no redraw after close");
 		assert.equal(store.getState(runId).status, "active");
-		assert.deepEqual(renderFollow(watchRun(store, runId)).length, 2);
+		const follow = renderFollow(watchRun(store, runId));
+		assert.equal(follow.length, 3);
+		assert.equal(follow[2], "     run=active | blocker=unknown | summary=none");
 		store.close();
 	} finally { process.env = originalEnv; }
 });
@@ -238,6 +240,66 @@ function newRun(store: GraphStore, story: string): { runId: string; operationId:
 function select(tui: FakeTui, number: number): void { for (const digit of String(number)) assert.deepEqual(tui.input(digit), { consume: true }); assert.deepEqual(tui.input(ENTER), { consume: true }); }
 function snapshot(store: GraphStore, runId: string): string { return JSON.stringify([store.getState(runId), store.operations(runId, true), store.agents(runId).map((a) => [a.id, a.status])]); }
 
+for (const result of ["candidate", "failure"]) {
+	test(`watch follows a parked marker through ${result} without mutating the run`, async t => {
+		const dir = mkdtempSync(join(tmpdir(), "watch-parked-")); dirs.push(dir);
+		const originalEnv = { ...process.env };
+		t.after(() => { process.env = originalEnv; });
+		const tool = await harness(dir);
+		const dbPath = join(dir, "graph.db");
+		const store = new GraphStore({ dbPath });
+		const db = new Database(dbPath);
+		t.after(() => { db.close(); store.close(); });
+		const { runId, operationId } = newRun(store, `watch-${result}`);
+		const tui = fakeTui();
+		// Open the extension's lazy GraphStore before measuring writes on the registered attempt.
+		const idle = parsed(await tool.execute("watch", { op: "watch", runId }, undefined, () => {}, tui.ctx));
+		assert.deepEqual(idle.agents, []);
+		const { attemptKey, attemptDir, identity } = registerWorker(store, dir, runId, operationId, "worker-parked");
+		noteRegisteredAttempt(store, tui.ctx, { attemptKey, runId, operationId }, 60, actions);
+		const evidence = () => [snapshot(store, runId), store.runtimeAttempt(attemptKey), store.collectionState(attemptKey),
+			store.parkedAdvice(attemptKey), store.events(runId), db.query("PRAGMA data_version").get()];
+		async function check(status: string, label: string, refresh: boolean, summary: string) {
+			const before = evidence();
+			const progress: Record<string, unknown>[] = [];
+			const output = parsed(await tool.execute("watch", { op: "watch", runId }, undefined, (u: unknown) => progress.push(parsed(u)), tui.ctx));
+			const view = watchRun(store, runId);
+			const detail = `run=${status} | blocker=unknown | summary=${summary}`;
+			assert.equal(view.status, status);
+			assert.equal(view.agents.length, 1);
+			const row = view.agents[0]!;
+			assert.deepEqual([row.operationId, row.processState, row.refresh, row.detail], [operationId, label, refresh, detail]);
+			assert.deepEqual(output.agents, view.agents);
+			assert.deepEqual(progress.at(-1)?.agents, [{ agentName: "worker-parked", node: "thinker_split", processState: label, detail, lastActivity: null }]);
+			assert.deepEqual(tui.input("r"), { consume: true });
+			for (const text of [renderWatch(view), renderFollow(view).join("\n"), tui.last()!.join("\n")]) {
+				assert.ok(text.includes(`worker-parked | thinker_split | ${label} |`), text);
+				assert.ok(text.includes(detail), text);
+			}
+			const state = renderStatus(store, runId);
+			assert.ok(state.includes(`${operationId} | process=${label} |`) && state.includes(detail), state);
+			assert.deepEqual(evidence(), before, "display must not collect, decide, retry or write to SQLite");
+		}
+		await check("active", "Running", true, "none");
+		// Simulate a sibling parking the graph while this worker is still outstanding.
+		db.query("UPDATE runs SET status='awaiting_user' WHERE id=?").run(runId);
+		db.query("UPDATE state SET status='awaiting_user' WHERE run_id=?").run(runId);
+		writeFileSync(join(attemptDir, "worker-result.json"), "{}");
+		await check("awaiting_user", "Finished — awaiting capture", true, "none");
+		assert.equal(store.runtimeAttempt(attemptKey).outcome, null);
+		if (result === "candidate") {
+			const answer = store.retainRuntimeContent(Buffer.from("retained answer"));
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: identity.sessionName, requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
+			assert.equal(store.getOperation(operationId).status, "running");
+			await check("awaiting_user", "Saved — awaiting decision", false, "pending");
+		} else {
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", exitCode: 1, error: "fixture failure" } });
+			assert.notEqual(store.getOperation(operationId).status, "running");
+			await check('awaiting_user', 'Failed', false, `pending | worker exit code 1 | cause unknown; inspect the retained outcome | attempt=${attemptKey}`);
+		}
+	});
+}
+
 test("agent list opens on registered dispatch only", async t => {
 	const dir = mkdtempSync(join(tmpdir(), "agent-list-open-")); dirs.push(dir);
 	const originalEnv = { ...process.env };
@@ -288,7 +350,7 @@ test("agent list opens on registered dispatch only", async t => {
 		// A headless worker registers no pane, so the row's activity comes from its published stream; this
 		// fixture publishes none, so the row says so rather than naming a capture file.
 		await until(() => tui.last()?.[1]?.includes("no live stream") ?? false);
-		assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| running \| local \| \(no live stream:/, "a worker that publishes nothing says so in its row");
+		assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| Running \| local \| run=active \| blocker=unknown \| summary=none \| \(no live stream:/, "a worker that publishes nothing says so in its row");
 	} finally { process.env = originalEnv; }
 });
 
@@ -352,8 +414,9 @@ test("number selection shows attempt-bound live and retained details", async () 
 	assert.match(view[0]!, /^agent 1: worker-d \| keys: q back to list, r refresh, Esc cancels the run's workers$/);
 	assert.match(view[1]!, new RegExp(`^run ${run.runId} \\(active\\) \\| operation ${run.operationId}$`));
 	assert.match(view[2]!, /^node thinker_split \| role thinker \| transport herdr \| model openai-codex\/gpt-5\.6-sol$/);
-	assert.match(view[3]!, /^process running \| acceptance unavailable$/);
-	assert.match(view[4]!, /^task: /);
+	assert.match(view[3]!, /^process Running \| acceptance unavailable$/);
+	assert.equal(view[4], "run=active | blocker=unknown | summary=none");
+	assert.match(view[5]!, /^task: /);
 	assert.ok(view.includes("  (the worker's pane could not be read)"), view.join("\n"));
 	assert.ok(view.includes("  (no answer yet: the worker is still running)"), view.join("\n"));
 	// The capture file exists and carries different text; the detail view must show the pane, not the file.
@@ -370,7 +433,7 @@ test("number selection shows attempt-bound live and retained details", async () 
 	store.settleRuntimeAttempt({ attemptKey: worker.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: worker.identity.sessionName, requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
 	assert.deepEqual(tui.input("r"), { consume: true });
 	view = tui.last()!;
-	assert.match(view[3]!, /^process settled \(exited 0\) \| acceptance pending$/);
+	assert.match(view[3]!, /^process Saved — awaiting decision \| acceptance pending$/);
 	assert.ok(view.includes("  The corpus says: forty-two.") && view.includes("  Second line."), view.join("\n"));
 	const detail = attemptDetail(store, agentListState().entries[0]!);
 	assert.equal(detail.answer, "The corpus says: forty-two.\nSecond line.\n");
@@ -410,20 +473,20 @@ test("settled and superseded entries retain their own details", async () => {
 	noteRegisteredAttempt(store, tui.ctx, { attemptKey: first.attemptKey, runId: run.runId, operationId: run.operationId }, 60, actions);
 	store.settleRuntimeAttempt({ attemptKey: first.attemptKey, outcome: { kind: "failed", exitCode: 1, error: "fixture failure" } });
 	assert.deepEqual(tui.input("r"), { consume: true });
-	assert.equal(tui.last()![1], "settled (1): 1 | s shows them", "a settled worker folds into the summary with its number");
-	assert.deepEqual(tui.input("s"), { consume: true });
-	assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| settled \(failed 1\) \|/, "a settled candidate is labeled settled, never running");
+	assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| Failed \| .*worker exit code 1 \| cause unknown.*attempt=/, "an unresolved failure stays visible");
 	const parked = store.retryRuntimeAttempt({ runId: run.runId, operationId: run.operationId });
 	const retry = parked.state.status === "active" ? parked : store.retryRuntimeAttempt({ runId: run.runId, operationId: run.operationId, approved: true });
 	const second = registerWorker(store, dir, run.runId, retry.operation.id, "worker-2", { transientAttempt: retry.operation.transient_attempts });
 	noteRegisteredAttempt(store, tui.ctx, { attemptKey: second.attemptKey, runId: run.runId, operationId: retry.operation.id }, 60, actions);
 	assert.deepEqual(agentListState().entries.map((e) => e.number), [1, 2]);
-	assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| superseded \(failed\) \|/);
-	assert.match(tui.last()![2]!, /^2\. worker-2 \| thinker_split \| running \|/);
+	assert.equal(tui.last()![2], "settled (1): 1 | s shows them", "supersession folds the failure into the summary");
+	assert.deepEqual(tui.input("s"), { consume: true });
+	assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| Superseded \|/);
+	assert.match(tui.last()![2]!, /^2\. worker-2 \| thinker_split \| Running \|/);
 	select(tui, 1);
 	const view = tui.last()!;
 	assert.match(view[0]!, /^agent 1: worker-1 \|/);
-	assert.match(view[3]!, /^process superseded \(failed\) \| acceptance unavailable$/);
+	assert.match(view[3]!, /^process Superseded \| acceptance unavailable$/);
 	assert.ok(view.includes("  (no retained answer for this attempt)"), view.join("\n"));
 	assert.equal(view.join("\n").includes("worker-2"), false, "the superseded entry never borrows the replacement's identity");
 	store.close();
@@ -562,7 +625,7 @@ test("agent list refresh resources follow view lifetime", async () => {
 		await new Promise((resolve) => setTimeout(resolve, 100));
 		assert.equal(tui.widgets.length, idle);
 		select(tui, 1);
-		assert.match(tui.last()![3]!, /^process settled \(exited 0\)/, "retained details stay manually accessible");
+		assert.match(tui.last()![3]!, /^process Failed \| acceptance unavailable$/, "exit without a candidate is a failure, still manually accessible");
 		const shutdown = lifecycle.get("session_shutdown");
 		assert.ok(shutdown, "the extension closes its views on session shutdown");
 		shutdown!({}, tui.ctx);
@@ -714,10 +777,10 @@ test("Escape then Enter cancels every running worker of the run in view and only
 		assert.equal(store.getState(a.runId).status, "active"); assert.equal(store.getOperation(a.operationId).status, "running");
 		assert.equal(store.runtimeAttempt(keep.attemptKey).outcome, null);
 		assert.equal(agentListState().confirming, null);
-		assert.match(tui.last()![1]!, /^1\. worker-keep \| thinker_split \| running \|/);
+		assert.match(tui.last()![1]!, /^1\. worker-keep \| thinker_split \| Running \|/);
 		assert.equal(tui.last()![2], "settled (1): 2 | s shows them", "the cancelled worker folds into the settled summary with its number intact");
 		assert.deepEqual(tui.input("s"), { consume: true });
-		assert.match(tui.last()![2]!, /^2\. worker-stop \| thinker_split \| settled \(cancelled\) \|/, "the cancelled worker reads settled (cancelled) with its number intact");
+		assert.match(tui.last()![2]!, /^2\. worker-stop \| thinker_split \| Cancelled \|/, "the cancelled worker keeps its number");
 		assert.deepEqual(tui.input("s"), { consume: true });
 		assert.deepEqual(tui.input(ESCAPE), { consume: true });
 		assert.match(tui.notices.at(-1)!, new RegExp(`^run ${b.runId} has no running workers to cancel$`), "a cancelled run has nothing left to cancel");
@@ -791,21 +854,21 @@ test("settled rows collapse into a summary and stay selectable by number", async
 	const workers = runs.map((run, index) => registerWorker(store, dir, run.runId, run.operationId, `worker-${index + 1}`));
 	workers.forEach((worker, index) => noteRegisteredAttempt(store, tui.ctx, { attemptKey: worker.attemptKey, runId: runs[index]!.runId, operationId: runs[index]!.operationId }, 60, actions));
 	assert.equal(tui.last()!.length, 4, "three running rows, no summary");
-	store.settleRuntimeAttempt({ attemptKey: workers[0]!.attemptKey, outcome: { kind: "exited", exitCode: 0 } });
-	store.settleRuntimeAttempt({ attemptKey: workers[2]!.attemptKey, outcome: { kind: "failed", exitCode: 1, error: "fixture" } });
+	store.settleRuntimeAttempt({ attemptKey: workers[0]!.attemptKey, outcome: { kind: "cancelled", signal: null } });
+	store.settleRuntimeAttempt({ attemptKey: workers[2]!.attemptKey, outcome: { kind: "cancelled", signal: null } });
 	assert.deepEqual(tui.input("r"), { consume: true });
 	assert.equal(tui.last()!.length, 3, "one running row plus one summary line");
 	assert.equal(tui.last()![2], "settled (2): 1, 3 | s shows them", "settled workers fold into one line naming their numbers");
-	assert.match(tui.last()![1]!, /^2\. worker-2 \| thinker_split \| running \|/, "the running worker keeps its own number");
+	assert.match(tui.last()![1]!, /^2\. worker-2 \| thinker_split \| Running \|/, "the running worker keeps its own number");
 	select(tui, 3);
 	assert.match(tui.last()![0]!, /^agent 3: worker-3 \|/, "a collapsed number still opens its details");
-	assert.match(tui.last()![3]!, /^process settled \(failed 1\)/);
+	assert.match(tui.last()![3]!, /^process Cancelled \| acceptance unavailable$/);
 	assert.deepEqual(tui.input("q"), { consume: true });
 	assert.deepEqual(tui.input("s"), { consume: true });
 	assert.equal(agentListState().showSettled, true);
-	assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| settled \(exited 0\) \|/);
-	assert.match(tui.last()![2]!, /^2\. worker-2 \| thinker_split \| running \|/);
-	assert.match(tui.last()![3]!, /^3\. worker-3 \| thinker_split \| settled \(failed 1\) \|/, "shown settled rows keep their original order and numbers");
+	assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| Cancelled \|/);
+	assert.match(tui.last()![2]!, /^2\. worker-2 \| thinker_split \| Running \|/);
+	assert.match(tui.last()![3]!, /^3\. worker-3 \| thinker_split \| Cancelled \|/, "shown settled rows keep their original order and numbers");
 	assert.equal(tui.last()!.some((line) => line.startsWith("settled (")), false, "no summary while settled rows are shown");
 	assert.deepEqual(tui.input("s"), { consume: true });
 	assert.equal(tui.last()!.at(-1), "settled (2): 1, 3 | s shows them");
@@ -858,7 +921,7 @@ test("Enter with several running workers focuses the list and the arrows choose"
 	assert.deepEqual(agentListState().cursor, { kind: "row", number: 2 }, "leaving details keeps the cursor where it was");
 	assert.match(tui.last()![2]!, /^\u203a 2\. worker-2 \|/);
 	// The cursor follows the worker: a row above it folding away does not move it.
-	store.settleRuntimeAttempt({ attemptKey: workers[0]!.attemptKey, outcome: { kind: "exited", exitCode: 0 } });
+	store.settleRuntimeAttempt({ attemptKey: workers[0]!.attemptKey, outcome: { kind: "cancelled", signal: null } });
 	assert.deepEqual(tui.input("r"), { consume: true });
 	assert.match(tui.last()![1]!, /^\u203a 2\. worker-2 \|/, "worker 2 is now the first visible row and still under the cursor");
 	assert.match(tui.last()![3]!, /^  settled \(1\): 1 \| s shows them$/);
@@ -868,7 +931,7 @@ test("Enter with several running workers focuses the list and the arrows choose"
 	assert.deepEqual(tui.input(ENTER), { consume: true });
 	assert.equal(agentListState().showSettled, true, "Enter on the summary unfolds the settled rows");
 	assert.deepEqual(agentListState().cursor, { kind: "row", number: 1 });
-	assert.match(tui.last()![1]!, /^\u203a 1\. worker-1 \| thinker_split \| settled \(exited 0\)/);
+	assert.match(tui.last()![1]!, /^\u203a 1\. worker-1 \| thinker_split \| Cancelled \|/);
 	assert.deepEqual(tui.input("q"), { consume: true });
 	assert.equal(agentListState().cursor, null, "q unfocuses");
 	assert.match(tui.last()![0]!, /\| keys: Enter opens the running worker or focuses the list/);

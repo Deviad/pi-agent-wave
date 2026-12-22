@@ -7,7 +7,7 @@ import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { resolveFixtureModel } from "./support/isolated-routing.ts";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { attemptDetail, refreshAgentListLiveViews } from "../agent-list.ts";
@@ -112,11 +112,48 @@ describe("headless live view", () => {
 			publish({});
 			assert.match(renderProgress(view(), 11000), /last progress 1s ago/);
 			assert.match(renderProgress(view(), 16000), /last progress 6s ago/);
+			assert.match(renderProgress(view()), /stream activity unknown/);
+			const activity = join(folder, 'vm-activity.json');
+			const sample = (lastEventAt: number | null, extra = {}) => writeFileSync(activity,
+				JSON.stringify({ attempt: data.attempt, call: 2, lastEventAt, ...extra }), { mode: 0o600 });
+			sample(null);
+			assert.match(renderProgress(view()), /no stream event yet/);
+			for (const extra of [{ call: 1 }, { attempt: 'other' }, { lastEventAt: 9999 }, { lastEventAt: Date.now() + 60000 }, { text: 'CANARY\x1b' }]) {
+				sample(11000, extra);
+				assert.match(renderProgress(view()), /stream activity unknown/);
+			}
+			sample(12000);
+			assert.match(renderProgress(view(), 16000), /last stream event 4s ago.*last progress 6s ago/);
+			sample(13000);
+			assert.match(renderProgress(view(), 16000), /last stream event 3s ago.*last progress 6s ago/);
+			assert.equal(view()?.sequence, 4);
+			sample(12000);
+			assert.equal(view()?.lastEventAt, 13000);
+			const liveDetail = attemptDetail(store, { ...run, number: 1, attemptKey });
+			for (const text of [watchRun(store, run.runId).agents[0].lastActivity, liveDetail.liveOutputNote, renderStatus(store, run.runId)]) {
+				assert.match(text ?? '', /call 2.*last stream event/);
+			}
+			chmodSync(activity, 0o644);
+			assert.match(renderProgress(view()), /stream activity unknown/);
+			rmSync(activity);
+			const other = join(folder, 'other');
+			writeFileSync(other, JSON.stringify({ attempt: data.attempt, call: 2, lastEventAt: 15000 }), { mode: 0o600 });
+			symlinkSync(other, activity);
+			assert.match(renderProgress(view()), /stream activity unknown/);
+			rmSync(activity);
+			for (const invalid of ['{', ' '.repeat(1025)]) {
+				writeFileSync(activity, invalid, { mode: 0o600 });
+				assert.match(renderProgress(view()), /stream activity unknown/);
+			}
+			sample(15000);
 			for (const stale of [{ sequence: 1 }, { sequence: 4 }, { sequence: 5, attempt: 'other' }, { sequence: 5, reason: 'secret' }]) {
 				publish({ phase: 'finished', ...stale });
 				assert.equal(view()?.phase, 'provider');
 			}
+			publish({ sequence: 5, phase: 'returned', at: 16000 });
+			assert.doesNotMatch(renderProgress(view()), /stream/);
 			publish({ sequence: 6, phase: 'check', at: 18000 });
+			assert.equal(view()?.lastEventAt, undefined);
 			const row = watchRun(store, run.runId).agents[0];
 			assert.equal(row.vmProgress?.at, 18000);
 			const show = () => attemptDetail(store, { ...run, number: 1, attemptKey }).liveOutput.join('\n');
@@ -153,13 +190,26 @@ describe("headless live view", () => {
 				draft(3, 'First line 🌊\nSecond line');
 				assert.match(show(), /First line 🌊[\s\S]*Second line/);
 				assert.match(await second, /Live transcript .*call 2[\s\S]*First line 🌊[\s\S]*Second line/);
+				publish({ sequence: 7, phase: 'provider', calls: 3, at: 19000 });
+				assert.match(renderProgress(view()), /call 3.*stream activity unknown/);
+				sample(20000, { call: 3 });
+				assert.match(renderProgress(view(), 21000), /call 3.*last stream event 1s ago/);
+				const third = await new Promise<string>((resolve, reject) => {
+					viewer.stdout.once('data', chunk => resolve(String(chunk)));
+					viewer.once('exit', () => reject(new Error('viewer exited before provider activity')));
+				});
+				assert.match(third, /call 3.*last stream event/);
 			} finally { viewer.kill(); }
 			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', error: 'test', exitCode: 1 } });
-			publish({ sequence: 7, phase: 'submitted' });
+			publish({ sequence: 8, phase: 'submitted', calls: 3 });
 			draft(4, 'late');
 			assert.doesNotMatch(show(), /Live transcript|late/);
 			assert.doesNotMatch(renderStatus(store, run.runId), /proposal submitted/);
-			assert.equal(watchRun(store, run.runId).agents.length, 0);
+			const retained = watchRun(store, run.runId).agents;
+			assert.equal(retained.length, 1);
+			assert.equal(retained[0].processState, 'Failed');
+			assert.equal(retained[0].vmProgress, undefined);
+			assert.doesNotMatch(JSON.stringify(retained), /late|proposal submitted|last stream event/);
 		} finally { store.close(); }
 	});
 	test("a running headless worker's view shows the lines its supervisor publishes", async () => {

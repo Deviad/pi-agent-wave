@@ -6,7 +6,8 @@ import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
 import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeAttempt, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { failureDiagnostic, readPublishedRecord, rejectionHistory } from './lib/failure-diagnostic.ts';
 import { activeProgress, renderProgress, type VmProgress } from './lib/vm-progress.ts';
 import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
 import { openWorkerViewer } from "./lib/worker-view.ts";
@@ -29,8 +30,10 @@ import { installDeferredJob, parseDeferredTime, writeDeferredJob } from "./sched
 import routePicker from "./route-picker.ts";
 import { requireRuntime } from "./require-runtime.ts";
 import { FreshRunRequiredError, GraphStore, roleForNode } from "./store.ts";
-import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, processLabel, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation } from "./agent-list.ts";
-import { collectDeadlineMs, collectIntervalMs, serializeCollection, WAKE_ACK_TIMEOUT_MS, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, refreshAgentList, restoreAgentList, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation } from "./agent-list.ts";
+import { collectDeadlineMs, collectIntervalMs, needsSweep, serializeCollection, WAKE_ACK_TIMEOUT_MS, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import { currentMessage, deliverParked } from './lib/parked-delivery.ts';
+import { lifecycleFor } from './lib/worker-lifecycle.ts';
 import { commandDetails, renderSupervisorMessage, SUPERVISOR_MESSAGE_TYPE, SupervisorMessenger, summaryLine, type SupervisorMessage } from "./lib/supervisor-messages.ts";
 import { waitForCollectionLock } from "./lib/collection-lock.ts";
 import { parseAcpAgent } from "./lib/acpx-types.ts";
@@ -338,18 +341,11 @@ export function retainedDebugEvidence(store: GraphStore, runId: string, operatio
 			}
 		}
 		const { settlement, broker, proposalRejections } = debug;
-		if (proposalRejections !== undefined) {
-			if (!Array.isArray(proposalRejections) || proposalRejections.length > 2) return undefined;
-			for (const item of proposalRejections) {
-				if (!isRecord(item) || Object.keys(item).length !== 1) return undefined;
-				if (item.namespace === "declared-input" || item.namespace === "tracked-but-absent" || item.namespace === "unknown") continue;
-				if (typeof item.shape !== "string" || !/^(?:empty|(?:text|toolCall|other)(?:\+(?:text|toolCall|other)){0,2}(?:\+more)?)$/.test(item.shape)) return undefined;
-			}
-		}
+		if (proposalRejections !== undefined && !rejectionHistory(proposalRejections)) return undefined;
 		for (const trace of [settlement, broker]) {
 			if (trace !== undefined && (typeof trace !== "string" || trace.length > 8192)) return undefined;
 		}
-		return { binding: debug.binding, checks: debug.checks, execution: debug.execution,
+		return { binding: debug.binding, checks: debug.checks, ...(debug.execution === undefined ? {} : { execution: debug.execution }),
 			...(proposalRejections ? { proposalRejections } : {}),
 			...(broker ? { broker } : {}), ...(settlement ? { settlement } : {}) };
 	} catch { return undefined; }
@@ -496,6 +492,8 @@ export interface WatchedAgent {
 	readonly agentName: string | null;
 	readonly transport: string | null;
 	readonly processState: string | null;
+	readonly detail?: string;
+	readonly refresh?: boolean;
 	readonly acceptance: string | null;
 	/** The terminal the live view reads; null when the worker's transport has no terminal. */
 	readonly paneId: string | null;
@@ -531,16 +529,16 @@ export function watchRun(graphStore: GraphStore, runId: string): WatchView {
 	const liveness = runLiveness(graphStore, runId);
 	const rows: WatchedAgent[] = [];
 	for (const operation of graphStore.operations(runId, true)) {
-		if (operation.status !== "running") continue;
 		const agent = agents.find((candidate) => candidate.id === operation.agent_id);
 		const attempt = graphStore.runtimeAttemptByOperation(operation.id);
+		const lifecycle = attempt && lifecycleFor(graphStore, attempt, liveness.get(operation.id));
+		if (operation.status !== 'running' && !lifecycle?.visible) continue;
 		const paneId = agent?.herdr_pane_id ?? null;
-		const rendered = paneId ? paneLines(paneId, WATCH_PANE_LINES) : liveViewFor(attempt?.attemptKey ?? "")?.lines ?? null;
-		const live = liveness.get(operation.id);
-		const processState = live?.state === "orphaned" ? `orphaned (${live.reason})` : attempt ? processLabel(attempt, agent?.acpx_cancel_script) : null;
-		const vmProgress = activeProgress(agent, attempt);
+		const rendered = attempt?.outcome ? null : paneId ? paneLines(paneId, WATCH_PANE_LINES) : liveViewFor(attempt?.attemptKey ?? '')?.lines ?? null;
+		const processState = lifecycle?.label ?? 'Unknown';
+		const vmProgress = lifecycle?.timer ? activeProgress(agent, attempt) : undefined;
 		const lastActivity = vmProgress ? renderProgress(vmProgress) : rendered?.at(-1) ?? null;
-		rows.push({ operationId: operation.id, node: operation.node, agentName: agent?.name ?? null, transport: agent?.transport ?? null, processState, acceptance: attempt?.acceptance ?? null, paneId, lastActivity, recent: rendered ?? [], ...(vmProgress ? { vmProgress } : {}) });
+		rows.push({ operationId: operation.id, node: operation.node, agentName: agent?.name ?? null, transport: agent?.transport ?? null, processState, detail: lifecycle?.detail, refresh: lifecycle?.refresh, acceptance: attempt?.acceptance ?? null, paneId, lastActivity, recent: rendered ?? [], ...(vmProgress ? { vmProgress } : {}) });
 	}
 	return { runId, status: state.status, node: state.currentNode, agents: rows };
 }
@@ -550,6 +548,7 @@ export function renderWatch(view: WatchView): string {
 	if (!view.agents.length) lines.push("(no running workers)");
 	for (const agent of view.agents) {
 		lines.push(`${agent.agentName ?? agent.operationId} | ${agent.node} | ${agent.processState ?? "unregistered"} | ${agent.lastActivity ?? (agent.paneId ? "(no output yet)" : "(no live output yet)")}`);
+		if (agent.detail) lines.push(`    ${agent.detail}`);
 		for (const recent of agent.recent.slice(0, -1)) lines.push(`    ${recent}`);
 	}
 	return lines.join("\n");
@@ -607,6 +606,7 @@ export function renderFollow(view: WatchView, pending = "", confirmation: Cancel
 	view.agents.forEach((agent, index) => {
 		const mark = cursorIndex === null ? "" : cursorIndex === index ? "\u203a " : "  ";
 		lines.push(`${mark}${index + 1}. ${agent.agentName ?? agent.operationId} | ${agent.node} | ${agent.processState ?? "unregistered"} | ${agent.lastActivity ?? (agent.paneId ? "(no output yet)" : "(no live output yet)")}`);
+		if (agent.detail) lines.push(`     ${agent.detail}`);
 		for (const recent of agent.recent.slice(-3, -1)) lines.push(`     ${recent}`);
 	});
 	if (pending) lines.push(`selecting: ${pending}_ (Enter opens, Esc clears)`);
@@ -615,7 +615,15 @@ export function renderFollow(view: WatchView, pending = "", confirmation: Cancel
 }
 
 const FOLLOW_WIDGET = "delegate-graph-watch";
-let followSession: { runId: string; timer: ReturnType<typeof setInterval> | null; unsubscribe: () => void; ctx: ExtensionContext } | null = null;
+let followSession: { runId: string; timer: ReturnType<typeof setInterval> | null; draw: () => void; unsubscribe: () => void; ctx: ExtensionContext } | null = null;
+
+/** A stopped execution clock must not hide a later manual capture, summary or resume. */
+function refreshWorkerViews(runId: string): void {
+	try {
+		if (followSession?.runId === runId) followSession.draw();
+		else refreshAgentList();
+	} catch { /* A closed or unavailable widget cannot change a worker's outcome. */ }
+}
 
 function stopFollow(reason: string): void {
 	const session = followSession;
@@ -629,8 +637,8 @@ function stopFollow(reason: string): void {
 
 /**
  * Keeps the watch overview on screen and current while the operator holds it open. The redraw timer exists
- * only for that time: it stops when the run leaves `active`, when the operator presses q, or when a new
- * follow replaces it. A number plus Enter opens that worker's details, bound to its attempt, rendered the
+ * only for that time: it stops when a parked run has no worker left to observe, when the operator presses
+ * q, or when a new follow replaces it. A number plus Enter opens that worker's details, bound to its attempt, rendered the
  * same way as the agent list; bringing a Herdr tab forward stays with `/graph focus`. Keys reach the view
  * only while the editor is empty.
  */
@@ -661,7 +669,17 @@ export function startFollow(pi: ExtensionAPI, ctx: ExtensionContext, graphStore:
 		} else {
 			ctx.ui.setWidget(FOLLOW_WIDGET, renderFollow(latest, pending, confirming, cursorIndex(), cancelling));
 		}
-		if (latest.status !== "active" && followSession?.timer) { clearInterval(followSession.timer); followSession.timer = null; }
+		const view = followSession;
+		if (!view || view.draw !== draw) return;
+		if (latest.status !== 'active' && !latest.agents.some(agent => agent.refresh)) {
+			if (view.timer) clearInterval(view.timer);
+			view.timer = null;
+		} else if (!view.timer) {
+			view.timer = setInterval(() => {
+				void refreshWatchLiveViews(graphStore, runId).then(() => { if (followSession === view && view.timer) draw(); });
+			}, intervalMs);
+			view.timer.unref?.();
+		}
 	};
 	const abortCancellation = () => { confirming = null; draw(); ctx.ui.notify(`cancellation of run ${runId} aborted; nothing was cancelled`, "info"); };
 	const confirmCancellation = () => {
@@ -734,11 +752,7 @@ export function startFollow(pi: ExtensionAPI, ctx: ExtensionContext, graphStore:
 		if (key === "r") { draw(); return { consume: true }; }
 		return undefined;
 	});
-	// Refresh the live views, then redraw: the renderers stay synchronous, so a worker, a socket or a
-	// `herdr` process can never block the terminal while the operator holds the view open.
-	const timer = setInterval(() => { void refreshWatchLiveViews(graphStore, runId).then(() => { if (followSession?.timer) draw(); }); }, intervalMs);
-	timer.unref?.();
-	followSession = { runId, timer, unsubscribe, ctx };
+	followSession = { runId, timer: null, draw, unsubscribe, ctx };
 	draw();
 }
 
@@ -988,6 +1002,8 @@ function collectorOwnerOf(ctx: ExtensionContext | undefined): { sessionId: strin
 /** Records a run this process initialized; only a run with no recorded session is owned by the process. */
 export function rememberOwnedRun(runId: string, supervisorSessionId: string | null | undefined): void {
 	if (supervisorSessionId === null || supervisorSessionId === undefined) identitylessRunsThisProcess.add(runId);
+	// Policy resolution may have outlasted the last idle sweep. Re-arm only the current owner.
+	if (autoCollectorOwner === (supervisorSessionId ?? `process-${process.pid}`)) autoCollector?.start();
 }
 
 /**
@@ -1030,6 +1046,14 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 		collect: (candidate: CollectionCandidate, limits: CollectionLimits) => collectOwnedAttempt(store(), pi, candidate, limits),
 		recoverPublished: candidate => recoverPublishedSettlement(store(), candidate),
 		brief: (runId, operationId, attempt) => decisionBrief(store(), runId, operationId, attempt),
+		parked: target => {
+			attachMessenger(pi, ctx);
+			deliverParked(store(), target, {
+				session: sessionId, messenger: supervisorMessenger, refresh: () => refreshWorkerViews(target.runId),
+				owns: runId => autoCollector === collector && collectorOwnerOf(ctx).owner === owner && owned().includes(runId),
+				notify: text => messengerSessionFor(pi, ctx).notify(text),
+			});
+		},
 		deliver: async (message: SupervisorMessage, confirm: () => void) => {
 			// In-session only: the custom message is the wake. `sendMessage` returns before the session has taken
 			// it, so the messenger counts it only at its `message_start` and records it after a successful turn.
@@ -1041,23 +1065,13 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 		},
 		// The session this collector was built for must still be the one the context reports.
 		active: () => collectorOwnerOf(ctx).owner === owner,
-		idle: () => owned().every((runId) => { try { return store().getRun(runId).status !== "active"; } catch { return true; } }),
+		idle: () => owned().every((runId) => { try { return !needsSweep(store(), runId); } catch { return true; } }),
 		deadlineMs: collectDeadlineMs(),
 	}, collectIntervalMs());
 	autoCollector = collector;
 	autoCollectorOwner = owner;
 	collector.start();
 	return collector;
-}
-
-function readPublishedRecord(path: string): Buffer {
-	if (!lstatSync(path).isFile()) throw new Error("expected regular settlement record");
-	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-	try {
-		const info = fstatSync(fd);
-		if (!info.isFile() || info.nlink !== 1 || info.size > 16 * 1024 * 1024 || (info.mode & 0o077) !== 0) throw new Error("unsafe settlement record");
-		return readFileSync(fd);
-	} finally { closeSync(fd); }
 }
 
 /** A stopped launcher may have published both proofs before the supervisor restarted. Never run it again here. */
@@ -1322,6 +1336,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		const session = ctx.sessionManager?.getSessionId?.();
 		if (!session) return;
 		const store = getStore();
+		if (store.getRun(runId).status !== 'active') return;
 		for (const id of store.authorizedSuccessors(runId, session)) {
 			const next = store.next(runId);
 			const action = dispatchPage(store, { ...next, operations: next.operations.filter(op => op.id === id) }).actions[0];
@@ -1385,7 +1400,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				const graphStore = getStore();
 				// Every graph call by a session with an identity re-arms its collector: a dispatch, a retry and a resume
 				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
-				ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
+				const collector = ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 				const progress = (kind: string, details: Record<string, unknown>) => onUpdate?.(textResult({ kind, ...details }));
 				if (params.op === "init") {
 					// Direct/headless initialization is deterministic and never invokes the picker.
@@ -1408,7 +1423,14 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				if (params.op === "next") {
 					const next = graphStore.next(runId);
 					const page = dispatchPage(graphStore, next, params.after);
-					if (params.compact) return textResult({ ...page, state: next.state });
+					if (params.compact) {
+						const retained = next.state.status !== 'active' ? [] : next.operations.flatMap(op => {
+							const a = op.runtimeAttempt;
+							if (op.status !== 'running' || !a?.candidateId || a.decision || a.supersededAt) return [];
+							return [{ operationId: op.id, candidateId: a.candidateId, brief: { op: 'collect', runId, operationId: op.id } }];
+						});
+						return textResult({ ...page, state: next.state, ...(retained.length ? { retained: retained.slice(0, 4), retainedCount: retained.length, inspect: 'op=next without compact for all decision briefs' } : {}) });
+					}
 					const liveness = runLiveness(graphStore, runId);
 					// The stored status stays `running`; a worker that is provably gone is reported as what it is.
 					const operations = next.operations.map((operation) => {
@@ -1420,7 +1442,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const recovery = owner && owner === ctx?.sessionManager?.getSessionId?.() && graphStore.autonomousWorkflow(runId)
 						? { supervisorInstructions: workflowInstructions(currentRun, graphStore.policy(runId)),
 							capsules: next.operations.map(op => graphStore.workflowCapsule(runId, op.id, 'supervisor')) } : {};
-					return textResult({ ...page, ...next, operations, ...recovery, correction: strandedCorrectionCall(graphStore, runId) });
+					const retained = next.state.status !== 'active' ? [] : operations.flatMap(operation => {
+						const attempt = graphStore.runtimeAttemptByOperation(operation.id);
+						if (!attempt?.candidate || attempt.decision || attempt.supersededAt || operation.status !== 'running') return [];
+						return [{ candidateId: attempt.candidateId, attemptKey: attempt.attemptKey, ...decisionBrief(graphStore, runId, operation.id, attempt) }];
+					});
+					return textResult({ ...page, ...next, operations, ...recovery, ...(retained.length ? { retained } : {}), correction: strandedCorrectionCall(graphStore, runId) });
 				}
 				if (params.op === "status") {
 					const state = graphStore.getState(runId);
@@ -1438,7 +1465,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					// itself stays synchronous and this is the only place the tool waits.
 					await refreshWatchLiveViews(graphStore, runId);
 					const view = watchRun(graphStore, runId);
-					progress("watch", { runId, status: view.status, node: view.node, agents: view.agents.map((agent) => ({ agentName: agent.agentName, node: agent.node, processState: agent.processState, lastActivity: agent.lastActivity })) });
+					progress("watch", { runId, status: view.status, node: view.node, agents: view.agents.map((agent) => ({ agentName: agent.agentName, node: agent.node, processState: agent.processState, detail: agent.detail, lastActivity: agent.lastActivity })) });
 					return textResult(view);
 				}
 				if (params.op === "dispatch") {
@@ -1716,6 +1743,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							const identity = resolveAcpxPlan({ runId, operationId, role, modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel, transport: workerTransport });
 							if (identity.attemptKey !== launchText("acpx-attempt-key")) throw new Error("launched worker attempt key does not match the frozen operation identity");
 							const attempt = graphStore.beginRuntimeAttempt({ identity, sessionId, requestId: null, policyDigest: next.policy.digest, agentId, briefsThroughSeq });
+							collector?.start();
+							refreshWorkerViews(runId);
 							progress("runtime_attempt_registered", { runId, operationId, agentName, transport: workerTransport, attemptKey: attempt.attemptKey });
 							// The worker is registered; presentation runs after that fact and a UI failure cannot reclassify the dispatch.
 							try {
@@ -1734,14 +1763,24 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (!agent) throw new Error(`operation ${operationId} has no registered runtime attempt to collect`);
 					if (!agent.acpx_cancel_script) throw new Error(`operation ${operationId} has no collectable worker`);
 					const attemptKey = graphStore.runtimeAttemptByOperation(operationId)?.attemptKey;
+					if (!attemptKey || operation.run_id !== runId || agent.acpx_attempt_key !== attemptKey) throw new Error('collection registration mismatch');
 					// One queue per attempt: the sweep and this call must never capture the same worker twice.
-					const collected = await serializeCollection(attemptKey ?? operationId, async () => {
+					const collected = await serializeCollection(attemptKey, async () => {
 						// Another process may be collecting this attempt (its owner's automatic sweep): wait for it,
 						// then read the attempt again inside collectRuntimeAttempt, so its capture is reused, not raced.
-						const unlock = await waitForCollectionLock(graphStore.dbPath, attemptKey ?? operationId, MANUAL_COLLECT_LOCK_WAIT_MS);
+						const unlock = await waitForCollectionLock(graphStore.dbPath, attemptKey, MANUAL_COLLECT_LOCK_WAIT_MS);
+						let capturing = false;
 						try {
-							const privateRunDir = runDirectoryOfAgent(graphStore.dbPath, agent);
-							const capture = await collectRuntimeAttempt(graphStore, pi, runId, operationId, agent, privateRunDir, progress);
+							const current = graphStore.runtimeAttemptByOperation(operationId);
+							const op = graphStore.getOperation(operationId);
+							const registration = graphStore.agents(runId).find(row => row.id === agent.id && row.acpx_attempt_key === attemptKey);
+							if (!registration || current?.attemptKey !== attemptKey || current.supersededAt || current.agentId !== registration.id ||
+								current.runId !== runId || op.run_id !== runId || op.agent_id !== registration.id || (!current.outcome && op.status !== 'running')) {
+								throw new Error('collection registration changed while waiting for lock');
+							}
+							capturing = true;
+							const privateRunDir = runDirectoryOfAgent(graphStore.dbPath, registration);
+							const capture = await collectRuntimeAttempt(graphStore, pi, runId, operationId, registration, privateRunDir, progress);
 							finalizeRunDirectory(graphStore, runId, privateRunDir, capture);
 							if (attemptKey && capture.candidate === null) {
 								const debug = retainedDebugEvidence(graphStore, runId, operationId, attemptKey, capture.diagnosticsPath);
@@ -1752,17 +1791,28 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							// Automatic collection had already given up on this attempt and pointed here. When the manual
 							// capture cannot be made either, the attempt is settled failed so op=retry can replace it;
 							// the run directory is left as it is, because nothing was captured from it.
-							const gaveUp = attemptKey ? graphStore.collectionState(attemptKey) : null;
-							if (!attemptKey || !gaveUp?.failedAt || graphStore.runtimeAttempt(attemptKey).outcome) throw error;
+							const gaveUp = graphStore.collectionState(attemptKey);
+							const current = graphStore.runtimeAttemptByOperation(operationId);
+							if (!capturing || !gaveUp.failedAt || current?.attemptKey !== attemptKey || current.outcome || current.supersededAt ||
+								graphStore.getOperation(operationId).status !== 'running') throw error;
 							const reason = `manual collection failed after automatic collection gave up: ${error instanceof Error ? error.message : String(error)}\n${gaveUp.failure ?? ""}`.trim();
 							const attempt = graphStore.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", exitCode: null, error: reason } });
 							progress("runtime_attempt_failed", { runId, operationId, agentName: agent.name, attemptKey, diagnosticsPath: null, via: "manual-collect-after-collection-failure" });
 							return { runId, operationId, agentName: agent.name, attempt, settled: true, candidate: null, reason, note: "Nothing could be captured, and nothing was removed. The attempt is settled failed; replace it with op=retry.", state: graphStore.getState(runId), operation: graphStore.getOperation(operationId) };
 						} finally { unlock(); }
 					});
-					// This result is the delivery: the same outcome must not also arrive as a background wake-up.
-					if (attemptKey) graphStore.markCollectionNotified(attemptKey);
-					return textResult(collected);
+					const state = graphStore.getState(runId);
+					const current = graphStore.runtimeAttempt(attemptKey);
+					refreshWorkerViews(runId);
+					const diagnosis = current.outcome?.kind === 'failed' ? { diagnosis: failureDiagnostic(graphStore.dbPath, current, current.outcome.error) } : {};
+					if (state.status !== 'active' || current.supersededAt || current.decision) {
+						autoCollector?.start();
+						return textResult({ runId, operationId, attemptKey, candidateId: current.candidateId, outcome: current.processState,
+							settled: !!current.outcome, answerRef: current.candidate?.answer, ...diagnosis, state });
+					}
+					// This active result is the delivery; parked facts never consume a later decision brief.
+					graphStore.markCollectionNotified(attemptKey);
+					return textResult({ ...collected, ...diagnosis });
 				}
 				if (params.op === "integrate") {
 					const operationId = required(params.operationId, "operationId");
@@ -1829,6 +1879,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (decision === "accepted" || decision === "rejected") throw new Error("op=resolve takes retry, defer, abort or escalate; candidate decisions use op=decide");
 					if (decision === "retry") {
 						const retried = graphStore.retryRuntimeAttempt({ runId, operationId, approved: true, retryReason: params.retryReason });
+						collector?.start();
+						refreshWorkerViews(runId);
 						progress("recovery_resolved", { runId, operationId, decision, status: retried.state.status });
 						return textResult({ state: retried.state, operation: retried.operation, previousAttempt: retried.previousAttempt });
 					}
@@ -1875,15 +1927,18 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	// A resumed session parks nothing: arming here replays any delivery a shutdown interrupted, with no tool call.
+	// Reconcile the owning session even when all runs are parked and no tool is called.
 	pi.on("session_start", async (_event, ctx) => {
 		// A new session starts with no message in flight: what the store still holds pending is replayed by the sweep.
 		supervisorMessenger.reset();
 		attachMessenger(pi, ctx);
-		await checkClaudeHeaders(ctx, false);
-		ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
+		const collector = ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 		const session = ctx.sessionManager?.getSessionId?.();
-		if (session) for (const runId of getStore().runsForSupervisor(session)) {
+		const ownedRuns = session ? getStore().runsForSupervisor(session) : [];
+		if (ctx.mode === 'tui') restoreAgentList(getStore(), ownedRuns);
+		await checkClaudeHeaders(ctx, false);
+		if (collector !== autoCollector) return;
+		for (const runId of ownedRuns) {
 			const graph = getStore();
 			if (ctx.mode === "tui" && graph.getRun(runId).status === "active") {
 				const agents = graph.agents(runId);
@@ -1902,10 +1957,20 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 	// The session's own account of Wave's messages: started, answered, dropped, or held during compaction.
 	pi.on("message_start", (event) => { supervisorMessenger.messageStart(event.message); });
 	pi.on("message_end", (event) => { supervisorMessenger.messageEnd(event.message); });
-	pi.on("agent_settled", () => { supervisorMessenger.agentSettled(); });
-	pi.on("session_before_compact", () => { supervisorMessenger.beginCompaction(); });
-	pi.on("session_compact", () => { supervisorMessenger.endCompaction(); });
-	pi.on("session_compact_failed", () => { supervisorMessenger.endCompaction(); });
+	pi.on('context', (event, ctx) => {
+		const { owner, sessionId } = collectorOwnerOf(ctx);
+		const owns = (runId: string) => owner === autoCollectorOwner && (sessionId !== null
+			? getStore().getRun(runId).supervisor_session_id === sessionId : identitylessRunsThisProcess.has(runId));
+		return { messages: supervisorMessenger.filterContext(event.messages, details => currentMessage(getStore(), details, owns)) };
+	});
+	pi.on('tool_call', () => {
+		if (supervisorMessenger.blocksTools()) return { block: true, reason: 'Wave parked summary is advisory only. No tool calls allowed.' };
+	});
+	pi.on('agent_settled', () => { supervisorMessenger.agentSettled(); autoCollector?.start(); });
+	pi.on('session_before_compact', () => { supervisorMessenger.beginCompaction(); });
+	const endCompaction = () => { supervisorMessenger.endCompaction(); autoCollector?.start(); };
+	pi.on('session_compact', endCompaction);
+	pi.on('session_compact_failed', endCompaction);
 	pi.on("session_shutdown", () => { closeAgentList("session ended"); stopFollow("session ended"); stopAutoCollector(); supervisorMessenger.reset(); });
 
 	pi.registerCommand("graph", {
@@ -1953,6 +2018,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const runId = required(rest[0], "runId");
 					const operationId = required(rest[1], "operationId");
 					const state = graphStore.retryRuntimeAttempt({ runId, operationId, approved: true }).state;
+					ensureAutoCollector(pi, ctx, getStore, id => replaceFailed(id, ctx));
+					refreshWorkerViews(runId);
+					if (state.status !== 'active' || graphStore.getRun(runId).status !== 'active') {
+						ctx.ui.notify(`${runId} remains paused; check the remaining blocker.`, 'info');
+						return;
+					}
 					const digest = graphStore.policy(runId).digest;
 					sendSupervisorMessage(pi, ctx, { content: `Resume Delegate Graph run ${runId}, operation ${operationId}, with stored policy digest ${digest}. Do not open a picker or re-resolve routes. Call delegate_graph op=next and continue from its frozen modelPolicy, policyDigest, and route.`, details: commandDetails("resume", { runId, operationId, graph: graphStore.getRun(runId).graph_name }) });
 					ctx.ui.notify(`resumed ${state.runId}`, "info");

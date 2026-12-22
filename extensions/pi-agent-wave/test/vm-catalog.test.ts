@@ -33,6 +33,7 @@ for (const provider of ['alibaba', 'new-provider', 'draft-provider']) {
 		const raw = JSON.stringify(args);
 		let request = '', auth = '', waiting = '';
 		const observed: string[] = [];
+		let activity = '', milestone = '';
 		const server = createServer(async (req, res) => {
 			request = '';
 			auth = req.headers.authorization ?? '';
@@ -67,6 +68,15 @@ for (const provider of ['alibaba', 'new-provider', 'draft-provider']) {
 			for (const call of [start, { index: 0, function: { arguments: raw.slice(5) } }, null]) {
 				const choice = { index: 0, delta: call ? { tool_calls: [call] } : {}, finish_reason: call ? null : 'tool_calls' };
 				res.write(`data: ${JSON.stringify({ id: 'test', model: id, choices: [choice] })}\n\n`);
+				if (call === start) {
+					// Hold the incomplete tool call open until the broker observes communication.
+					for (let i = 0; i < 200; i++) {
+						activity = await readFile(join(home, 'vm-activity.json'), 'utf8').catch(() => '');
+						if (activity && JSON.parse(activity).call === JSON.parse(waiting).calls && JSON.parse(activity).lastEventAt) break;
+						await new Promise(resolve => setTimeout(resolve, 10));
+					}
+					milestone = await readFile(join(home, 'vm-progress.json'), 'utf8').catch(() => '');
+				}
 			}
 			res.end('data: [DONE]\n\n');
 		});
@@ -93,6 +103,12 @@ assert json.dumps(spec,sort_keys=True)==frozen, 'proposal changed frozen settlem
 		assert.deepEqual(JSON.parse(stdout), args);
 		assert.notEqual(waiting, 'missing', 'no broker progress while provider is waiting');
 		assert.equal(JSON.parse(waiting).phase, 'provider');
+		assert.equal(milestone, waiting);
+		assert.ok(activity, 'no live activity during tool-only response');
+		const { attempt, calls, at } = JSON.parse(waiting);
+		const { lastEventAt } = JSON.parse(activity);
+		assert.deepEqual(JSON.parse(activity), { attempt, call: calls, lastEventAt });
+		assert.ok(Number.isSafeInteger(lastEventAt) && lastEventAt >= at && lastEventAt <= Date.now());
 		if (provider === 'draft-provider') {
 			assert.match(observed[0], /Live transcript .*call 1.*First line 🌊/);
 			assert.match(observed[0], /→ request.*payload/);

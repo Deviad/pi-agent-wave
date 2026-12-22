@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
 import { propose } from '../scripts/vm-provider.mjs';
@@ -7,6 +9,22 @@ import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 const plan = { node: 'thinker_plan', readOnly: true, reads: 2, check: true };
 const slice = { id: 'ui', name: 'UI', task: 'build', ownedPaths: ['screen.ts'] };
 const call = (name: string, args: object) => ({ name, arguments: args });
+
+test('validator CLI returns only fixed rejection tags for the current catalog', () => {
+	const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
+	const missing = call('submit_changes', { answer: 'private-canary' });
+	for (const [policy, proposal, rejected] of [
+		[plan, missing, 'tool-unavailable'],
+		[{ readOnly: false }, missing, 'missing-field'],
+		[plan, call('submit_plan', { slices: [{ id: 'private-canary' }] }), 'missing-field'],
+		[plan, call('read_files', { reads: [{ read: 'private-canary' }] }), 'missing-field'],
+		[plan, call('submit_plan', { slices: [slice, slice] }), 'schema-policy'],
+		[plan, call('run_check', { check: '' }), 'schema-policy'],
+	]) {
+		const input = JSON.stringify({ policy, call: proposal });
+		assert.deepEqual(JSON.parse(execFileSync(process.execPath, [cli], { input, encoding: 'utf8' })), { rejected });
+	}
+});
 
 async function streamPlan(raw: string) {
 	const tools = toolsFor(plan);

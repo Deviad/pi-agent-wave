@@ -37,12 +37,20 @@ export function toolsFor(policy) {
 	return tools;
 }
 
-class InvalidProposal extends Error {}
+class InvalidProposal extends Error {
+	constructor(reason = 'schema-policy') {
+		super('Invalid VM tool proposal');
+		this.reason = reason;
+	}
+}
 
 export function normalize(tools, call) {
 	const selected = tools.find(t => t.name === call?.name);
-	if (!selected || Object.keys(call).some(key => !['name', 'arguments'].includes(key)) || !Value.Check(selected.parameters, call.arguments)) {
-		throw new InvalidProposal('Invalid VM tool proposal');
+	if (!selected) throw new InvalidProposal('tool-unavailable');
+	if (Object.keys(call).some(key => !['name', 'arguments'].includes(key))) throw new InvalidProposal();
+	if (!Value.Check(selected.parameters, call.arguments)) {
+		const missing = Value.Errors(selected.parameters, call.arguments).some(error => error.keyword === 'required');
+		throw new InvalidProposal(missing ? 'missing-field' : 'schema-policy');
 	}
 	const args = call.arguments;
 	switch (call.name) {
@@ -50,10 +58,10 @@ export function normalize(tools, call) {
 		case 'read_files': return args.reads;
 		case 'run_check': case 'call_service': case 'submit_changes': return args;
 		case 'submit_plan':
-			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new InvalidProposal('Duplicate slice');
+			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new InvalidProposal();
 			return { answer: JSON.stringify(args), program: '' };
 		case 'submit_review':
-			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal('Duplicate verdict');
+			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal();
 			return { answer: `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`, program: '' };
 		case 'submit_answer': return { answer: args.answer, program: '' };
 		default: throw new Error('Unknown proposal');
@@ -68,7 +76,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 		try { console.log(JSON.stringify(normalize(tools, call))); }
 		catch (error) {
 			if (!(error instanceof InvalidProposal)) throw error;
-			console.log('null');
+			console.log(JSON.stringify({ rejected: error.reason }));
 		}
 	}
 }

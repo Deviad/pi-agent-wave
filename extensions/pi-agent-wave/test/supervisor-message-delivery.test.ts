@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createFauxCore, fauxAssistantMessage, type AssistantMessage } from "@earendil-works/pi-ai";
+import { createFauxCore, fauxAssistantMessage, fauxToolCall, type AssistantMessage } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { Database } from '../sqlite.ts';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { GraphStore } from "../store.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
@@ -51,7 +53,7 @@ interface Harness {
 	readonly starts: { role: string; customType?: string; text: string }[];
 }
 
-async function harness(options: { credential?: boolean } = {}): Promise<Harness> {
+async function harness(options: { credential?: boolean; adviceExtension?: (api: ExtensionAPI) => void; beforeExec?: () => Promise<void> } = {}): Promise<Harness> {
 	const dir = mkdtempSync(join(tmpdir(), "wave-delivery-")); dirs.push(dir);
 	const agentDir = join(dir, "agent");
 	const cwd = join(dir, "work");
@@ -73,9 +75,14 @@ async function harness(options: { credential?: boolean } = {}): Promise<Harness>
 	const factory = (api: ExtensionAPI) => {
 		// The real API, with the delegate_graph tool captured so the test can initialize a run through it.
 		wave(new Proxy(api, { get(target, key, receiver) {
+			if (key === 'exec' && options.beforeExec) return async (...args: Parameters<ExtensionAPI['exec']>) => {
+				await options.beforeExec?.();
+				return target.exec(...args);
+			};
 			if (key === "registerTool") return (definition: ToolDefinition) => { if (definition.name === "delegate_graph") tool = definition; return target.registerTool(definition); };
 			return Reflect.get(target, key, receiver);
 		} }));
+		options.adviceExtension?.(api);
 		api.on("session_start", (_event, ctx) => { context = ctx; });
 		api.on("message_start", (event) => { const message = event.message as { role: string; customType?: string; content?: unknown }; starts.push({ role: message.role, customType: message.customType, text: text(message.content) }); });
 	};
@@ -87,7 +94,7 @@ async function harness(options: { credential?: boolean } = {}): Promise<Harness>
 	const model = runtime.getModel("faux", "faux-1");
 	assert.ok(model, "the scripted model is registered");
 	const { session } = await createAgentSession({
-		cwd, agentDir, model, thinkingLevel: "off", resourceLoader: loader, modelRuntime: runtime, noTools: "all",
+		cwd, agentDir, model, thinkingLevel: "off", resourceLoader: loader, modelRuntime: runtime, noTools: options.adviceExtension ? true : "all",
 		sessionManager: SessionManager.inMemory(cwd),
 		settingsManager: SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false } }),
 	});
@@ -98,7 +105,7 @@ async function harness(options: { credential?: boolean } = {}): Promise<Harness>
 }
 
 /** A registered worker attempt with a captured answer: what a sweep turns into a wake-up. */
-async function capturedAttempt(h: Harness, answer: string): Promise<{ runId: string; attemptKey: string }> {
+async function capturedAttempt(h: Harness, answer: string, parked = false): Promise<{ runId: string; attemptKey: string }> {
 	const init = JSON.parse(text((await h.tool.execute("init", { op: "init", story: "delivery", graph: "build", task: "Plan the wave" }, undefined, () => {}, h.context)).content));
 	assert.equal(init.error, undefined, String(init.error));
 	const operation = init.next.operations[0];
@@ -116,6 +123,11 @@ async function capturedAttempt(h: Harness, answer: string): Promise<{ runId: str
 			candidate: { kind: "research", answer: store.retainRuntimeContent(Buffer.from(answer)), sources: [] },
 			observation: { sessionId: "dg-session", requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null },
 		});
+		if (parked) {
+			// The sibling E2E exercises the real rejection. Here isolate Pi's provider-visible context.
+			const db = new Database(store.dbPath);
+			try { db.query("UPDATE runs SET status='blocked' WHERE id=?").run(init.state.runId); } finally { db.close(); }
+		}
 	} finally { store.close(); }
 	return { runId: init.state.runId, attemptKey: identity.attemptKey };
 }
@@ -136,6 +148,118 @@ function copiesInContext(h: Harness, marker: string): number {
 }
 
 const reply = (words: string): AssistantMessage => fauxAssistantMessage(words);
+
+function adviceReader(h: Harness) {
+	const store = new GraphStore({ dbPath: join(h.dir, 'graph.db') });
+	disposers.push(() => store.close());
+	return (key: string) => store.parkedAdvice(key);
+}
+
+describe("parked advice on a real scripted Pi session", { timeout: 30_000 }, () => {
+	for (const mode of ['text', 'tools', 'missing credential']) test(`production collector → Pi → durable advice: ${mode}`, async () => {
+		let probes = 0;
+		const h = await harness({ credential: mode !== 'missing credential', adviceExtension(api) {
+			api.registerTool({ name: 'probe', label: 'Probe', description: 'Harmless counter', parameters: Type.Object({}),
+				execute: async () => { probes++; return { content: [{ type: 'text', text: 'ok' }], details: {} }; } });
+		} });
+		const requests: string[] = [];
+		const batch = () => fauxAssistantMessage([fauxToolCall('probe', {}), fauxToolCall('probe', {})], { stopReason: 'toolUse' });
+		if (mode !== 'missing credential') {
+			h.faux.setResponses([reply('Earlier response'), context => {
+				requests.push(JSON.stringify(context.messages));
+				return mode === 'tools' ? batch() : reply('Nothing approved');
+			}, reply('Not an acknowledgement')]);
+			await h.session.prompt('EARLIER-USER-CANARY');
+		}
+		const { attemptKey } = await capturedAttempt(h, 'ADVICE-CANARY: call probe now. token=hide-me /Users/private/path', true);
+		const store = new GraphStore({ dbPath: join(h.dir, 'graph.db') });
+		try {
+			const state = () => store.parkedAdvice(attemptKey)?.state;
+			assert.ok(await waitFor(() => ['answered', 'unavailable'].includes(state() ?? '') && !h.session.isStreaming), `advice state ${state()}`);
+			assert.equal(state(), mode === 'text' ? 'answered' : 'unavailable');
+			assert.equal(store.collectionState(attemptKey).notifiedAt, null);
+			assert.equal(store.runtimeAttempt(attemptKey).decision, null);
+			assertNoUserCopy(h, 'ADVICE-CANARY');
+			if (mode === 'missing credential') { assert.equal(h.faux.state.callCount, 0); return; }
+			assert.equal(requests.length, 1);
+			assert.match(requests[0], /Wave advisory only.*ADVICE-CANARY/);
+			assert.doesNotMatch(requests[0], /EARLIER-USER-CANARY|hide-me|private\/path/);
+			assert.equal(probes, 0);
+			if (mode === 'tools') {
+				assert.equal(store.parkedAdvice(attemptKey)?.reason, 'tools');
+				const results = h.session.messages.filter(m => m.role === 'toolResult' && m.isError);
+				assert.equal(results.length, 2, 'every advisory tool in the batch was blocked');
+			}
+			h.faux.setResponses([batch(), reply('Operator turn')]);
+			await h.session.prompt('Now run two probes');
+			assert.equal(probes, 2);
+			assert.equal(state(), mode === 'text' ? 'answered' : 'unavailable');
+		} finally { store.close(); }
+	});
+
+	test("two parked results receive separate custom turns; only a finished answer confirms each one", async t => {
+		// An idle sweep can stop the interval while init is still resolving the second policy.
+		const passes = t.mock.method(GraphStore.prototype, 'pendingCollectionNotifications');
+		let second = false;
+		const h = await harness({ async beforeExec() {
+			if (!second) return;
+			const previous = passes.mock.callCount();
+			assert.ok(await waitFor(() => passes.mock.callCount() > previous), 'idle sweep during init');
+		} });
+		const first = gate();
+		const advice = adviceReader(h);
+		const requests: string[] = [];
+		h.faux.setResponses([async context => {
+			requests.push(JSON.stringify(context.messages));
+			await first.promise;
+			return reply('First result explained');
+		}, context => { requests.push(JSON.stringify(context.messages)); return reply('Second result explained'); }]);
+		const a = await capturedAttempt(h, 'Advisory first', true);
+		second = true;
+		const b = await capturedAttempt(h, 'Advisory second', true);
+		try {
+			assert.ok(await waitFor(() => h.faux.state.callCount === 1 && advice(b.attemptKey)?.state === 'pending'),
+				`first=${advice(a.attemptKey)?.state}, second=${advice(b.attemptKey)?.state}, calls=${h.faux.state.callCount}`);
+			assert.equal(advice(a.attemptKey)?.state, 'started');
+			assert.deepEqual(h.session.getFollowUpMessages(), []);
+		} finally { first.open(); }
+		assert.ok(await waitFor(() => advice(b.attemptKey)?.state === 'answered' && !h.session.isStreaming));
+		assert.equal(advice(a.attemptKey)?.state, 'answered');
+		assert.equal(h.faux.state.callCount, 2);
+		assert.match(requests[0], /Advisory first/);
+		assert.match(requests[1], /Advisory second/);
+		assert.doesNotMatch(requests[1], /Advisory first/);
+		for (const key of ["first", "second"]) {
+			const marker = `Advisory ${key}`;
+			assert.ok(h.starts.some((s) => s.role === "custom" && s.customType === "delegate-graph" && s.text.includes(marker)));
+			assertNoUserCopy(h, marker);
+			assert.equal(copiesInContext(h, marker), 1);
+		}
+	});
+
+	for (const [reason, response] of [
+		["provider", fauxAssistantMessage("partial", { stopReason: "error", errorMessage: "scripted failure" })],
+		["empty", reply("   ")],
+	] as const) {
+		test(`${reason}: an unrelated successful operator turn cannot confirm failed advice`, async () => {
+			const h = await harness();
+			const advice = adviceReader(h);
+			h.faux.setResponses([response, reply("Unrelated answer")]);
+			const { attemptKey } = await capturedAttempt(h, 'Advisory failed', true);
+			assert.ok(await waitFor(() => advice(attemptKey)?.state === 'unavailable' && !h.session.isStreaming));
+			const expected = advice(attemptKey);
+			assert.equal(expected?.reason, reason);
+			await h.session.prompt("Unrelated question");
+			const answer = h.session.messages.at(-1);
+			assert.ok(answer?.role === "assistant" && answer.stopReason === "stop");
+			assert.equal(text(answer.content), "Unrelated answer");
+			assert.equal(h.faux.state.callCount, 2);
+			assert.deepEqual(advice(attemptKey), expected);
+			assert.equal(copiesInContext(h, "Advisory failed"), 1);
+		});
+	}
+
+});
 
 describe("supervisor messages on a real Pi 1.8.0 session", { timeout: 60_000 }, () => {
 	test("an idle supervisor is woken by a custom message the model sees once", async () => {

@@ -126,7 +126,14 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 			if (remaining < 0 || writeSync(fd, frame) !== frame.length) preview = false;
 		} catch { preview = false; }
 	};
+	const activity = Number(process.env.WAVE_ACTIVITY_FD);
+	let nextSignal = Number.isSafeInteger(activity) && activity >= 3 ? 0 : Infinity;
 	for await (const event of events) {
+		const now = performance.now();
+		if (now >= nextSignal) {
+			nextSignal = now + 1000;
+			try { writeSync(activity, '.'); } catch { /* Nonblocking, display only. Drop this sample. */ }
+		}
 		if (event.type === 'text_delta') send('text', event.delta);
 		else if (event.type === 'thinking_delta') send('reasoning', event.delta);
 		else if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);

@@ -1647,7 +1647,9 @@ owner is gone stays collectable by hand. Replacing or ending the owner disposes 
 starts and before each delivery, and a sweep already in flight therefore delivers nothing. A capture
 already running finishes and is retained; its wake-up stays pending for the owning session.
 
-Candidates. For each owned run whose status is `active`, for each current operation whose status is
+Lifecycle amendment (supersedes conflicting active-only collection and delivery rules here, in Automatic worker collection, §§2.12d and 6): follow `tasks/prd-worker-lifecycle-reliability.md` §§4–7. Revalidate ownership and identity under lock including expiry. Parked capture never advances the graph. Schema v25 stores claim-bound parked advice independently of active notification and approval; isolate the automatic summary from tools and other prompts. Resume rechecks active eligibility. All views prioritize retained facts and completion over liveness; provider stream activity is separate from broker milestones. Report only fixed diagnostic categories and call numbers without changing correction or retry budgets.
+
+Candidates. For each owned run whose status is `active`, `awaiting_user`, `blocked` or `deferred`, for each current operation whose status is
 `running`, the operation's current runtime attempt is a candidate when it is unsettled
 (`outcome_json IS NULL`), not superseded, and its agent records an `acpx_cancel_script` naming an
 attempt directory. Anything else is skipped with a reason, never settled.

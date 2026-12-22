@@ -68,7 +68,15 @@ export const DEFAULT_DB_PATH = join(DEFAULT_GRAPH_HOME, "delegate-graph.db");
  * and `migrate()` refuses a build whose migrations stop short of it, so forgetting to bump it is a
  * loud failure instead of a store that silently reports an older version.
  */
-export const CURRENT_SCHEMA_VERSION = 24;
+export const CURRENT_SCHEMA_VERSION = 25;
+
+type AdviceReason = "interrupted" | "mixed" | "provider" | "tools" | "empty" | "dropped";
+type AdviceEvent = "started" | "answered" | "unavailable" | "release";
+interface ParkedAdvice {
+	state: "pending" | "claimed" | "started" | "answered" | "unavailable";
+	claimId: string | null;
+	reason: AdviceReason | null;
+}
 
 export interface StoreOptions {
 	dbPath?: string;
@@ -546,6 +554,7 @@ export class GraphStore {
 		this.migrateToV22();
 		this.migrateToV23();
 		this.migrateToV24();
+		this.migrateToV25();
 		if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) {
 			throw new Error(`store migrated to schema v${this.schemaVersion()}, but this build expects v${CURRENT_SCHEMA_VERSION}`);
 		}
@@ -1152,6 +1161,25 @@ export class GraphStore {
 					published_at TEXT NOT NULL
 				);
 				INSERT OR REPLACE INTO schema_version(version) VALUES (24);`);
+		});
+	}
+
+	private migrateToV25(): void {
+		if (this.schemaVersion() >= 25) return;
+		this.transaction(() => {
+			if (this.schemaVersion() >= 25) return;
+			this.db.exec(`
+				CREATE TABLE IF NOT EXISTS parked_advice (
+					attempt_key TEXT PRIMARY KEY NOT NULL REFERENCES runtime_attempts(attempt_key) ON DELETE CASCADE,
+					state TEXT NOT NULL CHECK(state IN ('pending','claimed','started','answered','unavailable')),
+					claim_id TEXT, holder_pid INTEGER, started_at TEXT, answered_at TEXT,
+					reason_code TEXT CHECK(reason_code IN ('interrupted','mixed','provider','tools','empty','dropped')),
+					updated_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS parked_capture_notices (
+					attempt_key TEXT PRIMARY KEY NOT NULL REFERENCES runtime_attempts(attempt_key) ON DELETE CASCADE
+				);
+				INSERT OR REPLACE INTO schema_version(version) VALUES (25);`);
 		});
 	}
 
@@ -2032,6 +2060,85 @@ export class GraphStore {
 		).all(...runIds).map((row) => ({ runId: row.run_id, operationId: row.operation_id, attemptKey: row.attempt_key, agentName: row.agent_name }));
 	}
 
+	/** Read under the same write lock as the notification or claim. Failure can leave the operation failed. */
+	private parkedTarget(key: string) {
+		return this.db.query<{ owner: string | null; settled: number }, [string]>(`
+			SELECT r.supervisor_session_id AS owner, a.outcome_json IS NOT NULL AS settled
+			FROM runtime_attempts a JOIN runs r ON r.id=a.run_id
+			JOIN operations o ON o.id=a.operation_id AND o.run_id=r.id AND o.agent_id=a.agent_id
+			JOIN state s ON s.run_id=r.id AND s.current_node=o.node AND s.round=o.round AND s.fix_iteration=o.fix_iteration
+			JOIN agents g ON g.id=a.agent_id AND g.run_id=r.id AND g.acpx_attempt_key=a.attempt_key
+			WHERE a.attempt_key=? AND a.superseded_at IS NULL AND a.collection_notified_at IS NULL
+			AND r.status IN ('awaiting_user','blocked','deferred')
+			AND (o.status='running' OR (o.status='failed' AND json_extract(a.outcome_json,'$.kind')='failed'))
+			AND (a.outcome_json IS NOT NULL OR a.collection_failed_at IS NOT NULL)
+			AND NOT EXISTS (SELECT 1 FROM runtime_decisions WHERE attempt_key=a.attempt_key)
+		`).get(key);
+	}
+
+	markParkedCaptureNotice(key: string): boolean {
+		return this.transaction(() => {
+			if (this.parkedTarget(key)?.settled !== 0) return false;
+			return !!this.db.query(`INSERT INTO parked_capture_notices(attempt_key) VALUES (?)
+				ON CONFLICT DO NOTHING RETURNING attempt_key`).get(key);
+		});
+	}
+
+	parkedAdvice(key: string): ParkedAdvice | null {
+		const row = this.db.query<ParkedAdvice, [string]>(`SELECT state, claim_id AS claimId, reason_code AS reason
+			FROM parked_advice WHERE attempt_key=?`).get(key);
+		return row ? { ...row } : null;
+	}
+
+	/** Only creation warrants a local notice. Recovery of a dead sender never creates another notice. */
+	ensureParkedAdvice(key: string, session: string | null): boolean {
+		return this.transaction(() => {
+			const target = this.parkedTarget(key);
+			if (!target?.settled || target.owner !== session) return false;
+			const inserted = this.db.query(`INSERT INTO parked_advice(attempt_key,state,updated_at) VALUES (?,'pending',?)
+				ON CONFLICT DO NOTHING RETURNING attempt_key`).get(key, this.iso());
+			if (inserted) return true;
+			const holder = this.db.query<{ holder_pid: number; claim_id: string; state: "claimed" | "started" }, [string]>(`
+				SELECT holder_pid,claim_id,state FROM parked_advice WHERE attempt_key=? AND state IN ('claimed','started')
+				AND holder_pid>0 AND claim_id IS NOT NULL`).get(key);
+			if (!holder) return false;
+			try { process.kill(holder.holder_pid, 0); } catch (error) {
+				if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) return false;
+				if (holder.state === "claimed") this.recordAdviceEvent(key, holder.claim_id, "release");
+				else this.recordAdviceEvent(key, holder.claim_id, "unavailable", "interrupted");
+			}
+			return false;
+		});
+	}
+
+	claimParkedAdvice(key: string, session: string | null, claimId: string): boolean {
+		return this.transaction(() => {
+			const target = this.parkedTarget(key);
+			if (!claimId.trim() || !target?.settled || target.owner !== session) return false;
+			return !!this.db.query(`UPDATE parked_advice SET state='claimed',claim_id=?,holder_pid=?,updated_at=?
+				WHERE attempt_key=? AND state='pending' RETURNING attempt_key`).get(claimId, process.pid, this.iso(), key);
+		});
+	}
+
+	recordAdviceEvent(key: string, claimId: string, event: AdviceEvent, reason?: AdviceReason): boolean {
+		const now = this.iso();
+		const match = "WHERE attempt_key=? AND claim_id=?";
+		switch (event) {
+			case "started":
+				return !!this.db.query(`UPDATE parked_advice SET state='started',started_at=?,updated_at=?
+					${match} AND state='claimed' RETURNING attempt_key`).get(now, now, key, claimId);
+			case "answered":
+				return !!this.db.query(`UPDATE parked_advice SET state='answered',answered_at=?,updated_at=?,holder_pid=NULL
+					${match} AND state='started' RETURNING attempt_key`).get(now, now, key, claimId);
+			case "release":
+				return !!this.db.query(`UPDATE parked_advice SET state='pending',claim_id=NULL,holder_pid=NULL,updated_at=?
+					${match} AND state='claimed' RETURNING attempt_key`).get(now, key, claimId);
+			case "unavailable":
+				return !!this.db.query(`UPDATE parked_advice SET state='unavailable',reason_code=?,updated_at=?,holder_pid=NULL
+					${match} AND state IN ('claimed','started') RETURNING attempt_key`).get(reason ?? "interrupted", now, key, claimId);
+		}
+	}
+
 	private runtimeDecision(attemptKey: string): RuntimeDecision | null {
 		const row = this.db.query<RuntimeDecisionRow, [string]>("SELECT * FROM runtime_decisions WHERE attempt_key=?").get(attemptKey);
 		if (!row) return null;
@@ -2145,7 +2252,10 @@ export class GraphStore {
 				return current;
 			}
 			const candidateId = candidate ? runtimeDigest({ attemptKey: input.attemptKey, candidate }) : null;
-			this.db.query("UPDATE runtime_attempts SET outcome_json=?,candidate_json=?,candidate_id=?,observation_json=?,finished_at=? WHERE attempt_key=? AND outcome_json IS NULL")
+			// A notice for an exhausted capture did not deliver this newly recovered outcome.
+			this.db.query(`UPDATE runtime_attempts SET outcome_json=?,candidate_json=?,candidate_id=?,observation_json=?,finished_at=?,
+				collection_notified_at=CASE WHEN collection_failed_at IS NULL THEN collection_notified_at END
+				WHERE attempt_key=? AND outcome_json IS NULL`)
 				.run(canonical(outcome), candidate ? canonical(candidate) : null, candidateId, observation ? canonical(observation) : null, this.iso(), input.attemptKey);
 			if (outcome.kind === "failed" && !candidate && !current.supersededAt) {
 				// last_error belongs to the previous retry's classifier; the current cause lives on the attempt.

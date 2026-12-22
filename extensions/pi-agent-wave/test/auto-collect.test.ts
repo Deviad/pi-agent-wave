@@ -11,6 +11,7 @@ import { spawn } from "node:child_process";
 import { captureMessage, collectionInFlight, failureMessage, sweepAutoCollection, WAKE_ANSWER_BYTES, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits, type SweepDependencies } from "../lib/auto-collect.ts";
 import { collectionLockHolder, collectionLockPath, tryCollectionLock, waitForCollectionLock } from "../lib/collection-lock.ts";
 import { CURRENT_SCHEMA_VERSION } from "../store.ts";
+import { currentMessage } from '../lib/parked-delivery.ts';
 import type { SupervisorMessageDetails } from "../lib/supervisor-messages.ts";
 
 const dirs: string[] = [];
@@ -101,6 +102,59 @@ function deps(fixture: Fixture, overrides: Partial<SweepDependencies> = {}): Swe
 }
 
 describe("automatic worker collection", () => {
+	test('active backoff is not parked backoff; manual delivery invalidates queued briefs', async () => {
+		const f = fixture({ writeResult: true });
+		const queued: SupervisorMessageDetails[] = [];
+		const parked: string[] = [];
+		const d = deps(f, { deliver: message => { queued.push(message.details); return 'not-acknowledged'; },
+			parked: target => parked.push(target.attemptKey) });
+		await sweepAutoCollection(d);
+		const current = () => currentMessage(f.store, queued[0], () => true);
+		assert.ok(current());
+		const db = new Database(f.store.dbPath);
+		try {
+			db.exec("UPDATE runs SET status='blocked'");
+			await sweepAutoCollection(d);
+			assert.deepEqual(parked, [f.attemptKey]);
+			assert.equal(current(), false);
+			db.exec("UPDATE runs SET status='active'");
+			f.store.markCollectionNotified(f.attemptKey);
+			assert.equal(current(), false);
+		} finally { db.close(); }
+	});
+
+	test('a retained failure supersedes an exhausted capture notice and only sends a safe diagnosis', async () => {
+		const f = fixture({ writeResult: true });
+		const queued: SupervisorMessageDetails[] = [];
+		const d = deps(f, { maxAttempts: 0, deliver: message => { queued.push(message.details); return 'queued'; } });
+		await sweepAutoCollection(d);
+		assert.ok(currentMessage(f.store, queued[0], () => true));
+		f.store.settleRuntimeAttempt({ attemptKey: f.attemptKey, outcome: { kind: 'failed', exitCode: 1, error: 'password=secret-canary' } });
+		await sweepAutoCollection(d);
+		assert.equal(currentMessage(f.store, queued[0], () => true), false);
+		assert.ok(currentMessage(f.store, queued[1], () => true));
+		const identity = { runId: f.runId, operationId: f.operationId, attemptKey: f.attemptKey };
+		f.store.retainRunEvidence(f.runId, `failure-${f.operationId}.json`, JSON.stringify({ ...identity, vmFailure: 'provider.stream' }));
+		const retry = deps(f);
+		await sweepAutoCollection(retry);
+		assert.match(retry.delivered[0], /provider stream failed/);
+		assert.doesNotMatch(retry.delivered[0], /secret-canary/);
+	});
+	for (const status of ["awaiting_user", "blocked", "deferred"]) {
+		test(`capture and expiry while ${status} never consume active delivery`, async () => {
+			for (const expired of [false, true]) {
+				const f = fixture({ writeResult: true });
+				const db = new Database(join(f.root, "graph.db"));
+				try { db.query("UPDATE runs SET status=? WHERE id=?").run(status, f.runId); } finally { db.close(); }
+				const d = deps(f, { maxAttempts: expired ? 0 : 1, replaceFailed: async () => assert.fail("parked replacement") });
+				const result = await sweepAutoCollection(d);
+				assert.deepEqual(expired ? result.failed : result.collected, [f.attemptKey]);
+				assert.equal(f.store.getRun(f.runId).status, status);
+				assert.equal(f.store.collectionState(f.attemptKey).notifiedAt, null);
+				assert.deepEqual(d.delivered, []);
+			}
+		});
+	}
 	test("a finished worker is captured and its outcome delivered into the owning session, once", async () => {
 		const fixtureWithResult = fixture({ writeResult: true });
 		const dependencies = deps(fixtureWithResult);
@@ -229,6 +283,31 @@ describe("automatic worker collection", () => {
 		assert.deepEqual(cancelledReport.skipped.map((entry) => entry.reason), ["run-cancelled-before-delivery"]);
 		assert.notEqual(cancelled.store.collectionState(cancelled.attemptKey).notifiedAt, null);
 	});
+
+	for (const change of ['terminal', 'cancelled', 'replaced']) {
+		test(`${change} between observation and lock prevents capture, advice and budget spend`, async t => {
+			const f = fixture({ writeResult: true });
+			const db = new Database(f.store.dbPath);
+			t.after(() => db.close());
+			db.exec("UPDATE runs SET status='blocked'");
+			const observe = f.store.observeCollectionCandidate.bind(f.store);
+			t.mock.method(f.store, 'observeCollectionCandidate', (key: string) => {
+				const seen = observe(key);
+				if (change === 'replaced') db.exec("UPDATE agents SET acpx_attempt_key='replacement'");
+				else db.query('UPDATE runs SET status=?').run(change);
+				return seen;
+			});
+			const d = deps(f, { parked: () => assert.fail('obsolete advice'), replaceFailed: async () => assert.fail('replacement') });
+			await sweepAutoCollection(d);
+			const state = f.store.collectionState(f.attemptKey);
+			assert.ok(state.firstSeenAt);
+			assert.equal(state.attempts, 0);
+			assert.equal(state.failedAt, null);
+			assert.equal(f.store.runtimeAttempt(f.attemptKey).outcome, null);
+			assert.deepEqual(d.collected, []);
+			assert.deepEqual(d.delivered, []);
+		});
+	}
 
 	test("a Herdr worker is collected by the same sweep: presentation is not a precondition", async () => {
 		const herdr = fixture({ writeResult: true, transport: "herdr" });

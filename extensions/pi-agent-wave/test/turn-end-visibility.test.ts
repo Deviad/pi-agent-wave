@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { GraphStore } from "../store.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { attemptDetail, listRows, noteRegisteredAttempt, processLabel, resetAgentListForTests, type AgentListActions } from "../agent-list.ts";
+import * as list from "../agent-list.ts";
 import { resetLiveViewsForTests } from "../lib/live-stream.ts";
 import { setPaneReaderForTests } from "../lib/pane-read.ts";
 import { turnEndFor } from "../lib/turn-end.ts";
@@ -71,13 +72,14 @@ test("a worker whose turn ended reads as awaiting collect, while the operation i
 
 		// While the worker is genuinely running there is no result file, and nothing claims otherwise.
 		assert.equal(turnEndFor(join(worker.attemptDir, "cancel-acpx.sh")).ended, false);
-		assert.equal(attemptDetail(store, entry).processState, "running");
+		assert.match(attemptDetail(store, entry).processState, /^running$/i);
 
 		writeWorkerResult(worker.attemptDir, worker.attemptKey);
 		writeSupervisorStatus(worker.runDir, 0);
 
 		const detail = attemptDetail(store, entry);
-		assert.equal(detail.processState, "process exited 0, awaiting collect", "the detail view states the turn ended and collection is pending");
+		assert.match(detail.processState, /finished.*awaiting capture/i);
+		assert.doesNotMatch(detail.answerNote ?? "", /still running/);
 		assert.equal(store.getOperation(run.operationId).status, "running", "the operation is genuinely still running: nothing settled it");
 		assert.equal(store.runtimeAttempt(worker.attemptKey).processState, "running", "and the stored process state is untouched");
 		assert.equal(store.runtimeAttempt(worker.attemptKey).acceptance, "unavailable", "no candidate has been settled, so there is nothing to accept yet");
@@ -92,13 +94,55 @@ test("the agent list row says so too, and a worker with no supervisor record sti
 		const worker = registerWorker(store, dir, run);
 		const ctx = { mode: "tui", cwd: process.cwd(), ui: { getEditorText: () => "", notify: () => {}, setWidget: () => {}, onTerminalInput: () => () => {} } } as unknown as ExtensionContext;
 		noteRegisteredAttempt(store, ctx, { attemptKey: worker.attemptKey, runId: run.runId, operationId: run.operationId }, 2_000, {} as AgentListActions);
-		assert.equal(listRows(store)[0]!.state, "running");
+		assert.match(listRows(store)[0]!.state, /^running$/i);
 
 		// The Herdr transport publishes no status file; the result file alone is the signal.
 		writeWorkerResult(worker.attemptDir, worker.attemptKey);
 		assert.deepEqual(turnEndFor(join(worker.attemptDir, "cancel-acpx.sh")), { ended: true, exitCode: null });
-		assert.equal(listRows(store)[0]!.state, "process exited, awaiting collect");
-		assert.equal(listRows(store)[0]!.running, true, "it is still an uncollected worker, so cancel still reaches it");
+		const row = listRows(store)[0]!;
+		assert.match(row.state, /finished.*awaiting capture/i);
+		assert.equal(row.running, false);
+		assert.equal(row.refresh, true);
+		assert.deepEqual(list.visibleItems([row], false), [{ kind: "row", number: 1 }]);
+		assert.deepEqual(list.runningWorkerNames(store, run.runId), ["worker-1"]);
+	} finally { store.close(); }
+});
+
+test("restore keeps pending rows visible and refresh repaints after capture stops polling", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "turn-end-restore-")); dirs.push(dir);
+	const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+	try {
+		const run = newRun(store, "restore");
+		const worker = registerWorker(store, dir, run);
+		writeWorkerResult(worker.attemptDir, worker.attemptKey);
+		let widget = "";
+		const ctx = { mode: "tui", ui: { setWidget: (_key: string, lines?: string[]) => { widget = lines?.join("\n") ?? ""; }, onTerminalInput: () => () => {} } } as unknown as ExtensionContext;
+		list.restoreAgentList(store, [run.runId]);
+		assert.equal(list.agentListState().open, false);
+		assert.ok(list.reopenAgentList(store, ctx, 60_000, { cancelRun: async () => assert.fail() }));
+		assert.equal(list.agentListState().timerActive, true);
+		store.recordCollectionFailure(worker.attemptKey, "capture limit");
+		list.refreshAgentList();
+		assert.match(widget, /capture failed.*op=collect/i);
+		assert.equal(list.agentListState().timerActive, false);
+		const answer = store.retainRuntimeContent(Buffer.from("Finding: retained"));
+		store.settleRuntimeAttempt({ attemptKey: worker.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: "dg-session", requestId: null, sessionOrigin: "created", captureStatus: "complete", manifest: null } });
+		list.refreshAgentList();
+		assert.match(widget, /saved.*awaiting decision.*run=active.*blocker=.*summary=none/i);
+		assert.doesNotMatch(widget, /capture failed/i);
+		t.mock.method(store, "parkedAdvice", () => ({ state: "answered", claimId: "claim", reason: null }));
+		list.refreshAgentList();
+		assert.match(widget, /summary=answered/);
+		assert.equal(list.agentListState().timerActive, false);
+		resetAgentListForTests();
+		list.restoreAgentList(store, [run.runId, run.runId]);
+		assert.equal(list.agentListState().open, false);
+		const rows = listRows(store);
+		assert.deepEqual(list.visibleItems(rows, false), [{ kind: "row", number: 1 }]);
+		assert.equal(list.renderSettledSummary(rows), null);
+		assert.equal(rows[0]!.running, false);
+		assert.equal(rows[0]!.refresh, false);
+		assert.match(rows[0]!.state, /saved.*awaiting decision/i);
 	} finally { store.close(); }
 });
 
@@ -110,13 +154,13 @@ test("the turn-end read never waits and never throws, whatever it is pointed at"
 		const worker = registerWorker(store, dir, run);
 
 		// A hung worker: a FIFO where the result file goes. Opening it for read would block forever; the
-		// view must stat it, see it is not a regular file, and report the turn as still running.
+		// view must not claim either a finished turn or a live process from this invalid marker.
 		const fifo = join(worker.attemptDir, "worker-result.json");
 		const made = spawnSync("mkfifo", [fifo]);
 		assert.equal(made.status, 0, `the fixture needs a FIFO: ${made.stderr}`);
 		const started = Date.now();
 		assert.equal(turnEndFor(fifo.replace("worker-result.json", "cancel-acpx.sh")).ended, false, "a worker whose result is not a regular file has not finished its turn");
-		assert.equal(attemptDetail(store, { number: 1, attemptKey: worker.attemptKey, runId: run.runId, operationId: run.operationId }).processState, "running");
+		assert.equal(attemptDetail(store, { number: 1, attemptKey: worker.attemptKey, runId: run.runId, operationId: run.operationId }).processState, "Unknown");
 		assert.ok(Date.now() - started < 1_000, "the read returns immediately rather than blocking on the hung worker");
 
 		assert.equal(turnEndFor(null).ended, false);
@@ -135,6 +179,6 @@ test("a settled attempt's label comes from its recorded outcome, never from a le
 		store.settleRuntimeAttempt({ attemptKey: worker.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: "dg-session", requestId: null, sessionOrigin: "created", captureStatus: "complete", manifest: null } });
 		const attempt = store.runtimeAttempt(worker.attemptKey);
 		assert.equal(attempt.processState, "exited");
-		assert.equal(processLabel(attempt, join(worker.attemptDir, "cancel-acpx.sh")), "settled (exited 0)", "a settled attempt is described by what settlement recorded");
+		assert.equal(processLabel(attempt, join(worker.attemptDir, "cancel-acpx.sh")), "Saved — awaiting decision", "a settled attempt is described by what settlement recorded");
 	} finally { store.close(); }
 });

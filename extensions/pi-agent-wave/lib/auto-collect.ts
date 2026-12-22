@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AgentRow, GraphStore } from "../store.ts";
-import type { CollectionNotificationTarget } from "../types.ts";
+import type { CollectionNotificationTarget, RunStatus } from "../types.ts";
 import type { RuntimeAttempt } from "./runtime-results.ts";
 import { readProcessTable, workerLiveness, type Liveness } from "./liveness.ts";
 import { tryCollectionLock } from "./collection-lock.ts";
+import { failureDiagnostic } from './failure-diagnostic.ts';
 import type { SubmissionResult, SupervisorMessage, SupervisorMessageDetails } from "./supervisor-messages.ts";
 
 /**
@@ -51,7 +52,31 @@ export function collectDeadlineMs(env: NodeJS.ProcessEnv = process.env): number 
 	return Math.trunc(configured);
 }
 
-/** What the sweep learned about one registered attempt before deciding whether to collect it. */
+/** Observation outlives permission to advance a parked run. */
+export function mayObserve(status: RunStatus): boolean {
+	return ({ active: true, blocked: true, deferred: true, awaiting_user: true, terminal: false, cancelled: false } satisfies Record<RunStatus, boolean>)[status];
+}
+
+export function needsSweep(store: GraphStore, runId: string): boolean {
+	const status = store.getRun(runId).status;
+	if (status === "active") return true;
+	return mayObserve(status) && store.operations(runId, true).some(op => {
+		if (op.status !== "running") return false;
+		const a = store.runtimeAttemptByOperation(op.id);
+		return !!a && !a.outcome && !a.supersededAt && !store.collectionState(a.attemptKey).failedAt &&
+			store.agents(runId).some(agent => agent.id === a.agentId && agent.acpx_attempt_key === a.attemptKey && attemptDirectoryOf(agent));
+	});
+}
+
+function currentCapture(deps: SweepDependencies, c: CollectionCandidate): boolean {
+	const { store } = deps;
+	if (deps.active?.() === false || !deps.runIds().includes(c.runId) || !mayObserve(store.getRun(c.runId).status)) return false;
+	const a = store.runtimeAttemptByOperation(c.operationId);
+	return !!a && a.attemptKey === c.attemptKey && !a.outcome && !a.supersededAt && a.agentId === c.agentId &&
+		!store.collectionState(c.attemptKey).failedAt && store.operations(c.runId, true).some(op => op.id === c.operationId && op.status === "running" && op.agent_id === c.agentId) &&
+		store.agents(c.runId).some(agent => agent.id === c.agentId && agent.acpx_attempt_key === c.attemptKey && attemptDirectoryOf(agent) === c.attemptDirectory);
+}
+
 export interface CollectionCandidate {
 	readonly runId: string;
 	readonly operationId: string;
@@ -84,6 +109,7 @@ export interface SweepDependencies {
 	readonly collect: (candidate: CollectionCandidate, limits: CollectionLimits) => Promise<Record<string, unknown>>;
 	/** Only consume already published records. No launcher, dispatch or worker calls. */
 	readonly recoverPublished?: (candidate: CollectionCandidate) => boolean;
+	readonly parked?: (target: CollectionNotificationTarget) => void;
 	readonly replaceFailed?: (runId: string) => Promise<void>;
 	/**
 	 * False once this owner has been replaced (the session switched or ended). Checked before every capture
@@ -149,14 +175,16 @@ const deliveriesInFlight = new Set<string>();
 const deliveryRetry = new Map<string, { notBefore: number; pauseMs: number }>();
 
 /** A bounded prefix of the retained answer, cut on a character boundary, with what was left out stated. */
+export function answerPrefix(answer: string): string {
+	if (Buffer.byteLength(answer) <= WAKE_ANSWER_BYTES) return answer;
+	return Buffer.from(answer).subarray(0, WAKE_ANSWER_BYTES).toString("utf8").replace(/\uFFFD+$/, "");
+}
+
 function wakeAnswer(brief: Record<string, unknown>): string[] {
 	const answer = brief.answer;
 	if (typeof answer !== "string" || !answer) return [];
 	const total = typeof brief.answerBytes === "number" ? brief.answerBytes : Buffer.byteLength(answer);
-	let shown = answer;
-	if (Buffer.byteLength(shown) > WAKE_ANSWER_BYTES) {
-		shown = Buffer.from(shown).subarray(0, WAKE_ANSWER_BYTES).toString("utf8").replace(/\uFFFD+$/, "");
-	}
+	const shown = answerPrefix(answer);
 	const shownBytes = Buffer.byteLength(shown);
 	const truncated = shownBytes < total || brief.answerTruncated === true;
 	return [
@@ -198,7 +226,7 @@ export function failureMessage(runId: string, operationId: string, node: string,
 	].join("\n");
 }
 
-const CAPTURE_RECOVERY = "op=collect retries the capture by hand; if it fails again, op=retry replaces the attempt, and op=resolve retry applies once the run parks.";
+const FAILURE_RECOVERY = 'Inspect the retained failure. Only the existing policy and run state determine retry eligibility.';
 const GAVE_UP_RECOVERY = "the attempt is not settled and its run directory is kept. op=collect on this operation captures it by hand, without the automatic bound, and recovers a result that is still on disk; if that cannot capture it either, it settles the attempt failed and op=retry replaces it.";
 
 function elapsed(nowMs: number, firstSeenAt: string | null): number {
@@ -227,18 +255,16 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 
 	for (const runId of runIds) {
 		if (!active()) break;
-		let status: string;
+		let status: RunStatus;
 		try { status = deps.store.getRun(runId).status; } catch { continue; }
-		// A run that is parked, cancelled or terminal is never captured into, but its already-captured outcome
-		// still has to be marked so a later sweep cannot wake it.
 		owned.push(runId);
-		if (status !== "active") continue;
+		if (!mayObserve(status)) continue;
 		const agents = deps.store.agents(runId);
 		for (const operation of deps.store.operations(runId, true)) {
 			if (operation.status !== "running") continue;
 			const attempt = deps.store.runtimeAttemptByOperation(operation.id);
 			if (!attempt || attempt.outcome || attempt.supersededAt) continue;
-			const agent = agents.find((candidate) => candidate.id === operation.agent_id) ?? agents.find((candidate) => candidate.acpx_attempt_key === attempt.attemptKey);
+			const agent = agents.find(agent => agent.id === operation.agent_id && agent.id === attempt.agentId && agent.acpx_attempt_key === attempt.attemptKey);
 			if (!agent) continue;
 			const attemptDirectory = attemptDirectoryOf(agent);
 			if (!attemptDirectory) continue;
@@ -275,7 +301,7 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 	if (active()) {
 		if (deps.replaceFailed) for (const runId of owned) {
 			if (!active()) break;
-			await deps.replaceFailed(runId);
+			if (deps.runIds().includes(runId) && deps.store.getRun(runId).status === "active") await deps.replaceFailed(runId);
 		}
 		const deliveries: Promise<boolean>[] = [];
 		for (const target of deps.store.pendingCollectionNotifications(owned)) {
@@ -305,13 +331,15 @@ async function captureCandidate(deps: SweepDependencies, report: SweepReport, ca
 		report.skipped.push({ attemptKey, reason: "collection-locked-by-another-process" });
 		return;
 	}
-	const current = deps.store.runtimeAttempt(attemptKey);
-	if (current.outcome || current.supersededAt) {
-		unlock();
-		report.skipped.push({ attemptKey, reason: "settled-by-another-collector" });
-		return;
-	}
-	const counted = deps.store.countCollectionAttempt(attemptKey);
+	let counted;
+	try {
+		if (!currentCapture(deps, candidate)) return;
+		const state = deps.store.collectionState(attemptKey);
+		if (state.attempts >= bounds.maxAttempts || elapsed(bounds.clock(), state.firstSeenAt) >= bounds.deadlineMs) {
+			return expireLocked(deps, report, candidate, "collection deadline exceeded", bounds.clock());
+		}
+		counted = deps.store.countCollectionAttempt(attemptKey);
+	} finally { if (!counted) unlock(); }
 	const timeoutMs = Math.max(AUTO_COLLECT_MIN_TIMEOUT_MS, bounds.deadlineMs - elapsed(bounds.clock(), counted.firstSeenAt));
 	const stopGraceMs = deps.stopGraceMs ?? AUTO_COLLECT_STOP_GRACE_MS;
 	const controller = new AbortController();
@@ -338,7 +366,7 @@ async function captureCandidate(deps: SweepDependencies, report: SweepReport, ca
 		failCollection(deps, report, candidate, `collection timed out after ${timeoutMs} ms and its launcher had not stopped ${stopGraceMs} ms later; the attempt stays locked until it does`, bounds.clock());
 		return;
 	}
-	if (outcome.ok) {
+	if (outcome.ok || deps.store.runtimeAttempt(attemptKey).outcome) {
 		report.collected.push(attemptKey);
 		return;
 	}
@@ -352,25 +380,23 @@ async function captureCandidate(deps: SweepDependencies, report: SweepReport, ca
 }
 
 function finishExpired(deps: SweepDependencies, report: SweepReport, candidate: CollectionCandidate, reason: string, now: number): void {
-	const { attemptKey, runId, operationId } = candidate;
+	const { attemptKey } = candidate;
 	const unlock = tryCollectionLock(deps.store.dbPath, attemptKey);
 	if (!unlock) {
 		report.skipped.push({ attemptKey, reason: "collection-locked-by-another-process" });
 		return;
 	}
 	try {
-		if (deps.active?.() === false || !deps.runIds().includes(runId) || deps.store.getRun(runId).status !== "active") return;
-		const current = deps.store.runtimeAttemptByOperation(operationId);
-		if (!current || current.attemptKey !== attemptKey || current.outcome || current.supersededAt || deps.store.collectionState(attemptKey).failedAt) return;
-		try {
-			deps.recoverPublished?.(candidate);
-		} catch (error) {
-			reason += `; published settlement recovery refused: ${error instanceof Error ? error.message : String(error)}`;
-		}
-		// Disposal may throw after the durable settlement. Never issue a second, conflicting outcome.
-		if (deps.store.runtimeAttempt(attemptKey).outcome) report.collected.push(attemptKey);
-		else failCollection(deps, report, candidate, reason, now);
+		if (currentCapture(deps, candidate)) expireLocked(deps, report, candidate, reason, now);
 	} finally { unlock(); }
+}
+
+function expireLocked(deps: SweepDependencies, report: SweepReport, candidate: CollectionCandidate, reason: string, now: number): void {
+	try { deps.recoverPublished?.(candidate); } catch (error) {
+		reason += `; published settlement recovery refused: ${error instanceof Error ? error.message : String(error)}`;
+	}
+	if (deps.store.runtimeAttempt(candidate.attemptKey).outcome) report.collected.push(candidate.attemptKey);
+	else failCollection(deps, report, candidate, reason, now);
 }
 
 /**
@@ -419,11 +445,8 @@ async function deliverPending(deps: SweepDependencies, target: CollectionNotific
 	const store = deps.store;
 	const active = () => deps.active?.() ?? true;
 	// The owner was replaced while this sweep ran: the wake-up stays pending for the session that owns it.
-	if (!active()) return false;
+	if (!active() || !deps.runIds().includes(target.runId)) return false;
 	const attemptKey = target.attemptKey;
-	if (deliveriesInFlight.has(attemptKey)) return false;
-	const retry = deliveryRetry.get(attemptKey);
-	if (retry && clock() < retry.notBefore) return false;
 	let attempt: RuntimeAttempt;
 	try { attempt = store.runtimeAttempt(attemptKey); } catch { return false; }
 	if (attempt.supersededAt) {
@@ -431,17 +454,27 @@ async function deliverPending(deps: SweepDependencies, target: CollectionNotific
 		report.skipped.push({ attemptKey, reason: "superseded-before-delivery" });
 		return false;
 	}
-	let runStatus: string;
+	let runStatus: RunStatus;
 	try { runStatus = store.getRun(target.runId).status; } catch { return false; }
+	if (attempt.decision || store.runtimeAttemptByOperation(target.operationId)?.attemptKey !== attemptKey || !store.operations(target.runId, true).some(op => op.id === target.operationId && op.status !== "cancelled")) return false;
+	if (runStatus !== "active" && mayObserve(runStatus)) {
+		deps.parked?.(target);
+		return false;
+	}
 	if (runStatus !== "active") {
 		store.markCollectionNotified(attemptKey);
 		report.skipped.push({ attemptKey, reason: `run-${runStatus}-before-delivery` });
 		return false;
 	}
+	// An active wake in flight or backing off never suppresses independent parked advice.
+	const deliveryKey = attempt.outcome ? attemptKey : `capture-failure:${attemptKey}`;
+	if (deliveriesInFlight.has(deliveryKey)) return false;
+	const retry = deliveryRetry.get(deliveryKey);
+	if (retry && clock() < retry.notBefore) return false;
 	const operation = store.getOperation(target.operationId);
 	let content: string;
 	let details: SupervisorMessageDetails;
-	const identity = { deliveryKey: attemptKey, runId: target.runId, operationId: target.operationId, node: operation.node, attemptKey };
+	const identity = { deliveryKey, runId: target.runId, operationId: target.operationId, node: operation.node, attemptKey };
 	if (attempt.candidate) {
 		const brief = deps.brief(target.runId, target.operationId, attempt);
 		content = captureMessage(target.runId, target.operationId, attempt, brief);
@@ -449,28 +482,34 @@ async function deliverPending(deps: SweepDependencies, target: CollectionNotific
 		const answerBytes = typeof brief.answerBytes === "number" ? brief.answerBytes : typeof answer === "string" ? Buffer.byteLength(answer) : 0;
 		details = { kind: "worker-result", ...identity, candidateId: attempt.candidateId ?? null, candidateKind: attempt.candidate.kind ?? null, answerBytes };
 	} else if (attempt.outcome) {
-		content = failureMessage(target.runId, target.operationId, operation.node, attemptKey, attempt.outcome.kind === "failed" ? attempt.outcome.error : `worker ${attempt.processState} with no candidate`, CAPTURE_RECOVERY);
+		const diagnosis = failureDiagnostic(store.dbPath, attempt, attempt.outcome.kind === 'failed' ? attempt.outcome.error : '');
+		content = `[delegate-graph] worker failure retained: run ${target.runId}, operation ${target.operationId} (node ${operation.node}), attempt ${attemptKey}.\nreason: ${diagnosis}\nrecovery: ${FAILURE_RECOVERY}`;
 		details = { kind: "worker-result-failed", ...identity };
 	} else {
 		// Not settled: collection gave up and the attempt is still capturable by hand.
-		content = failureMessage(target.runId, target.operationId, operation.node, attemptKey, store.collectionState(attemptKey).failure ?? "automatic collection failed", GAVE_UP_RECOVERY);
+		content = failureMessage(target.runId, target.operationId, operation.node, attemptKey, 'capture incomplete; automatic collection failed', GAVE_UP_RECOVERY);
 		details = { kind: "worker-result-failed", ...identity };
 	}
 	// Recorded only once the model has answered the message, so a crash, a drop or a failed model call
-	// leaves it pending. An owner replaced meanwhile still gets its record: the message reached its session.
-	const confirm = () => { deliveryRetry.delete(attemptKey); store.markCollectionNotified(attemptKey); };
-	deliveriesInFlight.add(attemptKey);
+	// leaves it pending. A superseded owner or a change of purpose cannot acknowledge it.
+	const confirm = () => {
+		deliveryRetry.delete(deliveryKey);
+		const current = store.runtimeAttemptByOperation(target.operationId);
+		if (active() && deps.runIds().includes(target.runId) && store.getRun(target.runId).status === 'active' &&
+			current?.attemptKey === attemptKey && !current.supersededAt && !!current.outcome === !!attempt.outcome) store.markCollectionNotified(attemptKey);
+	};
+	deliveriesInFlight.add(deliveryKey);
 	let result: SubmissionResult;
 	try {
 		result = await deps.deliver({ content, details }, confirm);
 	} catch {
 		result = "not-acknowledged";
 	} finally {
-		deliveriesInFlight.delete(attemptKey);
+		deliveriesInFlight.delete(deliveryKey);
 	}
 	if (result === "not-acknowledged") {
 		const pauseMs = Math.min(WAKE_RETRY_CEILING_MS, retry ? retry.pauseMs * 2 : WAKE_RETRY_FLOOR_MS);
-		deliveryRetry.set(attemptKey, { notBefore: clock() + pauseMs, pauseMs });
+		deliveryRetry.set(deliveryKey, { notBefore: clock() + pauseMs, pauseMs });
 		report.skipped.push({ attemptKey, reason: "delivery-not-acknowledged" });
 		return false;
 	}

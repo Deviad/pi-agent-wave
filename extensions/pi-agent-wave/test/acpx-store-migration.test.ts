@@ -1,6 +1,8 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "../sqlite.ts";
@@ -24,6 +26,38 @@ function fixture(): { directory: string; dbPath: string; store: GraphStore } {
 	const dbPath = join(directory, "graph.db");
 	return { directory, dbPath, store: new GraphStore({ dbPath }) };
 }
+
+test("v24 advice migration rolls back atomically and concurrent reopens preserve historical results and decisions", async () => {
+	const { store, dbPath } = fixture();
+	const { runId } = store.initRun("historical", "build", "Plan");
+	const operation = store.next(runId).operations[0];
+	store.close();
+	const db = new Database(dbPath);
+	try {
+		db.exec(`DROP TABLE IF EXISTS parked_advice; DROP TABLE IF EXISTS parked_capture_notices;
+			DELETE FROM schema_version WHERE version>24;
+			CREATE TRIGGER interrupt_advice BEFORE INSERT ON schema_version WHEN NEW.version=25
+			BEGIN SELECT RAISE(ABORT,'interrupted advice migration'); END;`);
+		db.query(`INSERT INTO runtime_attempts(attempt_key,run_id,operation_id,identity_json,outcome_json,candidate_json,candidate_id,
+			started_at,finished_at,observation_json,collection_notified_at,collection_attempts,collection_first_seen_at)
+			VALUES ('old',?,?,'{}','{"kind":"exited","exitCode":0}','{}','candidate','start','finish','{"sessionId":"old"}','notified',2,'seen')`).run(runId, operation.id);
+		db.exec("INSERT INTO runtime_decisions(attempt_key,candidate_id,decision,reason,decided_at) VALUES ('old','candidate','rejected','historical','then')");
+		const snapshot = () => JSON.stringify([db.query("SELECT * FROM runtime_attempts").all(), db.query("SELECT * FROM runtime_decisions").all()]);
+		const before = snapshot();
+		assert.throws(() => new GraphStore({ dbPath }), /interrupted advice migration/);
+		assert.equal(db.query("SELECT name FROM sqlite_master WHERE name LIKE 'parked_%'").get(), undefined);
+		assert.equal(db.query("SELECT MAX(version) AS v FROM schema_version").get()?.v, 24);
+		db.exec("DROP TRIGGER interrupt_advice");
+		const script = `import { GraphStore } from '${new URL("../store.ts", import.meta.url).href}';
+			new GraphStore({dbPath: process.argv[1]}).close();`;
+		await Promise.all([1, 2].map(() => promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dbPath])));
+		new GraphStore({ dbPath }).close();
+		assert.equal(db.query("SELECT MAX(version) AS v FROM schema_version").get()?.v, 25);
+		assert.equal(db.query("SELECT * FROM parked_advice").get(), undefined);
+		assert.equal(snapshot(), before);
+		assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
+	} finally { db.close(); }
+});
 
 describe("GraphStore transport-aware provenance through schema v6", () => {
 	test("migrates idempotently and round-trips complete private provenance", () => {

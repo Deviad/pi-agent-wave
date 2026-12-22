@@ -18,6 +18,53 @@ import {
 	type SupervisorMessageKind,
 } from "../lib/supervisor-messages.ts";
 
+describe("parked summaries", () => {
+	test('withholds only advice in a mixed turn and discards stale actionable messages', () => {
+		const messenger = new SupervisorMessenger();
+		messenger.attach(session());
+		const advisory = wake('claim', 'parked-summary');
+		const item = started(advisory);
+		const user = { role: 'user' };
+		const results: string[] = [];
+		messenger.submitAdvice({ key: 'test', prepare: () => advisory, start: () => true, finish: event => results.push(event) });
+		messenger.messageStart(item);
+		assert.deepEqual(messenger.filterContext([item], () => true), [item]);
+		assert.deepEqual(messenger.filterContext([user, item], () => true), [user]);
+		assert.deepEqual(results, ['unavailable']);
+		assert.equal(messenger.blocksTools(), false);
+		assert.deepEqual(messenger.filterContext([item, started(wake('obsolete')), user], () => false), [user]);
+	});
+	for (const mode of ["text", "empty", "tools", "error", "mixed", "aborted"]) {
+		test(`isolated ${mode} response cannot confirm another purpose`, () => {
+			const messenger = new SupervisorMessenger();
+			const s = session(false);
+			messenger.attach(s);
+			const events: string[] = [];
+			const message = wake("summary-key", "parked-summary");
+			messenger.submitAdvice({ key: "a", prepare: () => message, start: () => true, finish: event => events.push(event) });
+			assert.equal(s.sent.length, 0);
+			s.idle = true;
+			messenger.agentSettled();
+			assert.equal(s.sent.length, 1);
+			messenger.messageStart({ role: "custom", customType: SUPERVISOR_MESSAGE_TYPE, details: message.details });
+			assert.equal(messenger.blocksTools(), true);
+			if (mode === "mixed") messenger.messageStart({ role: "user" });
+			messenger.messageEnd({ role: "assistant", stopReason: ["error", "aborted"].includes(mode) ? mode : "stop", content: [{ type: mode === "tools" ? "toolCall" : "text", text: mode === "empty" ? " " : "advice" }] });
+			if (mode === 'tools' || mode === 'error') {
+				assert.equal(messenger.blocksTools(), true, 'continuations remain isolated until settled');
+				const user = { role: 'user' };
+				const continuation = messenger.filterContext([user, { role: 'assistant' }, started(message), { role: 'assistant' }], () => false);
+				assert.ok(!continuation.includes(user));
+			}
+			messenger.agentSettled();
+			messenger.messageStart({ role: "user" });
+			assert.equal(messenger.blocksTools(), false);
+			messenger.messageEnd({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "other" }] });
+			assert.deepEqual(events, [mode === "text" ? "answered" : "unavailable"]);
+		});
+	}
+});
+
 const theme = { fg: (_color: string, text: string) => text } as const;
 const options = (expanded: boolean) => ({ expanded, keyHint: (_binding: string, description: string) => `ctrl+o ${description}` });
 

@@ -96,7 +96,9 @@ describe("read-time worker liveness", () => {
 			assert.equal(new RegExp(`${operationId} \\| thinker_plan \\| running`).test(status), false);
 			assert.match(status, /orphaned workers: 1; op=collect records the attempt failed/);
 			const watched = watchRun(store, runId).agents.find((row) => row.operationId === operationId);
-			assert.equal(watched?.processState, "orphaned (attempt-directory-missing)");
+			assert.equal(watched?.processState, "Worker missing — checking outcome");
+			assert.match(watched.detail ?? '', /attempt-directory-missing/);
+			assert.ok(status.includes(`process=${watched.processState}`));
 		} finally { store.close(); }
 	});
 });

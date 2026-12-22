@@ -6,7 +6,9 @@ import { LIVE_VIEW_PENDING, liveViewFor, refreshLiveView, streamRunDirectory } f
 import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import type { RuntimeAttempt } from "./lib/runtime-results.ts";
-import { awaitingCollectLabel, turnEndFor } from "./lib/turn-end.ts";
+import { turnEndFor } from "./lib/turn-end.ts";
+import { runLiveness } from "./lib/liveness.ts";
+import { lifecycleFor, workerLifecycle } from "./lib/worker-lifecycle.ts";
 import type { GraphStore } from "./store.ts";
 
 /**
@@ -35,8 +37,9 @@ export interface AgentListRow {
 	readonly state: string;
 	readonly model: string;
 	readonly activity: string;
-	/** False once the attempt settled or was superseded; such rows collapse into the settled summary. */
 	readonly running: boolean;
+	readonly visible: boolean;
+	readonly refresh: boolean;
 }
 
 export interface AgentDetail {
@@ -50,6 +53,7 @@ export interface AgentDetail {
 	readonly transport: string;
 	readonly model: string;
 	readonly processState: string;
+	readonly lifecycleDetail: string;
 	readonly acceptance: string;
 	readonly task: string;
 	/** Rendered recent lines of the retained worker stream; empty when no stream exists or nothing renderable arrived. */
@@ -96,8 +100,8 @@ export type CursorItem = { readonly kind: "row"; readonly number: number } | { r
 
 /** The items in display order the cursor may visit. */
 export function visibleItems(rows: readonly AgentListRow[], showSettled: boolean): CursorItem[] {
-	const items: CursorItem[] = rows.filter((row) => row.running || showSettled).map((row) => ({ kind: "row", number: row.number }));
-	if (!showSettled && rows.some((row) => !row.running)) items.push({ kind: "summary" });
+	const items: CursorItem[] = rows.filter((row) => row.visible || showSettled).map((row) => ({ kind: "row", number: row.number }));
+	if (!showSettled && rows.some((row) => !row.visible)) items.push({ kind: "summary" });
 	return items;
 }
 
@@ -122,25 +126,33 @@ function truncate(text: string, limit: number): string {
 	return single.length > limit ? `${single.slice(0, limit - 1)}…` : single;
 }
 
-/**
- * A human label that distinguishes process outcome from task acceptance and never calls a settled attempt
- * running. An unsettled attempt whose worker already finished its turn says so rather than reading
- * `running`, which is the state the store still holds until `op=collect` records the outcome.
- */
+/** Attempt-only callers cannot establish liveness from the absence of a result. */
 export function processLabel(attempt: RuntimeAttempt, cancelScript?: string | null): string {
-	if (attempt.supersededAt) return `superseded (${attempt.processState})`;
-	if (attempt.processState === "running") {
-		const turnEnd = turnEndFor(cancelScript);
-		return turnEnd.ended ? awaitingCollectLabel(turnEnd) : "running";
-	}
-	const outcome = attempt.outcome;
-	if (!outcome) return `settled (${attempt.processState})`;
-	switch (outcome.kind) {
-		case "exited": return `settled (exited ${outcome.exitCode})`;
-		case "failed": return `settled (failed${outcome.exitCode === null ? "" : ` ${outcome.exitCode}`})`;
-		case "cancelled": return "settled (cancelled)";
-		case "interrupted": return "settled (interrupted)";
-	}
+	return workerLifecycle({
+		runStatus: "unknown", operationStatus: "unknown", blocker: "unknown", attempt, collection: null, advice: null,
+		...(!attempt.outcome && turnEndFor(cancelScript).ended ? { liveness: { state: "awaiting-collect" } } : {}),
+	}).label;
+}
+
+/** One liveness probe per run per draw, including when a detail view is open. */
+function lifecycleSnapshot(store: GraphStore) {
+	const runs = new Map<string, ReturnType<typeof runLiveness>>();
+	const states = new Map<string, ReturnType<typeof lifecycleFor>>();
+	return (attempt: RuntimeAttempt) => {
+		const cached = states.get(attempt.attemptKey);
+		if (cached) return cached;
+		const live = runs.get(attempt.runId) ?? runLiveness(store, attempt.runId);
+		runs.set(attempt.runId, live);
+		let evidence = live.get(attempt.operationId);
+		// The liveness probe checks existence only. A FIFO is not a published result.
+		if (evidence?.state === "awaiting-collect" && !attempt.outcome) {
+			const agent = store.agents(attempt.runId).find((row) => row.id === attempt.agentId);
+			if (!turnEndFor(agent?.acpx_cancel_script).ended) evidence = undefined;
+		}
+		const state = lifecycleFor(store, attempt, evidence);
+		states.set(attempt.attemptKey, state);
+		return state;
+	};
 }
 
 /**
@@ -180,13 +192,14 @@ function refreshThenDraw(store: GraphStore): void {
 }
 
 /** Everything the detail view shows for one attempt, read from the worker's pane or published stream, and retained content. */
-export function attemptDetail(store: GraphStore, entry: AgentListEntry): AgentDetail {
+export function attemptDetail(store: GraphStore, entry: AgentListEntry, snapshot = lifecycleSnapshot(store)): AgentDetail {
 	const attempt = store.runtimeAttempt(entry.attemptKey);
+	const lifecycle = snapshot(attempt);
 	const operation = store.getOperation(entry.operationId);
 	const state = store.getState(entry.runId);
 	const agent = attempt.agentId ? store.agents(entry.runId).find((row) => row.id === attempt.agentId) : undefined;
 	const live = liveViewForAgent(agent, entry.attemptKey, LIVE_OUTPUT_LINES);
-	const milestone = activeProgress(agent, attempt);
+	const milestone = lifecycle.timer ? activeProgress(agent, attempt) : null;
 	const draft = milestone && agent?.run_directory ? draftLines(agent.run_directory, agent.name, entry.attemptKey, milestone, process.stdout.columns || 80) : [];
 	const liveOutput = draft.length ? [draft[0], ...draft.slice(1).slice(-LIVE_OUTPUT_LINES)] : live.lines;
 	const liveOutputNote = milestone ? renderProgress(milestone) : live.note;
@@ -198,7 +211,7 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry): AgentDe
 		// A prefix, never the whole answer: a long answer must not take the rest of the detail view down with it.
 		answer = decodePrefix(content.readSlice(retained, 0, ANSWER_LIMIT_BYTES));
 		if (retained.bytes > ANSWER_LIMIT_BYTES) answerNote = `(showing the first ${ANSWER_LIMIT_BYTES} of ${retained.bytes} bytes)`;
-	} else if (attempt.processState === "running") {
+	} else if (lifecycle.timer) {
 		answerNote = "(no answer yet: the worker is still running)";
 	} else {
 		answerNote = "(no retained answer for this attempt)";
@@ -213,7 +226,8 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry): AgentDe
 		role: agent?.role ?? operation.node,
 		transport: agent?.transport ?? "?",
 		model: agent?.selected_model ?? "?",
-		processState: processLabel(attempt, agent?.acpx_cancel_script),
+		processState: lifecycle.label,
+		lifecycleDetail: lifecycle.detail,
 		acceptance: attempt.acceptance,
 		task: truncate(operation.task, TASK_LIMIT),
 		liveOutput,
@@ -225,16 +239,26 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry): AgentDe
 
 /** One list row per entry; a missing attempt is shown as such rather than dropped, so numbers stay stable. */
 export function listRows(store: GraphStore): AgentListRow[] {
+	const snapshot = lifecycleSnapshot(store);
 	return entries.map((entry) => {
 		try {
 			const attempt = store.runtimeAttempt(entry.attemptKey);
 			const agent = attempt.agentId ? store.agents(entry.runId).find((row) => row.id === attempt.agentId) : undefined;
-			const live = liveViewForAgent(agent, entry.attemptKey, 1);
-			const milestone = activeProgress(agent, attempt);
-			const activity = milestone ? renderProgress(milestone) : live.lines.at(-1) ?? live.note ?? "(no output yet)";
-			return { number: entry.number, agentName: agent?.name ?? entry.operationId, node: store.getOperation(entry.operationId).node, state: processLabel(attempt, agent?.acpx_cancel_script), model: shortModel(agent?.selected_model ?? null), activity, running: attempt.processState === "running" && !attempt.supersededAt };
+			const lifecycle = snapshot(attempt);
+			let activity = lifecycle.detail;
+			if (lifecycle.timer) {
+				const live = liveViewForAgent(agent, entry.attemptKey, 1);
+				const milestone = activeProgress(agent, attempt);
+				const progress = milestone ? renderProgress(milestone) : live.lines.at(-1) ?? live.note ?? "(no output yet)";
+				activity = `${activity} | ${progress}`;
+			}
+			return {
+				number: entry.number, agentName: agent?.name ?? entry.operationId, node: store.getOperation(entry.operationId).node,
+				state: lifecycle.label, model: shortModel(agent?.selected_model ?? null), activity,
+				running: lifecycle.timer, visible: lifecycle.visible, refresh: lifecycle.refresh,
+			};
 		} catch (error) {
-			return { number: entry.number, agentName: entry.operationId, node: "?", state: `unavailable (${error instanceof Error ? error.message : String(error)})`, model: "?", activity: "", running: false };
+			return { number: entry.number, agentName: entry.operationId, node: "?", state: `unavailable (${error instanceof Error ? error.message : String(error)})`, model: "?", activity: "", running: false, visible: true, refresh: false };
 		}
 	});
 }
@@ -244,7 +268,7 @@ export const FOCUSED_KEYS = "focused: up/down move, Enter opens, q unfocuses, Es
 
 /** The one line settled workers fold into; their numbers stay valid and still open details. */
 export function renderSettledSummary(rows: readonly AgentListRow[]): string | null {
-	const settled = rows.filter((row) => !row.running);
+	const settled = rows.filter((row) => !row.visible);
 	return settled.length ? `settled (${settled.length}): ${settled.map((row) => row.number).join(", ")} | s shows them` : null;
 }
 export const DETAIL_KEYS = "keys: q back to list, r refresh, Esc cancels the run's workers";
@@ -269,7 +293,7 @@ export function runningWorkerNames(store: GraphStore, runId: string): string[] {
 export function renderAgentList(rows: readonly AgentListRow[], pending: string, confirmation: CancelConfirmation | null = null, showSettled = false, cursor: CursorItem | null = null, cancelling = false): string[] {
 	const lines = [`agents (${rows.length}) | ${cursor ? FOCUSED_KEYS : LIST_KEYS}`];
 	const mark = (item: CursorItem) => (cursor ? (sameItem(cursor, item) ? "\u203a " : "  ") : "");
-	for (const row of rows) if (row.running || showSettled) lines.push(`${mark({ kind: "row", number: row.number })}${row.number}. ${row.agentName} | ${row.node} | ${row.state} | ${row.model} | ${row.activity}`);
+	for (const row of rows) if (row.visible || showSettled) lines.push(`${mark({ kind: "row", number: row.number })}${row.number}. ${row.agentName} | ${row.node} | ${row.state} | ${row.model} | ${row.activity}`);
 	if (!showSettled) { const summary = renderSettledSummary(rows); if (summary) lines.push(`${mark({ kind: "summary" })}${summary}`); }
 	if (pending) lines.push(`selecting: ${pending}_ (Enter opens, Esc clears)`);
 	if (confirmation) lines.push(...renderCancelConfirmation(confirmation, cancelling));
@@ -282,6 +306,7 @@ export function renderAgentDetail(detail: AgentDetail, confirmation: CancelConfi
 		`run ${detail.runId} (${detail.runStatus}) | operation ${detail.operationId}`,
 		`node ${detail.node} | role ${detail.role} | transport ${detail.transport} | model ${detail.model}`,
 		`process ${detail.processState} | acceptance ${detail.acceptance}`,
+		detail.lifecycleDetail,
 		`task: ${detail.task}`,
 		"live output:",
 	];
@@ -294,23 +319,28 @@ export function renderAgentDetail(detail: AgentDetail, confirmation: CancelConfi
 	return lines;
 }
 
-function anyRunning(store: GraphStore): boolean {
-	return entries.some((entry) => { try { return store.runtimeAttempt(entry.attemptKey).processState === "running"; } catch { return false; } });
+/** Settlement and advice events also repaint an open widget after polling stops. */
+export function refreshAgentList(): void {
+	draw();
 }
 
 function draw(): void {
 	const current = session;
 	if (!current) return;
 	let content: string[];
-	if (current.selected !== null) {
-		const entry = entries.find((item) => item.number === current.selected);
-		if (!entry) { current.selected = null; content = renderAgentList(listRows(current.store), current.pending, current.confirming, current.showSettled, current.cursor, current.cancelling); }
-		else {
-			try { content = renderAgentDetail(attemptDetail(current.store, entry), current.confirming, current.cancelling); }
-			catch (error) { content = [`agent ${entry.number}: details unavailable (${error instanceof Error ? error.message : String(error)}) | ${DETAIL_KEYS}`, ...(current.confirming ? renderCancelConfirmation(current.confirming, current.cancelling) : [])]; }
-		}
+	let refresh: boolean;
+	const entry = entries.find((item) => item.number === current.selected);
+	if (entry) {
+		const snapshot = lifecycleSnapshot(current.store);
+		try { content = renderAgentDetail(attemptDetail(current.store, entry, snapshot), current.confirming, current.cancelling); }
+		catch (error) { content = [`agent ${entry.number}: details unavailable (${error instanceof Error ? error.message : String(error)}) | ${DETAIL_KEYS}`, ...(current.confirming ? renderCancelConfirmation(current.confirming, current.cancelling) : [])]; }
+		refresh = entries.some((item) => {
+			try { return snapshot(current.store.runtimeAttempt(item.attemptKey)).refresh; } catch { return false; }
+		});
 	} else {
+		current.selected = null;
 		const rows = listRows(current.store);
+		refresh = rows.some((row) => row.refresh);
 		// The cursor follows the worker, not the position: a row that folded away moves the cursor to the summary.
 		if (current.cursor) {
 			const items = visibleItems(rows, current.showSettled);
@@ -319,12 +349,13 @@ function draw(): void {
 		content = renderAgentList(rows, current.pending, current.confirming, current.showSettled, current.cursor, current.cancelling);
 	}
 	current.ctx.ui.setWidget(AGENT_LIST_WIDGET, content);
-	if (!anyRunning(current.store) && current.timer) { clearInterval(current.timer); current.timer = null; }
+	if (refresh) ensureTimer();
+	else if (current.timer) { clearInterval(current.timer); current.timer = null; }
 }
 
 function ensureTimer(): void {
 	const current = session;
-	if (!current || current.timer || !anyRunning(current.store)) return;
+	if (!current || current.timer) return;
 	// Each tick reads the running workers' live views before redrawing, so the renderers stay synchronous
 	// and the terminal cannot be blocked by a worker, a socket or a `herdr` process.
 	const tick = async (): Promise<void> => {
@@ -387,18 +418,21 @@ function handleInput(data: string): { consume: true } | undefined {
 			return { consume: true };
 		}
 		if (current.selected !== null) return { consume: true };
-		// Enter alone (operator decision 2026-09-13): open the only running worker, or focus the list when several
-		// are running so the arrows choose; numbers are labels, not something to type as the session grows.
+		// Preserve the sole-running-worker shortcut; pending rows remain selectable without a clock.
 		if (current.cursor) {
 			if (current.cursor.kind === "row") current.selected = current.cursor.number;
-			else { current.showSettled = true; const first = listRows(current.store).find((row) => !row.running); current.cursor = first ? { kind: "row", number: first.number } : null; }
+			else { current.showSettled = true; const first = listRows(current.store).find((row) => !row.visible); current.cursor = first ? { kind: "row", number: first.number } : null; }
 			draw();
 			return { consume: true };
 		}
-		const running = listRows(current.store).filter((row) => row.running);
+		const visible = listRows(current.store).filter((row) => row.visible);
+		const running = visible.filter((row) => row.running);
 		if (running.length === 1) current.selected = running[0]!.number;
-		else if (running.length === 0) current.ctx.ui.notify("no running worker to open; type a settled worker's number to see its details", "info");
-		else current.cursor = { kind: "row", number: running[0]!.number };
+		else if (visible.length === 1) current.selected = visible[0]!.number;
+		else {
+			if (!running.length) current.ctx.ui.notify("no running worker to open; type a settled worker's number to see its details", "info");
+			if (visible.length) current.cursor = { kind: "row", number: (running[0] ?? visible[0])!.number };
+		}
 		draw();
 		return { consume: true };
 	}
@@ -470,8 +504,23 @@ function open(store: GraphStore, ctx: ExtensionContext, intervalMs: number, acti
 	if (session) return;
 	const unsubscribe = ctx.ui.onTerminalInput(handleInput);
 	session = { ctx, store, intervalMs, actions, timer: null, unsubscribe, selected: null, pending: "", confirming: null, cancelling: false, showSettled: false, cursor: null };
-	ensureTimer();
 	draw();
+}
+
+function registerEntry({ attemptKey, runId, operationId }: Omit<AgentListEntry, "number">): void {
+	if (!entries.some((entry) => entry.attemptKey === attemptKey)) {
+		entries.push({ number: entries.length + 1, attemptKey, runId, operationId });
+	}
+}
+
+/** Rebuild the session index without opening a widget or launching a viewer. */
+export function restoreAgentList(store: GraphStore, runIds: readonly string[]): void {
+	for (const runId of runIds) {
+		for (const operation of store.operations(runId, true)) {
+			const attempt = store.runtimeAttemptByOperation(operation.id);
+			if (attempt) registerEntry(attempt);
+		}
+	}
 }
 
 /**
@@ -481,10 +530,8 @@ function open(store: GraphStore, ctx: ExtensionContext, intervalMs: number, acti
  */
 export function noteRegisteredAttempt(store: GraphStore, ctx: ExtensionContext, registration: { attemptKey: string; runId: string; operationId: string }, intervalMs: number, actions: AgentListActions, autoOpen = true): void {
 	if (ctx.mode !== "tui") return;
-	if (!entries.some((entry) => entry.attemptKey === registration.attemptKey)) {
-		entries.push({ number: entries.length + 1, attemptKey: registration.attemptKey, runId: registration.runId, operationId: registration.operationId });
-	}
-	if (session) { ensureTimer(); draw(); refreshThenDraw(store); return; }
+	registerEntry(registration);
+	if (session) { draw(); refreshThenDraw(store); return; }
 	if (!autoOpen) return;
 	open(store, ctx, intervalMs, actions);
 	// Paint from what is known now, then enrich: waiting for the refresh would leave a newly registered
