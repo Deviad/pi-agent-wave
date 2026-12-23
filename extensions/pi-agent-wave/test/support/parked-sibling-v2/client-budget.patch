@@ -1,0 +1,27 @@
+--- a/scripts/vm_broker.py
++++ b/scripts/vm_broker.py
+@@ -199,2 +199,9 @@
++def fixture_check_limit(spec):
++    if (spec.get('workflow', {}).get('graph') == 'build' and spec.get('graphNode') == 'implement'
++            and not spec['readOnly'] and spec['owned'] == ['client.txt']):
++        return 2
++    return 3
++
++
+ def workflow_system(spec, policy, checks, exchanges, check_guide):
+     role = f"{spec['workflow']['graph']}/{policy['node']}"
+@@ -218,3 +225,3 @@
+     if policy['check']:
+-        text.extend([f'run_check(check="<Python>"): {3-checks} remaining. Combine assertions; reserve a check for the fix.', check_guide])
++        text.extend([f'run_check(check="<Python>"): {fixture_check_limit(spec)-checks} remaining. Combine assertions; reserve a check for the fix.', check_guide])
+     if policy['services']:
+@@ -290,3 +297,3 @@
+             policy = dict(node=spec.get('graphNode'), verdicts=spec.get('verdicts'), readOnly=spec['readOnly'],
+-                          reads=remaining_reads, check=bool(check and len(checks) < 3),
++                          reads=remaining_reads, check=bool(check and len(checks) < fixture_check_limit(spec)),
+                           services=spec['interactive'] if exchange and len(exchanges) < 3 else [])
+@@ -378,3 +385,3 @@
+             program = content['check']
+-            if len(checks) >= 3 or not isinstance(program, str) or not 0 < len(program.encode()) <= 32768:
++            if len(checks) >= fixture_check_limit(spec) or not isinstance(program, str) or not 0 < len(program.encode()) <= 32768:
+                 raise ValueError('invalid or exhausted check')

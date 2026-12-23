@@ -447,6 +447,24 @@ Measure against the deterministic scenarios above, not historical success rates.
 
 Record the revision, scenario, failing baseline, passing assertions, terminal evidence, failures and named skips per story under repository-root `agent-output/worker-lifecycle-reliability/`. Only check criteria backed by evidence. Update the package README, root README and workflow guidance with the implemented behavior.
 
+### Paused-sibling regression v2 (test only)
+
+Keep the original rollout, its authorization markers and its incomplete result unchanged. The versioned [driver](../extensions/pi-agent-wave/test/support/parked-sibling-v2/run.py) tests the same pinned revision in a disposable projection. Report the parked lifecycle (capture, advice, viewer closure, no approval or advancement) separately from the client fixture. Neither can compensate for the other. An unavailable observation is not a pass.
+
+Require **exactly two** successful client checks. For each, compare the retained `programSha256` against the exact UTF-8 bytes `import slow_client` (no newline) and `outputSha256` against `stable` followed by one LF. Record only those digests and `status` per check, in order. Distinguish missing and extra records, nonzero exits, wrong programs and wrong output. Final execution is not a check; the expected staged bytes alone are insufficient. Keep the existing prerequisite and postimage checks. Any failed or incomplete gate means nonzero exit, even with a passing lifecycle.
+
+Run `python3 -IB extensions/pi-agent-wave/test/support/parked-sibling-v2/run.py rehearse` from the repository root with the prepared offline VM resources and a Herdr session. The scripted loopback rehearsal uses no paid provider. The original uncapped evidence remains under `agent-output/worker-lifecycle-reliability/rollout-v2/`; the current driver writes to the capped directory below. A live invocation requires separate explicit approval and a successful matching rehearsal; this change grants neither live access nor a rerun of the original.
+
+#### Capped client fixture (test only)
+
+The slow client keeps a sibling in flight when the prerequisite fails. It tests late capture, not the model’s ability to count calls. The uncapped live run recorded three identical successful samples and remains **INCOMPLETE**. Preserve its evidence, driver fingerprint and used authorization marker.
+
+For subsequent rehearsals and the separately approved paid run, apply a fixture-only patch to the **temporary archive** of the same pinned revision. For the writable build implementer owning exactly `client.txt`, advertise two checks, withdraw `run_check` after the second and refuse a third before guest execution. All other workers retain the normal budget. Never trim, deduplicate or synthesize the observations. Keep the existing identity, count, postimage and lifecycle verdicts. Do not patch the checkout or claim this is an unmodified-package run.
+
+Bind the patch to the rehearsal identity and identify the cap and broker digest in the evidence. Use `agent-output/worker-lifecycle-reliability/rollout-v2-capped/` with an independent, single-use live marker. Only `rehearse` earns that rehearsal receipt. `rehearse --extra-probe` is an offline refusal control: offer an extra request despite withdrawal, require its rejection and exactly two executed samples before accepting a corrected submission. Do not retry a paid invocation.
+
+**Measured result (2026-12-23):** the offline refusal control, normal rehearsal and single authorized live run passed with the client-only overlay on `296d0d65f8b07fe438ccfc6d1db0333ad7b9daa5`. The live client produced exactly two matching checks. Wave retained its late result once without applying it. The uncapped journeys worker repeated its failing prerequisite check three times despite the single-check instruction; the prerequisite gate tests failure and reporting, not call count. See `agent-output/worker-lifecycle-reliability/rollout-v2-capped/README.md` for evidence and scope. The authorization is spent.
+
 ## 9. Open questions
 
 None blocking. All parked states, automatic AI advice while paused and closing successful tabs on capture are operator decisions. The proposed separate advice record in §7.4 resolves the delivery ambiguity; its restart, migration and race tests are required before adoption.
