@@ -447,7 +447,11 @@ Prefix the task with `research`, `explore`, or `search`:
 thinker_split -> search (fan-out) -> thinker_synthesize -> terminal
 ```
 
-Searchers are read-only and may run in parallel; synthesis waits for their join.
+Searchers are read-only and may run in parallel. Specify the sources, freshness, inclusion criteria and fields for each question. Cite the revision and path for repository observations or the input key for frozen material. A home run has no repository revision. No public source access is implicit.
+
+Synthesis waits for all searches. It can read each accepted report with its question and slice ID even when the inline history omits that decision. Reconcile conflicting claims and name gaps in a qualified answer. Neither search nor synthesis needs integration, a verdict or a build audit.
+
+For both `search` and `source_search`, record what you know when accepting a report, for example `payload: {coverage: "partial", conflicts: ["The supplied catalogs disagree on price"]}`. Coverage can be `complete`, `partial` or `blocked`. Omit unknown observations; `conflicts: []` means no known disagreement. These fields are evidence, not verdicts or permissions.
 
 ### Operational search delegation
 
@@ -459,24 +463,28 @@ Use the `operations` graph when workers must run existing commands and write exp
   "story": "source-search",
   "graph": "operations",
   "task": "Run the supplied source commands",
+  "inputs": [{"name": "search.py", "path": "/absolute/path/search.py"}],
   "commands": [
     {
       "id": "source-a",
       "name": "Source A",
       "command": {
-        "executable": "node",
-        "args": ["/absolute/path/search.mjs", "--source", "source-a"],
+        "executable": "python3",
+        "args": ["search.py", "--source", "source-a"],
         "cwd": "/absolute/project/path"
       },
-      "ownedPaths": ["/absolute/project/path/runs/source-a"]
+      "ownedPaths": ["/absolute/project/path/runs/source-a"],
+      "checkpoint": "runs/source-a/checkpoint.json"
     }
   ]
 }
 ```
 
-The graph is `source_search (fan-out) -> thinker_synthesize -> audit`; it skips planning. Each source operation keeps its `command_json` and disjoint writable paths. An optional `checkpoint` names the file the source script writes, relative to `cwd`, and must lie under one of the command's owned paths; it is persisted with the command. The launcher receives `command_json` unchanged as `--command-json`; the worker prompt allows read-only instruction loading, then requires that exact argv as the first execution command.
+The graph is `source_search (fan-out) -> thinker_synthesize -> audit`; it skips planning. Set `cwd` to the worker's working directory. Supply the program by frozen input name, not a host path, or use `python3 -c` or `node -e` with the appropriate guest runtime. The declared program is the first execution command in the VM. The model then assesses excerpts of its output read-only. An optional `checkpoint` must be under an owned path and written by the program. Concurrent source workers cannot own the same path or SQLite database; merge shared data in a separate serialized stage.
 
-A settled `source_search` attempt is an **operational candidate**: the worker's answer, which ends with `VERDICT: DONE` or `VERDICT: BLOCKED`, plus the audited overlay changes under the owned paths (checkpoint, results, logs) staged as content. When a `checkpoint` was declared, the staged checkpoint file is parsed at settlement and its integer `jobsSaved` and string `status` are recorded as observed facts on the candidate and in the ledger; the process exit code is not observable by the supervisor and is not recorded. Artifacts reach the host through `integrate`, using the same journal as coding candidates with the Git checks switched off, so the working directory need not be a repository. `decide accepted` with `DONE` advances to synthesis; with `BLOCKED` the run parks `blocked`. Synthesis is accepted with `verdict: DONE`, which the supervisor supplies when the synthesis is complete (the thinker prompt does not demand a VERDICT line; the `collect` decision brief says so), and advances to the audit; any other verdict parks the run `blocked`. Every source result is ledgered automatically by operation ID in the derived run ledger, which covers every attempt, candidate, checkpoint and decision and is materialized to later workers as evidence. Concurrent source workers cannot own the same path or SQLite database; persist or merge shared data in a separate serialized stage.
+A **source candidate** contains the report ending in `VERDICT: DONE` or `VERDICT: BLOCKED` and the staged owned artifacts. Check the workspace-relative destinations and observed checkpoint, including `jobsSaved` and `status` when available. A missing source is not an empty result. A declared checkpoint must match the staged file before accepting `DONE`. For staged changes, call `integrate` before `decide` with the same candidate ID; placement uses the journal without requiring Git.
+
+Every source result is ledgered automatically by operation ID. The join waits for all sources; any accepted `BLOCKED` parks the run, regardless of arrival order. Only when all sources are `DONE` does synthesis reconcile the reports with checkpoints. The supervisor supplies `verdict: DONE` for a complete synthesis, never from a quoted verdict in the thinker's answer. The independent audit must return `PASS` to finish.
 
 ### Driving a run from an API
 

@@ -31,8 +31,12 @@ test('result guidance distinguishes writable candidates, evidence, and terminal 
 		assert.match(resultAction(node), /integrate the exact retained candidate first.*same candidateId/);
 	}
 	assert.match(resultAction('audit'), /audit:FAIL parks/);
+	for (const node of ['search', 'source_search'] as const) {
+		assert.match(resultAction(node), /payload.coverage.*payload.conflicts/);
+	}
 	for (const node of ['search', 'thinker_synthesize'] as const) {
 		assert.match(resultAction(node), /never infer success from exit status/);
+		assert.doesNotMatch(resultAction(node), /delivered verdict/);
 	}
 });
 
@@ -72,6 +76,11 @@ test('ordinary runs freeze v1, independent review stays excluded and routing sur
 		const run = reopened.getRun(runId);
 		const instructions = workflowInstructions(run, reopened.policy(runId));
 		assert.match(instructions, /wait for the join/);
+		assert.ok(instructions.includes(`Graph: ${run.graph_name}`));
+		if (run.graph_name === 'research') {
+			assert.match(instructions, /read-only.*freshness/);
+			assert.doesNotMatch(instructions, /op=integrate|\bDONE\b|\bPASS\b|delivered verdict/);
+		}
 		if (run.graph_name === 'operations') {
 			assert.match(instructions, /frozen source commands/);
 			assert.doesNotMatch(instructions, /payload.slices|worker count/);

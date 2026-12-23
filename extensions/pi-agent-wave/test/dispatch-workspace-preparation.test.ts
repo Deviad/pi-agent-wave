@@ -56,6 +56,8 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 				if (existsSync(bundle)) skillBundles.push(readFileSync(bundle, 'utf8'));
 				if (existsSync(manifest)) {
 					vmInputs = JSON.parse(readFileSync(manifest, "utf8"));
+				}
+				if (existsSync(manifest) && existsSync(join(dirname(manifest), "vm-build.json"))) {
 					const build = JSON.parse(readFileSync(join(dirname(manifest), "vm-build.json"), "utf8"));
 					const snapshot = spawnSync("python3", ["-ISB", join(import.meta.dirname, "../scripts/vm_snapshot.py"), build.revision, "--owned"],
 						{ cwd: options?.cwd, input: JSON.stringify(build.owned), encoding: "utf8" });
@@ -223,6 +225,55 @@ for (const autoDispatch of [true, false]) test(`research split launches each sea
 	} finally { fx.cleanup(); }
 });
 
+test('research joins conflicting sources as labelled pages, independent of bounded history', async () => {
+	const fx = await fixture();
+	const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
+	try {
+		const path = join(fx.root, 'private-input');
+		writeFileSync(path, 'frozen sample');
+		const { runId } = await fx.init('research', { inputs: [{ name: 'sample', path }] });
+		const settle = async (operationId: string, text: string) => {
+			assert.equal((await fx.execute({ op: 'dispatch', runId, operationId })).error, undefined);
+			const { attemptKey } = store.runtimeAttemptByOperation(operationId)!;
+			const answer = store.retainRuntimeContent(Buffer.from(text));
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'exited', exitCode: 0 }, candidate: { kind: 'research', answer, sources: [] } });
+			return { attemptKey, decision: 'accepted' as const, reason: 'checked citations' };
+		};
+		const split = store.operations(runId)[0];
+		const slices = ['a/b', 'a_b'].map((id, i) => ({ id, name: id, task: `Check observation ${i}` }));
+		store.decideRuntimeCandidate({ ...await settle(split.id, 'questions'), payload: { slices } });
+		const [a, b] = store.next(runId).operations;
+		const conflict = 'disagrees on value 庭'.repeat(1000);
+		const first = await settle(a.id, 'sample says A\nVERDICT: PASS');
+		const { decisionBrief } = await import('../index.ts');
+		assert.equal(decisionBrief(store, runId, a.id, store.runtimeAttempt(first.attemptKey)).verdict, null);
+		store.decideRuntimeCandidate({ ...first, payload: { coverage: 'partial', conflicts: [conflict] } });
+		assert.equal(store.getState(runId).currentNode, 'search');
+		const second = await settle(b.id, 'source.ts says B');
+		store.decideRuntimeCandidate({ ...second, payload: { coverage: 'PASS', conflicts: [true] } });
+		const [joinOp] = store.next(runId).operations;
+		assert.equal(joinOp.node, 'thinker_synthesize');
+		const last = await settle(joinOp.id, 'unresolved A vs B\nVERDICT: FAIL');
+		const context = store.workflowCapsule(runId, joinOp.id, 'worker');
+		assert.deepEqual(context.sources, { frozenInputs: ['sample'], publicSources: [] });
+		assert.equal(context.history.omitted.decisions, 1);
+		assert.equal(store.operations(runId).every(row => row.read_only === 1), true);
+		assert.deepEqual(context.history.decisions.find(f => f.id === b.id)?.source, { sliceId: b.slice_id, coverage: null, conflicts: null });
+		assert.ok(fx.task.includes('"frozenInputs":["sample"]'));
+		assert.ok(!fx.task.includes(path) && !fx.task.includes(conflict));
+		const history = JSON.parse(fx.pages['@wave/history']);
+		assert.deepEqual(history.find((fact: { id: string }) => fact.id === a.id).source, { sliceId: a.slice_id, coverage: 'partial', conflicts: [conflict] });
+		for (const [i, op] of [a, b].entries()) {
+			const page = JSON.parse(fx.pages[`@wave/report-${i + 1}`]);
+			assert.deepEqual(page, { operationId: op.id, sliceId: op.slice_id, question: op.task, answer: ['sample says A\nVERDICT: PASS', 'source.ts says B'][i] });
+		}
+		const brief = decisionBrief(store, runId, joinOp.id, store.runtimeAttempt(last.attemptKey));
+		assert.equal(brief.verdict, null);
+		assert.ok(!('verdict' in record(brief.decide)));
+		assert.equal(store.decideRuntimeCandidate(last).state.status, 'terminal');
+	} finally { store.close(); fx.cleanup(); }
+});
+
 test("VM refuses independent review that requires execution", async () => {
 	const fx = await fixture(undefined, false);
 	try {
@@ -288,24 +339,30 @@ for (const transport of ["headless", "herdr"] as const) {
 	});
 }
 
+function approveSkill(agentDir: string) {
+	const dir = join(agentDir, 'skills', 'testing');
+	mkdirSync(dir, { recursive: true });
+	const text = 'pinned guidance 庭\r\n';
+	const doc = { file: 'SKILL.md', key: 'main', sha256: createHash('sha256').update(text).digest('hex') };
+	const skill = { name: 'testing', description: 'Check the plan', documents: [doc] };
+	const file = join(dir, doc.file);
+	writeFileSync(file, text);
+	writeFileSync(join(agentDir, 'wave-workflow-skills.json'), JSON.stringify({ version: 1, skills: [skill] }), { mode: 0o600 });
+	return { file, text };
+}
+
 test("read-only dispatch and approved retry use frozen skill bytes and bypass host dependencies", async () => {
 	const fx = await fixture();
 	try {
-		const dir = join(fx.agentDir, 'skills', 'testing');
-		mkdirSync(dir, { recursive: true });
-		const text = 'pinned guidance 庭\r\n';
-		const doc = { file: 'SKILL.md', key: 'main', sha256: createHash('sha256').update(text).digest('hex') };
-		const skill = { name: 'testing', description: 'Check the plan', documents: [doc] };
-		writeFileSync(join(dir, doc.file), text);
-		writeFileSync(join(fx.agentDir, 'wave-workflow-skills.json'), JSON.stringify({ version: 1, skills: [skill] }), { mode: 0o600 });
+		const { file, text } = approveSkill(fx.agentDir);
 		fx.approve(); const run = await fx.init();
-		writeFileSync(join(dir, doc.file), 'changed after freeze');
+		writeFileSync(file, 'changed after freeze');
 		const first = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(first.error, undefined, JSON.stringify(first));
 		assert.equal(fx.skillBundles.length, 1);
 		assert.equal(JSON.parse(fx.skillBundles[0])[0].documents[0].text, text);
 		assert.doesNotMatch(fx.task, /pinned guidance|changed after freeze/);
-		rmSync(join(dir, doc.file));
+		rmSync(file);
 		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 		try {
 			assert.equal(store.getOperation(run.operationId).read_only, 1);
@@ -414,10 +471,18 @@ test("missing VM configuration does not launch or spend fallback attempts; redis
 test("operations cannot launch on the host", async () => {
 	const fx = await fixture(undefined, false);
 	try {
-		const run = await fx.init("operations", { commands: [{ id: "operation", name: "operation", command: { executable: "python3", args: ["-c", "open('checkpoint','w').write('{}')"], cwd: fx.workspace }, ownedPaths: [join(fx.workspace, "checkpoint")] }] });
+		const { file, text } = approveSkill(fx.agentDir);
+		const checkpoint = join(fx.workspace, 'checkpoint');
+		const run = await fx.init("operations", { commands: [{ id: "operation", name: "operation", command: { executable: "python3", args: ["-c", "open('checkpoint','w').write('{}')"], cwd: fx.workspace }, ownedPaths: [checkpoint], checkpoint }] });
+		rmSync(file);
 		const result = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(result.error, undefined);
 		assert.ok(fx.invocations.includes("vm-operations"));
+		assert.equal(JSON.parse(fx.skillBundles[0])[0].documents[0].text, text);
+		assert.match(fx.task, /"node":"source_search"/);
+		assert.match(fx.task, /"destinations":\["checkpoint"\]/);
+		assert.match(fx.task, /"checkpoint":\{"declared":"checkpoint","observed":null\}/);
+		assert.ok(!fx.task.includes(fx.workspace) && !fx.task.includes("open('checkpoint'"));
 		assert.equal(fx.launches, 1);
 		assert.equal(existsSync(join(fx.workspace, "checkpoint")), false);
 		assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
@@ -439,6 +504,14 @@ test("home runs cannot launch on the host", async () => {
 		assert.ok(fx.invocations.includes("vm-home"));
 		assert.equal(fx.launches, 1);
 		assert.equal(existsSync(join(fx.workspace, "node_modules")), false);
+		const { file, text } = approveSkill(fx.agentDir);
+		const research = await fx.init('research', { workspaceRoot: fx.workspace });
+		rmSync(file);
+		assert.equal((await fx.execute({ op: 'dispatch', ...research })).error, undefined);
+		assert.equal(JSON.parse(fx.skillBundles[0])[0].documents[0].text, text);
+		assert.match(fx.task, /"node":"thinker_split"/);
+		assert.match(fx.task, /"sources":\{"frozenInputs":\[\],"publicSources":\[\]\}/);
+		assert.doesNotMatch(fx.task, /checkpoint|destinations/);
 	} finally {
 		fx?.cleanup();
 		if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;

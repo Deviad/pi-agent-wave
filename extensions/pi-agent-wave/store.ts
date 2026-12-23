@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { assertCurrentReview, freezeReview, type Review } from "./lib/review-revision.ts";
 import { resolveAgentDir } from './lib/agent-paths.mjs';
-import { renderCapsule, type WorkflowFact } from './lib/workflow-capsule.ts';
+import { renderCapsule, sourceObservation, workflowOwnership, type SourceOutputs, type WorkflowFact } from './lib/workflow-capsule.ts';
 import { freezeWindows } from './lib/workflow-window.ts';
 import { freezeSkills } from './lib/workflow-skills.ts';
 import { eligible, readWorkflow } from './lib/workflow-eligibility.ts';
@@ -23,7 +23,7 @@ import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { parseRunInputs } from "./lib/run-inputs.ts";
 import { RuntimeIntegration, type IntegrationStatus } from "./lib/runtime-integration.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
-import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeContent, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
+import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeCheckpoint, type RuntimeCheckpoint, parseRuntimeContent, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import type {
 	CollectionNotificationTarget,
 	CollectionState,
@@ -342,6 +342,37 @@ function validateOperationalCommands(commands: OperationalCommandSpec[] | undefi
 	}
 	assertDisjointOwnership(commands, "operational command");
 	return commands;
+}
+
+type SourceAssignment = Pick<OperationRow, 'owned_paths_json' | 'command_json'>;
+
+function commandPaths(assignment: SourceAssignment) {
+	if (!assignment.command_json) throw new Error('[workflow_stale_context] missing source command');
+	const command: OperationalCommand = JSON.parse(assignment.command_json);
+	const local = (path: string) => {
+		const name = relative(command.cwd, resolve(command.cwd, path));
+		if (!name || name === '..' || name.startsWith('../') || isAbsolute(name)) throw new Error('[workflow_stale_context] invalid source destination');
+		return name;
+	};
+	return { local, declared: command.checkpoint ? local(command.checkpoint) : null };
+}
+
+function sourceOutputs(assignment: SourceAssignment, observed: RuntimeCheckpoint | null): SourceOutputs {
+	const { local, declared } = commandPaths(assignment);
+	return {
+		destinations: workflowOwnership(assignment.owned_paths_json).map(local),
+		checkpoint: declared ? { declared, observed: observed?.path === declared ? observed : null } : null,
+	};
+}
+
+type WorkflowRow = WorkflowFact & SourceAssignment & { slice_id: string | null; annotations: string | null; checkpoint: string | null };
+
+function workflowFact({ slice_id, annotations, checkpoint, owned_paths_json, command_json, ...fact }: WorkflowRow): WorkflowFact {
+	if (fact.decision !== 'accepted' || (fact.node !== 'search' && fact.node !== 'source_search')) return fact;
+	const source = sourceObservation(slice_id, annotations && JSON.parse(annotations));
+	if (fact.node === 'search') return { ...fact, source };
+	const outputs = sourceOutputs({ owned_paths_json, command_json }, checkpoint ? parseRuntimeCheckpoint(JSON.parse(checkpoint)) : null);
+	return { ...fact, source: { ...source, ...outputs } };
 }
 
 function slicesFromPayload(payload: Record<string, unknown> | undefined): SliceSpec[] {
@@ -1660,7 +1691,10 @@ export class GraphStore {
 				throw new Error('[workflow_stale_context] mismatched operation or attempt');
 			}
 			const journal = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_integrations'").get();
-			const facts = this.db.query<WorkflowFact, [string]>(`SELECT o.id,o.node,a.examined_revision AS revision,
+			const facts = this.db.query<WorkflowRow, [string]>(`SELECT o.id,o.node,a.examined_revision AS revision,
+				o.slice_id,o.owned_paths_json,o.command_json,
+				CASE WHEN o.node IN ('search','source_search') THEN d.payload_json END AS annotations,
+				CASE WHEN o.node='source_search' THEN json_extract(a.candidate_json,'$.checkpoint') END AS checkpoint,
 				dense_rank() OVER (ORDER BY coalesce(d.decided_at,a.finished_at)) AS sequence,
 				d.decision,d.verdict,d.reason AS feedback,
 				CASE WHEN json_extract(a.outcome_json,'$.kind') IN ('failed','interrupted') THEN 1 ELSE 0 END AS failed,
@@ -1670,14 +1704,20 @@ export class GraphStore {
 				${journal ? 'LEFT JOIN runtime_integrations i ON i.id=d.integration_id' : ''}
 				WHERE a.run_id=? AND (d.decision IS NOT NULL OR json_extract(a.outcome_json,'$.kind') IN ('failed','interrupted'))
 				AND NOT EXISTS (SELECT 1 FROM runtime_decision_corrections c WHERE c.attempt_key=a.attempt_key)
-				ORDER BY coalesce(d.decided_at,a.finished_at) DESC,o.id,a.attempt_key`).all(runId);
+				ORDER BY coalesce(d.decided_at,a.finished_at) DESC,o.id,a.attempt_key`).all(runId).map(workflowFact);
 			const revision = attempt?.examined_revision ?? null;
 			const inline = audience === 'worker' ? facts.map(fact => fact.feedback &&
 				(op.task.includes(fact.feedback) || (fact.id === op.id && fact.decision === 'rejected'))
 				? { ...fact, feedback: null } : fact) : facts;
 			const capsule = renderCapsule(op, run.task, audience, revision, inline);
 			if (pages && capsule.history.omitted.decisions) pages['@wave/history'] = JSON.stringify(facts);
-			return capsule;
+			if (run.graph_name === 'build') return capsule;
+			const sources = { frozenInputs: this.runInputs(runId).map(input => input.name), publicSources: [] };
+			const context = { ...capsule, sources, sliceId: op.slice_id };
+			if (op.node !== 'source_search') return context;
+			const candidate = audience === 'supervisor' ? this.runtimeAttemptByOperation(op.id)?.candidate : null;
+			const outputs = sourceOutputs(op, candidate?.kind === 'operational' ? candidate.checkpoint : null);
+			return { ...context, ownedPaths: outputs.destinations, checkpoint: outputs.checkpoint };
 		} finally { this.db.exec('ROLLBACK'); }
 	}
 
@@ -2545,6 +2585,10 @@ export class GraphStore {
 			if (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration) throw new Error("operation is stale for current graph state");
 			if (operation.status !== "running") throw new Error(`cannot decide operation from ${operation.status}`);
 			this.assertDecisionVerdict(run.id, operation, decision, verdict, attempt.candidateId);
+			const requiredCheckpoint = operation.node === 'source_search' && decision === 'accepted' && verdict === 'DONE'
+				? commandPaths(operation).declared : null;
+			const observed = attempt.candidate.kind === 'operational' ? attempt.candidate.checkpoint : null;
+			if (requiredCheckpoint && observed?.path !== requiredCheckpoint) throw new Error('DONE requires the declared checkpoint');
 			let integrationId: string | null = null;
 			if (decision === "accepted" && (attempt.candidate.kind === "coding" || attempt.candidate.kind === "operational")) {
 				const manifestReference = attempt.observation?.manifest ?? null;
@@ -2552,6 +2596,10 @@ export class GraphStore {
 				const content = new RuntimeContentStore(this.dbPath);
 				const manifest = parseRuntimeStagingManifest(JSON.parse(content.read(manifestReference, 16 * 1024 * 1024).toString("utf8")));
 				if (manifest.attemptKey !== input.attemptKey || manifest.baseRevision !== attempt.candidate.baseRevision) throw new Error("staging manifest conflicts with candidate identity");
+				if (requiredCheckpoint && observed) {
+					const file = manifest.changes.find(change => change.path === requiredCheckpoint)?.after;
+					if (!file || canonical(file) !== canonical(observed.content)) throw new Error('DONE requires matching staged checkpoint content');
+				}
 				// Settlement no longer mints such a candidate, but rows written before that change still exist: accepting one
 				// would advance the graph on a worker that produced neither an answer nor a change.
 				if (!attempt.candidate.answer && !manifest.changes.length) throw new Error("empty candidate: the attempt retained no answer and staged no change; reject it, then resume the operation with a retry");
@@ -2996,9 +3044,12 @@ export class GraphStore {
 		if (operation.agent_id) this.db.query("UPDATE agents SET status='completed',last_activity_at=? WHERE id=?").run(now, operation.agent_id);
 
 		const allComplete = this.allCurrentComplete(state);
+		// Only the join uses the aggregate. The operation and its result event keep their own verdict.
+		const blockedSource = allComplete && operation.node === "source_search" &&
+			this.operations(state.runId, true).some(source => source.verdict !== "DONE");
 		const transition = operation.node === "review" && this.review(state.runId)
 			? { kind: "terminal" as const, nextNode: "terminal" as const, replyTo: "user" as const, round: state.round, fixIteration: state.fixIteration, reason: "independent review recorded" }
-			: decideTransition({ ...state, verdict: input.verdict, allComplete });
+			: decideTransition({ ...state, verdict: blockedSource ? "BLOCKED" : input.verdict, allComplete });
 		this.event({
 			runId: state.runId,
 			type: "result",

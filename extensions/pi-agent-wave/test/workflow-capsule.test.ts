@@ -5,7 +5,15 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { GraphStore } from '../store.ts';
-import { boundedHistory, renderCapsule } from '../lib/workflow-capsule.ts';
+import { boundedHistory, renderCapsule, sourceObservation } from '../lib/workflow-capsule.ts';
+
+test('missing or malformed observations are unknown, not claims of complete coverage or agreement', () => {
+	for (const payload of [undefined, null, 'complete', {}, { coverage: 'DONE', conflicts: ['one', false] }]) {
+		assert.deepEqual(sourceObservation('a', payload), { sliceId: 'a', coverage: null, conflicts: null });
+	}
+	assert.deepEqual(sourceObservation('b', { coverage: 'blocked', conflicts: [] }),
+		{ sliceId: 'b', coverage: 'blocked', conflicts: [] });
+});
 
 test('capsule is scoped to the operation, stable across reopen and never invents revision evidence', t => {
 	const root = mkdtempSync(join(tmpdir(), 'capsule-'));

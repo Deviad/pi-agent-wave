@@ -202,6 +202,29 @@ class MandatoryVM(unittest.TestCase):
             self.assertIn('attempt-local', ask.call_args.args[2])
             self.assertIn('GREEN', ask.call_args.args[2])
 
+    def test_research_citations_and_operational_assessment(self):
+        import vm_broker as broker
+        for revision in ('a' * 40, 'vm-create-only'):
+            spec = dict(workflow={'version': 1, 'graph': 'research'}, revision=revision,
+                        graphNode='search', readOnly=True, owned=[], source={})
+            with patch.object(broker, 'ask', return_value=dict(answer='partial', program='')) as ask:
+                broker.proposal(spec, ['question'])
+                request = json.loads(ask.call_args.args[1])
+                self.assertEqual(request.get('sourceRevision'), None if revision == 'vm-create-only' else revision)
+                self.assertIn('revision and path', ask.call_args.args[2])
+                self.assertIn('frozen input key', ask.call_args.args[2])
+                self.assertNotIn('submit_review', ask.call_args.args[2])
+        assessment = dict(workflow={'version': 1, 'graph': 'operations'}, graphNode='source_search',
+                          verdicts=['DONE', 'BLOCKED'], readOnly=True, owned=[], source={})
+        with patch.object(broker, 'ask', return_value=dict(answer='missing', program='')) as ask:
+            broker.proposal(assessment, ['already executed'])
+            instructions = ask.call_args.args[2]
+            self.assertIn('already ran', instructions)
+            self.assertIn('DONE|BLOCKED', instructions)
+            self.assertIn('submit_review', instructions)
+            self.assertNotIn('submit_changes', instructions)
+            self.assertNotIn('run_check', instructions)
+
     def test_workflow_role_and_remaining_tools(self):
         import vm_broker as broker
         roles = {'build': ['thinker_plan', 'implement', 'review', 'test', 'audit'],
@@ -225,6 +248,13 @@ class MandatoryVM(unittest.TestCase):
                         if node in ('thinker_plan', 'thinker_split'):
                             self.assertIn('one slice', system)
                             self.assertIn('coordination cost', system)
+                        if node == 'thinker_split':
+                            self.assertIn('freshness', system)
+                            self.assertIn('inclusion criteria', system)
+                        if node == 'thinker_synthesize':
+                            self.assertIn('disagreement' if graph == 'research' else 'supervisor', system)
+                            self.assertIn('submit_answer', system)
+                            self.assertNotIn('submit_review', system)
                         self.assertIn('submit_', system)
                         self.assertEqual('run_check' in system, i < 3)
                         if i < 3:

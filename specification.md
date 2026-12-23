@@ -884,8 +884,10 @@ false it returns `stay` on `join:<currentNode>`. Otherwise it uppercases the ver
 
 - **Research:** `thinker_split` → `search`; `search` → `thinker_synthesize`; `thinker_synthesize` →
   terminal.
-- **Operations:** `source_search` advances to `thinker_synthesize` only on `DONE`, otherwise
-  `blocked`; `thinker_synthesize` advances to `audit` only on `DONE`, otherwise `blocked`; `audit`
+- **Operations:** `source_search` waits for every source. The store passes `DONE` to the transition
+  only if all sources returned `DONE`; any `BLOCKED` parks the join regardless of arrival order.
+  Each decision retains its own verdict. A declared checkpoint must match the staged content before
+  `DONE` is accepted. `thinker_synthesize` advances to `audit` only on supervisor `DONE`, otherwise `blocked`; `audit`
   terminates only on `PASS`, otherwise `blocked`.
 - **Build:** `thinker_plan` → `implement`; `implement` → `review`; `review` `PASS` → `test`,
   `FAIL` → `implement` with `fixIteration + 1` (blocked at `fixIteration >= 2` with
@@ -901,8 +903,8 @@ uppercased for comparison.
 
 `graph-core.ts:VERDICT_VOCABULARY` is the only definition of which node accepts which verdict:
 `review` `PASS|FAIL`, `test` `GREEN|NOT_OK`, `audit` `PASS|FAIL`, `source_search` `DONE|BLOCKED`.
-`graph-core.ts:verdictChoices(node)` returns that list or `null`. `index.ts` reads it to build the
-worker prompt (`VERDICT_NODES`) and the decision brief, and `store.ts` reads it to validate a
+`graph-core.ts:verdictChoices(node)` returns that list or `null`. `index.ts` uses the corresponding
+`verdictGuidance` in the decision brief, and `store.ts` uses it to validate a
 decision, so the three can no longer disagree. `scripts/delegate_core.py:RUNTIME_VERDICT_NODES` is
 the Python mirror of the same four entries and must be changed with the table.
 

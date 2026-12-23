@@ -1,4 +1,22 @@
 import type { OperationRow } from '../types.ts';
+import type { RuntimeCheckpoint } from './runtime-results.ts';
+
+export type SourceOutputs = {
+	destinations: string[];
+	checkpoint: { declared: string; observed: RuntimeCheckpoint | null } | null;
+};
+
+/** Accepted annotations are optional evidence, not an outcome or a grant. */
+export function sourceObservation(sliceId: string | null, payload: unknown) {
+	const data = payload && typeof payload === 'object' ? payload : {};
+	const coverage = 'coverage' in data ? data.coverage : null;
+	const conflicts = 'conflicts' in data ? data.conflicts : null;
+	return {
+		sliceId,
+		coverage: coverage === 'complete' || coverage === 'partial' || coverage === 'blocked' ? coverage : null,
+		conflicts: Array.isArray(conflicts) && conflicts.every(item => typeof item === 'string') ? conflicts : null,
+	};
+}
 
 export interface WorkflowFact {
 	id: string;
@@ -10,6 +28,7 @@ export interface WorkflowFact {
 	applied: number;
 	feedback: string | null;
 	failed: number;
+	source?: ReturnType<typeof sourceObservation> & Partial<SourceOutputs>;
 }
 
 /** Sequence ranks retained events, not the current wall clock. Unknown revisions prove nothing. */
@@ -30,9 +49,14 @@ export function boundedHistory(facts: readonly WorkflowFact[], revision: string 
 	return history;
 }
 
-export function renderCapsule(op: OperationRow, objective: string, audience: 'worker' | 'supervisor', revision: string | null, facts: WorkflowFact[]) {
-	const ownedPaths: unknown = JSON.parse(op.owned_paths_json);
+export function workflowOwnership(json: string): string[] {
+	const ownedPaths: unknown = JSON.parse(json);
 	if (!Array.isArray(ownedPaths) || !ownedPaths.every(p => typeof p === 'string')) throw new Error('[workflow_stale_context] invalid ownership');
+	return ownedPaths;
+}
+
+export function renderCapsule(op: OperationRow, objective: string, audience: 'worker' | 'supervisor', revision: string | null, facts: WorkflowFact[]) {
+	const ownedPaths = workflowOwnership(op.owned_paths_json);
 	return {
 		version: 1, node: op.node, round: op.round, fixIteration: op.fix_iteration, status: op.status,
 		objective, assignment: op.task, readOnly: op.read_only === 1, ownedPaths, revision,

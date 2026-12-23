@@ -94,7 +94,9 @@ flowchart LR
     AU -->|"PASS"| DONE(["terminal"])
 ```
 
-The **research** graph is `thinker_split → search (fan-out) → thinker_synthesize`, and the **operations** graph is `source_search (fan-out) → thinker_synthesize → audit`. Every graph ends at a terminal node once its last gate passes.
+Use **research** (`thinker_split → search → thinker_synthesize`) for a cited answer. Read-only searches can run in parallel. Synthesis compares their reports, names conflicts and gaps, and needs no verdict.
+
+Use [**operations**](extensions/pi-agent-wave/README.md#operational-search-delegation) for declared commands and owned outputs (`source_search → thinker_synthesize → audit`). The join waits for every source. A `BLOCKED` source still blocks synthesis if another finishes successfully later. Check staged checkpoints before accepting `DONE`; only the supervisor supplies synthesis `DONE`, and an independent audit must pass.
 
 ### Where a worker actually runs
 

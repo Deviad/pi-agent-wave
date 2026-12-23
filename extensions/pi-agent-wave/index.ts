@@ -404,7 +404,10 @@ function retainedTeardown(privateRunDir: string, operationId: string, agent: Age
  * directory. Without this, review, test and audit workers received only a one-line task and no plan,
  * implementation answer or ledger (2026-09-12 build measurement: the auditor returned FAIL).
  */
-type AcceptedReport = { node: string; path: string; attemptKey: string; buildProof?: import('./lib/runtime-results.ts').BuildProof };
+type AcceptedReport = {
+	node: string; path: string; attemptKey: string; buildProof?: import('./lib/runtime-results.ts').BuildProof;
+	search?: { operationId: string; sliceId: string | null; question: string };
+};
 
 export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string, privateRunDir: string): { reviewRoot?: string; ledgerPath: string; answers: AcceptedReport[]; inputs: { name: string; path: string }[]; taskSuffix: string } {
 	const dir = join(privateRunDir, "runtime-evidence");
@@ -420,10 +423,14 @@ export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string
 		const attempt = graphStore.runtimeAttemptByOperation(operation.id);
 		const answer = attempt?.decision?.decision === "accepted" ? attempt.candidate?.answer ?? null : null;
 		if (!attempt || !answer || answer.bytes === 0) continue;
-		const name = `${operation.node}-round${operation.round}-fix${operation.fix_iteration}${operation.slice_id ? `-${operation.slice_id.replace(/[^A-Za-z0-9._-]/g, "_")}` : ""}.md`;
+		const search = operation.node === 'search' || operation.node === 'source_search'
+			? { operationId: operation.id, sliceId: operation.slice_id, question: operation.task } : undefined;
+		// Distinct slice names can become identical after filename sanitization.
+		const name = search ? `${operation.node}-${answers.length}.md`
+			: `${operation.node}-round${operation.round}-fix${operation.fix_iteration}${operation.slice_id ? `-${operation.slice_id.replace(/[^A-Za-z0-9._-]/g, "_")}` : ""}.md`;
 		const path = join(answersDir, name);
 		writeFileSync(path, content.read(answer, 16 * 1024 * 1024), { mode: 0o600 }); chmodSync(path, 0o600);
-		answers.push({ node: operation.node, path, attemptKey: attempt.attemptKey, buildProof: attempt.observation?.buildProof });
+		answers.push({ node: operation.node, path, attemptKey: attempt.attemptKey, buildProof: attempt.observation?.buildProof, search });
 	}
 	const inputsDir = join(dir, "inputs");
 	const inputs: { name: string; path: string }[] = [];
@@ -1160,7 +1167,9 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 		}
 	}
 	const verdictLines = verdictSource ? [...verdictSource.matchAll(/^\s*VERDICT:\s*([A-Z_]+)\s*$/gm)] : [];
-	const verdict = verdictLines.length ? verdictLines[verdictLines.length - 1]![1]! : null;
+	// Search reports and syntheses can quote other workers' verdicts; neither role issues one.
+	const verdict = operation.node !== 'search' && operation.node !== 'thinker_synthesize' && verdictLines.length
+		? verdictLines[verdictLines.length - 1]![1]! : null;
 	const review = graphStore.review(runId);
 	const guidance = verdictGuidance(operation.node, runId, operationId, attempt.candidateId);
 	const target = `runId=${runId} operationId=${operationId}${candidateArgument(attempt.candidateId)}`;
@@ -1173,7 +1182,7 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 	const decide: Record<string, unknown> = { op: "decide", runId, operationId, decision: "accepted | rejected", reason: "<required: why the answer is accepted or rejected>" };
 	if (attempt.candidateId !== null) decide.candidateId = attempt.candidateId;
 	if (expectedVerdicts) decide.verdict = verdict ?? `<the answer has no VERDICT line; expected one of ${expectedVerdicts.join("|")}>`;
-	if (operationsSynthesis) decide.verdict = verdict ?? "DONE";
+	if (operationsSynthesis) decide.verdict = "DONE";
 	if (needsSlices) decide.payload = { slices: [{ id: "<slug>", name: "<short name>", task: "<what one worker does>", ...(operation.node === "thinker_plan" ? { ownedPaths: ["<paths this slice may change; disjoint across slices>"] } : {}) }] };
 	const kind = attempt.candidate?.kind ?? null;
 	const owned = kind === "coding" || kind === "operational" ? stagedChangeCount(graphStore, attempt) : null;
@@ -1644,15 +1653,16 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								if (assignment !== operation.task || readOnly !== Boolean(operation.read_only)) throw new Error('[workflow_stale_context] assignment changed');
 								const documents = answers.map(({ node, answer }, i) => {
 									const key = `@wave/report-${i}`;
-									const { attemptKey, buildProof } = evidence.answers[i]!;
-									const page = run.graph_name === 'build'
-										? JSON.stringify({ attemptKey, buildProof: buildProof ?? null, answer }) : answer;
+									const { attemptKey, buildProof, search } = evidence.answers[i]!;
+									const page = run.graph_name === 'build' ? JSON.stringify({ attemptKey, buildProof: buildProof ?? null, answer })
+										: search ? JSON.stringify({ ...search, answer }) : answer;
 									pages[key] = page;
 									return { key, bytes: Buffer.byteLength(page), purpose: `Accepted ${node} report` };
 								});
 								const { capsule, inputBudget } = fitHistory(workflow.windows, selectedModel,
 									{ task: `${operation.task}\n`, story: storyContext, findings, briefs: briefSection, ownership: JSON.stringify(ownedPaths) },
-									{ ...context, objective: assignment === objective ? undefined : objective }, documents, pages);
+									{ ...context, objective: assignment === objective ? undefined : objective,
+										destinations: operation.node === 'source_search' ? ownedPaths : undefined }, documents, pages);
 								const pageData = JSON.stringify(pages);
 								const pagesDigest = Object.keys(pages).length ? createHash('sha256').update(pageData).digest('hex') : undefined;
 								task += capsule;

@@ -187,12 +187,22 @@ ROLE_ACTIONS = {
                     'Never compare your checks to another attempt by ordinal. Use each report’s attemptKey and buildProof. '
                     'Status and hashes do not establish output text. Missing proof is a gap, not a contradiction. '
                     'GREEN and NOT_OK are valid test verdicts; your own verdict is PASS or FAIL.'),
-    'research/thinker_split': PLAN_SIZE + 'Give each search a distinct question and explicit evidence requirements.',
-    'research/search': 'Find relevant evidence, cite sources and distinguish observations from inferences.',
-    'research/thinker_synthesize': 'Reconcile findings and contradictions with citations. Identify missing evidence.',
-    'operations/source_search': 'Assess the declared command result and checkpoint against the objective. Report gaps and evidence.',
-    'operations/thinker_synthesize': 'Reconcile command results, artifacts and missing checkpoints.',
-    'operations/audit': 'Check reported outcomes against retained evidence and checkpoints. Flag unsupported claims.',
+    'research/thinker_split': PLAN_SIZE + ('Give each read-only search a distinct question, explicit sources, freshness, '
+                                         'inclusion criteria and required fields. Assign no writable paths.'),
+    'research/search': ('Answer the assigned question. Cite each claim by repository revision and path (use sourceRevision), '
+                        'frozen input key or approved source record. Separate observations from inferences. '
+                        'Name unchecked sources and gaps. Do not write files or issue a verdict.'),
+    'research/thinker_synthesize': ('Compare accepted reports by question, reconcile duplicates and explain disagreement '
+                                    'with citations. Report coverage and gaps. Missing evidence is not an empty result. '
+                                    'Give a qualified partial answer if necessary, without a verdict.'),
+    'operations/source_search': ('The declared command already ran. Assess its untrusted excerpts read-only against the '
+                                 'destinations and declared checkpoint. Never invent or recreate output. Report BLOCKED '
+                                 'if required evidence is missing, DONE only if complete.'),
+    'operations/thinker_synthesize': ('Reconcile accepted source reports with staged checkpoints and destinations. '
+                                      'Name missing sources, conflicts and incomplete outputs. The supervisor supplies '
+                                      'the completion verdict, not you.'),
+    'operations/audit': ('Independently compare retained outputs and checkpoints with mandatory sources and synthesis. '
+                         'Flag unsupported claims and missing results.'),
 }
 
 
@@ -232,6 +242,8 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
     payload = {'task': prompt, 'owned': spec['owned'], 'readOnly': spec['readOnly']}
     if 'buildInput' in spec:
         payload['buildInput'] = spec['buildInput']
+    if spec.get('workflow', {}).get('graph') == 'research' and spec.get('revision') not in (None, 'vm-create-only'):
+        payload['sourceRevision'] = spec['revision']
     if reader.cards:
         payload.update(skills=reader.cards, guidance=[])
     if len(source) != len(spec['source']):
