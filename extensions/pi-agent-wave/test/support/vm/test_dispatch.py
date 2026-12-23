@@ -79,6 +79,50 @@ class MandatoryVM(unittest.TestCase):
                     run()
                 ask.assert_not_called()
 
+    def test_skill_queries_are_attempt_local_even_for_hidden_native_and_json_calls(self):
+        import hashlib
+        import time
+        import vm_broker as broker
+        from vm_proposal import decode, Rejection
+
+        def query(key, native, enabled):
+            args = dict(name='testing', key=key)
+            call = dict(name='load_skill', arguments=args)
+            block = (dict(type='toolCall', rawArguments=json.dumps(args), **call) if native else
+                     dict(type='text', text=json.dumps(call)))
+            message = dict(content=[block], stopReason='toolUse' if native else 'stop')
+            return decode({}, time.monotonic() + 30, dict(skills=enabled, readOnly=True), message, native)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            skills = path.with_name('workflow-skills.json')
+            for key, native in [('boundaries', True), ('other', False)]:
+                docs = [dict(key=k, text=k, bytes=len(k), sha256=hashlib.sha256(k.encode()).hexdigest())
+                        for k in ('main', key)]
+                raw = json.dumps([dict(name='testing', description='test', documents=docs)]).encode()
+                skills.write_bytes(raw)
+                skills.chmod(0o600)
+                spec = dict(workflow=dict(version=1, graph='research', skillsDigest=hashlib.sha256(raw).hexdigest()),
+                            graphNode='search', readOnly=True, owned=[], source={})
+                with self.assertRaisesRegex(Rejection, 'schema-policy'):
+                    query(key, native, False)
+                request = query('boundaries', native, True)
+                final = dict(answer='done', program='')
+                with patch.object(broker, 'ask', side_effect=[request, final]) as ask:
+                    self.assertEqual(broker.proposal(spec, ['task'], evidence_path=path), final)
+                    guidance, = json.loads(ask.call_args.args[1])['guidance']
+                    self.assertEqual(guidance['remainingLoads'], 5)
+                    if key == 'boundaries':
+                        self.assertEqual(guidance['text'], key)
+                    else:
+                        self.assertEqual(guidance['kind'], 'skill_unavailable')
+                        self.assertNotIn('boundaries', json.dumps(guidance))
+                del spec['workflow']['skillsDigest']
+                with patch.object(broker, 'ask', return_value=request) as hidden:
+                    with self.assertRaisesRegex(ValueError, 'unavailable or exhausted'):
+                        broker.proposal(spec, ['task'], evidence_path=path)
+                    self.assertNotIn('skills', hidden.call_args.args[4])
+
     def test_workflow_pages_share_snapshot_budget(self):
         import vm_broker as broker
         import hashlib

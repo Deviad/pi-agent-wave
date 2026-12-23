@@ -262,13 +262,39 @@ describe("parked advice on a real scripted Pi session", { timeout: 30_000 }, () 
 });
 
 describe("supervisor messages on a real Pi 1.8.0 session", { timeout: 60_000 }, () => {
+	for (const graph of ['build', 'research']) test(`/delegate and tool init freeze the same ${graph} workflow and instructions`, async () => {
+		const h = await harness();
+		h.faux.setResponses([reply('ready')]);
+		const task = 'Compare the files';
+		await h.session.prompt(`/delegate ${graph === 'research' ? 'research ' : ''}${task}`);
+		assert.ok(await waitFor(() => h.starts.some(m => m.role === 'assistant')));
+		const store = new GraphStore({ dbPath: join(h.dir, 'graph.db') });
+		try {
+			const ids = store.runsForSupervisor(h.context.sessionManager.getSessionId());
+			assert.equal(ids.length, 1);
+			const command = ids[0];
+			assert.equal(store.getRun(command).graph_name, graph);
+			const init = JSON.parse(text((await h.tool.execute('init', { op: 'init', story: 'parity', graph, task }, undefined, () => {}, h.context)).content));
+			assert.equal(init.error, undefined, String(init.error));
+			const tool = init.state.runId;
+			assert.equal(store.autonomousWorkflow(command)?.version, 1);
+			assert.deepEqual(store.autonomousWorkflow(command), store.autonomousWorkflow(tool));
+			assert.equal(store.policy(command).digest, store.policy(tool).digest);
+			const contracts = h.starts.filter(m => m.customType === 'delegate-graph');
+			assert.deepEqual(contracts.map(m => m.text), [init.supervisorInstructions.replace(tool, command)]);
+		} finally { store.close(); }
+	});
+
 	test("an idle supervisor is woken by a custom message the model sees once", async () => {
 		const h = await harness();
 		h.faux.setResponses([reply("reviewing the plan"), reply("spare")]);
 		const marker = "PLAN-IDLE-7f3a";
 		const run = await capturedAttempt(h, marker);
 		assert.equal(await waitFor(() => notifiedAt(run.attemptKey) !== null), true, "delivery recorded after the model answered");
-		assert.ok(h.starts.some((start) => start.role === "custom" && start.customType === "delegate-graph" && start.text.includes(run.attemptKey)));
+		const wakes = h.starts.filter(start => start.role === "custom" && start.customType === "delegate-graph" && start.text.includes(run.attemptKey));
+		assert.equal(wakes.length, 1);
+		assert.match(wakes[0].text, /Current context \(data\): .*"node":"thinker_plan"/);
+		assert.match(wakes[0].text, /"objective":"Plan the wave"/);
 		assertNoUserCopy(h, marker);
 		assert.equal(copiesInContext(h, marker), 1, "the model's context holds the wake-up exactly once");
 	});

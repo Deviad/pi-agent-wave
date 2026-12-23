@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -29,6 +30,8 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 	const invocations: string[] = [];
 	let launchCount = 0;
 	let lastTask = "";
+	let pages: Record<string, string> = {};
+	const skillBundles: string[] = [];
 	let vmInputs: unknown;
 	extension({
 		registerCommand() {}, registerTool(definition) { tool = definition; }, on() {}, sendMessage() {}, registerMessageRenderer() {},
@@ -47,6 +50,10 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 				assert.equal(get("--vm-images"), process.env.PI_WAVE_VM_IMAGES ?? join(fx.root, '.cache', 'pi-agent-wave'));
 				lastTask = readFileSync(get("--task-file"), "utf8");
 				const manifest = join(args[args.indexOf("start") + 1], "vm-inputs.json");
+				const pageFile = join(dirname(manifest), "workflow-pages.json");
+				pages = existsSync(pageFile) ? JSON.parse(readFileSync(pageFile, "utf8")) : {};
+				const bundle = join(dirname(manifest), 'workflow-skills.json');
+				if (existsSync(bundle)) skillBundles.push(readFileSync(bundle, 'utf8'));
 				if (existsSync(manifest)) {
 					vmInputs = JSON.parse(readFileSync(manifest, "utf8"));
 					const build = JSON.parse(readFileSync(join(dirname(manifest), "vm-build.json"), "utf8"));
@@ -97,7 +104,7 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 			return { runId: run.runId, operations: store.next(run.runId).operations.map((operation) => operation.id) };
 		} finally { store.close(); }
 	};
-	return { ...fx, execute, init, implementations, invocations, get launches() { return launchCount; }, get task() { return lastTask; }, get inputs() { return vmInputs; }, cleanup() {
+	return { ...fx, execute, init, implementations, invocations, skillBundles, get launches() { return launchCount; }, get task() { return lastTask; }, get pages() { return pages; }, get inputs() { return vmInputs; }, cleanup() {
 		// The collector's timer outlives the test otherwise and sweeps a fixture that no longer exists.
 		loaded.stopAutoCollector();
 		fx.cleanup();
@@ -124,10 +131,33 @@ test("an elapsed owner grant starts exactly one VM replacement without host prep
 			const replacement = store.runtimeAttemptByOperation(run.operationId);
 			assert.ok(replacement, JSON.stringify(fx.invocations));
 			assert.notEqual(replacement.attemptKey, attemptKey);
+			assert.match(fx.task, /"failed":1/);
 			assert.deepEqual(fx.events(), []);
 			assert.equal(fx.launches, 2);
 			assert.deepEqual(store.authorizedReplacements(run.runId, "owner"), []);
 		} finally { store.close(); }
+	} finally { fx.cleanup(); }
+});
+
+test("the same mandatory task is refused or admitted by the frozen model window, not the current catalog", async () => {
+	const fx = await fixture();
+	try {
+		const task = "庭".repeat(4000);
+		const catalog = join(fx.agentDir, "models.json");
+		const original = readFileSync(catalog, "utf8");
+		const large = await fx.init("research", { task });
+		writeFileSync(catalog, JSON.stringify({ providers: { nosuchproviderxyz: { models: [
+			{ id: "preparation-fixture", contextWindow: 8192, maxTokens: 1024 },
+		] } } }));
+		const small = await fx.init("research", { task });
+		writeFileSync(catalog, original);
+		const refused = await fx.execute({ op: "dispatch", ...small, transport: "headless" });
+		assert.match(String(refused.error), /workflow_context_too_large.*task.*8192/);
+		assert.equal(fx.launches, 0);
+		const launched = await fx.execute({ op: "dispatch", ...large, transport: "headless" });
+		assert.equal(launched.error, undefined, String(launched.error));
+		assert.equal(fx.launches, 1);
+		assert.equal(fx.task.split(task).length, 2);
 	} finally { fx.cleanup(); }
 });
 
@@ -174,8 +204,21 @@ for (const autoDispatch of [true, false]) test(`research split launches each sea
 				for (const action of page.actions) assert.equal((await fx.execute(record(record(action).dispatch))).error, undefined);
 			}
 			assert.equal(fx.launches, 2);
+			assert.deepEqual(fx.pages, { "@wave/report-0": "split" });
+			assert.ok(fx.task.includes(`"key":"@wave/report-0","bytes":${Buffer.byteLength(fx.pages["@wave/report-0"])}`));
+			assert.ok(!fx.task.includes('"answer":"split"'));
 			await fx.execute(call); assert.equal(fx.launches, 2);
-			assert.deepEqual(store.next(run.runId).operations.map(op => op.status), ["running", "running"]);
+			const searches = store.next(run.runId).operations;
+			assert.deepEqual(searches.map(op => op.status), ["running", "running"]);
+			const pending = store.runtimeAttemptByOperation(searches[0].id)!;
+			const sessionId = store.agents(run.runId).find(agent => agent.acpx_attempt_key === pending.attemptKey)?.acpx_session_id;
+			assert.ok(sessionId);
+			store.settleRuntimeAttempt({ attemptKey: pending.attemptKey, outcome: { kind: 'exited', exitCode: 0 },
+				candidate: { kind: 'research', answer: store.retainRuntimeContent(Buffer.from('not accepted')), sources: [] },
+				observation: { sessionId, requestId: '2', sessionOrigin: 'created', captureStatus: 'complete', manifest: null } });
+			const context = store.workflowCapsule(run.runId, searches[1].id, 'worker');
+			assert.deepEqual(context.history.decisions.map(fact => fact.id), [run.operationId]);
+			assert.doesNotMatch(JSON.stringify(context), /not accepted/);
 		} finally { store.close(); }
 	} finally { fx.cleanup(); }
 });
@@ -245,12 +288,24 @@ for (const transport of ["headless", "herdr"] as const) {
 	});
 }
 
-test("read-only dispatch and its approved retry both bypass host dependencies", async () => {
+test("read-only dispatch and approved retry use frozen skill bytes and bypass host dependencies", async () => {
 	const fx = await fixture();
 	try {
+		const dir = join(fx.agentDir, 'skills', 'testing');
+		mkdirSync(dir, { recursive: true });
+		const text = 'pinned guidance 庭\r\n';
+		const doc = { file: 'SKILL.md', key: 'main', sha256: createHash('sha256').update(text).digest('hex') };
+		const skill = { name: 'testing', description: 'Check the plan', documents: [doc] };
+		writeFileSync(join(dir, doc.file), text);
+		writeFileSync(join(fx.agentDir, 'wave-workflow-skills.json'), JSON.stringify({ version: 1, skills: [skill] }), { mode: 0o600 });
 		fx.approve(); const run = await fx.init();
+		writeFileSync(join(dir, doc.file), 'changed after freeze');
 		const first = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(first.error, undefined, JSON.stringify(first));
+		assert.equal(fx.skillBundles.length, 1);
+		assert.equal(JSON.parse(fx.skillBundles[0])[0].documents[0].text, text);
+		assert.doesNotMatch(fx.task, /pinned guidance|changed after freeze/);
+		rmSync(join(dir, doc.file));
 		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 		try {
 			assert.equal(store.getOperation(run.operationId).read_only, 1);
@@ -262,6 +317,10 @@ test("read-only dispatch and its approved retry both bypass host dependencies", 
 		const retried = await fx.execute({ op: "dispatch", ...run, transport: "headless" });
 		assert.equal(retried.error, undefined, JSON.stringify(retried));
 		assert.equal(retried.preparation, null);
+		assert.equal(fx.skillBundles.length, 2);
+		assert.equal(fx.skillBundles[1], fx.skillBundles[0]);
+		assert.doesNotMatch(fx.task, /pinned guidance|changed after freeze/);
+		assert.match(fx.task, /"failed":1/);
 		assert.equal(fx.launches, 2);
 		assert.deepEqual(fx.events(), []);
 	} finally { fx.cleanup(); }

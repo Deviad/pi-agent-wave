@@ -64,9 +64,18 @@ test('incomplete or different streamed arguments cannot be repaired into executa
 });
 
 test('load_skill is a strict, opt-in query and never interpreted as a path', () => {
-	const tools = toolsFor({ ...plan, skills: true });
+	const policy = { ...plan, skills: true };
+	const tools = toolsFor(policy);
+	const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
+	for (const key of ['main', 'boundaries', 'missing', '../other']) {
+		const query = { name: 'testing', key };
+		const proposal = call('load_skill', query);
+		const input = JSON.stringify({ policy, call: proposal });
+		const decoded = JSON.parse(execFileSync(process.execPath, [cli], { input, encoding: 'utf8' }));
+		assert.deepEqual(decoded, { skill: query });
+		assert.deepEqual(normalize(tools, proposal), decoded);
+	}
 	const args = { name: 'testing', key: '../other' };
-	assert.deepEqual(normalize(tools, call('load_skill', args)), { skill: args });
 	assert.throws(() => normalize(toolsFor(plan), call('load_skill', args)));
 	for (const bad of [{ ...args, path: '/' }, { name: 'testing' }, { ...args, key: 1 }]) {
 		assert.throws(() => normalize(tools, call('load_skill', bad)));

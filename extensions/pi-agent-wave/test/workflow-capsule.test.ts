@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { GraphStore } from '../store.ts';
 import { boundedHistory, renderCapsule } from '../lib/workflow-capsule.ts';
 
@@ -15,7 +16,12 @@ test('capsule is scoped to the operation, stable across reopen and never invents
 	const op = db.operations(id)[0]!;
 	const other = db.initRun('two', 'research', 'foreign').runId;
 	const render = () => db.workflowCapsule(id, op.id, 'worker');
+	const observer = new DatabaseSync(dbPath, { readOnly: true });
+	const version = () => observer.prepare('PRAGMA data_version').get()!.data_version;
+	const before = version();
 	const first = render();
+	assert.equal(version(), before);
+	observer.close();
 	assert.equal(first.revision, null);
 	const known = renderCapsule(op, 'Find the source', 'supervisor', 'revision-a', []);
 	assert.deepEqual(known.unverified, []);

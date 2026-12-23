@@ -62,6 +62,15 @@ for (const scenario of ['repair', 'missing prerequisite', 'ambiguous launch', 'p
 			assert.ok(op && nodes.length < 8, 'expected a bounded handoff without operator intervention');
 			const capsule = store.workflowCapsule(runId, op.id, 'worker');
 			assert.equal(capsule.readOnly, op.node !== 'implement');
+			assert.equal(capsule.history.decisions.filter(fact => fact.applied).length,
+				nodes.filter(node => node === 'implement').length);
+			if (op.node === 'implement' && nodes.includes('review')) {
+				const failed = capsule.history.decisions.find(fact => fact.verdict === 'FAIL');
+				assert.equal(failed?.decision, 'accepted');
+				assert.equal(failed?.applied, 0);
+				assert.equal(failed?.historical, true);
+				assert.equal(capsule.assignment.split('quantity.py accepts zero').length, 2);
+			}
 			const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: BUILD_GRAPH.nodes.find(n => n.name === op.node)!.role, modelAttempt: 0, transientAttempt: 0, selectedModel: model, agent: 'codex' });
 			const { attemptKey } = identity;
 			assert.ok(!seen.has(attemptKey)); seen.add(attemptKey);
@@ -96,6 +105,8 @@ for (const scenario of ['repair', 'missing prerequisite', 'ambiguous launch', 'p
 				const input = { baseDir: tree, baseRevision, attemptKey, ownedPaths: paths };
 				const staged = stageVmDelta(input, { ...input, edits }, new RuntimeContentStore(store.dbPath));
 				store.settleRuntimeAttempt({ attemptKey, outcome, observation: { ...observation, manifest: staged.manifest }, candidate: { kind: 'coding', answer: store.retainRuntimeContent(Buffer.from(answer)), artifacts: [staged.manifest, ...staged.files], baseRevision } });
+				const pending = store.workflowCapsule(runId, op.id, 'supervisor', attemptKey);
+				assert.ok(!pending.history.decisions.some(fact => fact.id === op.id));
 				store.applyRuntimeIntegration(attemptKey, staged.manifest, 'apply');
 				store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: answer });
 				continue;

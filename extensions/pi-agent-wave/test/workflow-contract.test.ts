@@ -6,10 +6,25 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { registerHooks } from 'node:module';
 import { GraphStore } from '../store.ts';
 import { resultAction, workflowInstructions } from '../contract.ts';
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+
+test('capsule and contract renderers cannot import the store, extension, launchers or web clients', async () => {
+	// Force fresh linking so cached imports and erased type dependencies do not affect the check.
+	const capsule = new URL('../lib/workflow-capsule.ts?boundary', import.meta.url).href;
+	const contract = new URL('../contract.ts?boundary', import.meta.url).href;
+	const imports: { parent: string | undefined; specifier: string }[] = [];
+	const hooks = registerHooks({ resolve(specifier, context, next) {
+		imports.push({ parent: context.parentURL, specifier });
+		return next(specifier, context);
+	} });
+	try { await import(capsule); await import(contract); } finally { hooks.deregister(); }
+	assert.deepEqual(imports.filter(i => i.parent === capsule), []);
+	assert.deepEqual(imports.filter(i => i.parent === contract && !['node:fs', 'node:path'].includes(i.specifier)), []);
+});
 
 test('result guidance distinguishes writable candidates, evidence, and terminal audit failures', () => {
 	for (const node of ['implement', 'source_search'] as const) {

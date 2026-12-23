@@ -445,71 +445,73 @@ Ship in three independently gated phases. Each phase has its own quality gates a
 
 US-018 is listed last because each phase's trial runs after that phase's stories, not because it waits for all of them.
 
+**Phase 1 sign-off (2026-12-22).** US-001–009 and the coding slice of US-018 passed. See `agent-output/autonomous-builds/phase-1-reconciliation/README.md` for the per-story checks, coverage, measured routes, trial IDs, failures and independent replay. The live comparison is from the Phase 1 implementation series, not a fresh matrix on `296d0d6`. The supplemental tests on that base passed (1,089 passed, 0 failed, live credential and real Herdr opt-ins skipped). The separate paused-sibling regression on `296d0d6` captured the late result but failed its exact sample count; it is not a US-009 measurement. US-018 as a whole remains open.
+
 ### US-001: Pin scope and compatibility (FR-1)
 
 As an operator, I want all new ordinary jobs covered without changing existing runs.
 
-- [ ] Record the default, exclusions, permission boundaries and evidence requirements in the root product and technical records first.
-- [ ] Add a shared eligibility test matrix for both entry points, both workspace models, no skills, excluded modes, absent legacy marker and unsupported version. Verify stable definition hash after reopen and unchanged route digest.
-- [ ] Seed an old run and verify resuming it does not consult the new config or alter its definition. Typecheck passes.
+- [x] Record the default, exclusions, permission boundaries and evidence requirements in the root product and technical records first.
+- [x] Add a shared eligibility test matrix for both entry points, both workspace models, no skills, excluded modes, absent legacy marker and unsupported version. Verify stable definition hash after reopen and unchanged route digest.
+- [x] Seed an old run and verify resuming it does not consult the new config or alter its definition. Typecheck passes.
 
 ### US-002: Give the supervisor an action contract (FR-2)
 
 As a supervisor, I want a clear next step without guessing how to advance the graph.
 
-- [ ] Extend `test/supervisor-contract.test.ts` and `test/runtime-contract-command.test.ts`. Verify initial and recovered instructions, exact candidate binding, permitted read-only continuation and explicit writable dispatch.
-- [ ] Exercise review failure, test failure, audit failure, denied authorization and publication conflict. Assert no invented action or automatic semantic decision. Typecheck passes.
+- [x] Extend `test/supervisor-contract.test.ts` and `test/runtime-contract-command.test.ts`. Verify initial and recovered instructions, exact candidate binding, permitted read-only continuation and explicit writable dispatch.
+- [x] Exercise review failure, test failure, audit failure, denied authorization and publication conflict. Assert no invented action or automatic semantic decision. Typecheck passes.
 
 ### US-003: Give workers outcome contracts (FR-3)
 
 As a fresh worker, I want to know what counts as finished and what I must not do.
 
-- [ ] Test the actual broker-rendered instructions for each graph role with available and unavailable checks. Assert ownership, check limits, output example and blocked-report instructions are present.
-- [ ] Verify the existing final proposal and verdict parsers accept valid examples and reject malformed ones. No new privileges or changes to excluded prompts. Typecheck and focused broker tests pass.
+- [x] Test the actual broker-rendered instructions for each graph role with available and unavailable checks. Assert ownership, check limits, output example and blocked-report instructions are present.
+- [x] Verify the existing final proposal and verdict parsers accept valid examples and reject malformed ones. No new privileges or changes to excluded prompts. Typecheck and focused broker tests pass.
 
 ### US-004: Validate the approved text catalog (FR-4)
 
 As an operator, I want only explicitly approved versions of guidance to be readable.
 
-- [ ] Use temporary Pi directories with a main document and a reference. Test absent config, valid config, malformed JSON, unknown fields, duplicates, wrong digest, invalid encoding, executable file, symlink, traversal and limits at and above each boundary.
-- [ ] Verify a repository-local lookalike cannot authorize anything. Invalid configuration leaves no run, branch or disposable worktree. Errors name the offending key without dumping text. Typecheck passes.
+- [x] Use temporary Pi directories with a main document and a reference. Test absent config, valid config, malformed JSON, unknown fields, duplicates, wrong digest, invalid encoding, executable file, symlink, traversal and limits at and above each boundary.
+- [x] Verify a repository-local lookalike cannot authorize anything. Invalid configuration leaves no run, branch or disposable worktree. Errors name the offending key without dumping text. Typecheck passes.
 
 ### US-005: Freeze and transport approved bytes (FR-5)
 
 As a worker, I want retries to read the same instructions even if the source changes.
 
-- [ ] Freeze the validated bytes at init. Edit and then remove the originals; after reopening the store a retry sees the original bytes. A new build with a stale approval fails.
-- [ ] Tamper with a retained copy; verify refusal before provider use. Check no full bundle in initial prompt, status, guest files or staged output. Prove normal cleanup. Typecheck passes.
+- [x] Freeze the validated bytes at init. Edit and then remove the originals; after reopening the store a retry sees the original bytes. A new build with a stale approval fails.
+- [x] Tamper with a retained copy; verify refusal before provider use. Check no full bundle in initial prompt, status, guest files or staged output. Prove normal cleanup. Typecheck passes.
 
 ### US-006: Implement one bounded lookup (FR-6)
 
 As a small-model worker, I want one clear way to ask for a named document.
 
-- [ ] Extend `test/vm-tools.test.ts` and `test/vm-providers.test.ts` for native and JSON parity. Test main, reference, unknown key, extra property, cross-run key, path-shaped input and repeated requests through exhaustion.
-- [ ] Test actual broker enforcement even if a provider requests a hidden tool. Verify remaining checks unchanged, submission still possible, no host lookup and no tool on empty or excluded runs. Typecheck and focused broker tests pass.
+- [x] Extend `test/vm-tools.test.ts` and `test/vm-providers.test.ts` for native and JSON parity. Test main, reference, unknown key, extra property, cross-run key, path-shaped input and repeated requests through exhaustion.
+- [x] Test actual broker enforcement even if a provider requests a hidden tool. Verify remaining checks unchanged, submission still possible, no host lookup and no tool on empty or excluded runs. Typecheck and focused broker tests pass.
 
 ### US-007: Project durable state (FR-7)
 
 As a replacement worker, I want facts about the current assignment rather than another model's recollection.
 
-- [ ] Build a pure renderer plus one store read adapter. Seed real temporary SQLite runs covering new plan, parallel pending candidate, applied implementation, accepted failure, changed revision and missing evidence.
-- [ ] Assert identical bytes across reopen, no DB mutations, no cross-run records, no stale pass presented as current and no accepted/applied conflation. Typecheck passes.
+- [x] Build a pure renderer plus one store read adapter. Seed real temporary SQLite runs covering new plan, parallel pending candidate, applied implementation, accepted failure, changed revision and missing evidence.
+- [x] Assert identical bytes across reopen, no DB mutations, no cross-run records, no stale pass presented as current and no accepted/applied conflation. Typecheck passes.
 
 ### US-008: Bound and deliver capsules (FR-8)
 
 As a supervisor or worker, I want relevant context on each handoff without losing instructions.
 
-- [ ] Exercise large multilingual records, equal ordering keys and missing optional history. Verify the inline history cap, exact omission counts, valid data and full mandatory sections present once. Verify that overflow is listed as paged documents with exact byte sizes, that a slice read returns identical bytes after reopen, and that mandatory content exceeding the frozen model's context window blocks with `workflow_context_too_large` for a small-window catalog entry while the same assignment dispatches on a large-window one.
-- [ ] Inspect prompts at initial dispatch, repair, retry and replacement. Inspect existing supervisor delivery and recovery using `test/supervisor-message-delivery.test.ts` and `test/auto-collect.test.ts`. Prove fresh facts, no duplicate wake, no cross-session leak and no launch from rendering. Typecheck passes.
+- [x] Exercise large multilingual records, equal ordering keys and missing optional history. Verify the inline history cap, exact omission counts, valid data and full mandatory sections present once. Verify that overflow is listed as paged documents with exact byte sizes, that a slice read returns identical bytes after reopen, and that mandatory content exceeding the frozen model's context window blocks with `workflow_context_too_large` for a small-window catalog entry while the same assignment dispatches on a large-window one.
+- [x] Inspect prompts at initial dispatch, repair, retry and replacement. Inspect existing supervisor delivery and recovery using `test/supervisor-message-delivery.test.ts` and `test/auto-collect.test.ts`. Prove fresh facts, no duplicate wake, no cross-session leak and no launch from rendering. Typecheck passes.
 
 ### US-009: Prove the combined workflow offline (FR-1–8)
 
 As a maintainer, I want reproducible evidence before spending model credits.
 
-- [ ] Drive the quantity example through the actual graph/store and broker using temporary Git, SQLite and a scripted provider. Include one review failure, accepted feedback, fresh repair worker, skill read after original removal and fresh passing gates. Assert no operator coordination, no new grants and separate publication status.
-- [ ] Repeat with missing check prerequisite, ambiguous launch and publication conflict as separate negative cases. Verify no false pass, duplicate dispatch or unauthorized overwrite. Label simulated provider behavior; run and report the offline VM gate separately.
-- [ ] With explicit live authorization, run the standard measurement driver (`runtime-measure.ts --execute --repeats 1`) on the research and build graphs for each currently configured adapter route (Pi, Codex, Claude) with the new contracts and capsules. Compare completion, retries and failures against the recorded pre-change baseline; a regression blocks phase 1. The contracts are default-on for every model, so a small-model pass alone does not prove the existing routes still work.
-- [ ] Update both READMEs and root `AGENTS.md` workflow guidance, including setup, disclosure, bounds, troubleshooting, exclusions and recovery. Verify package contents, typecheck and quality gates.
+- [x] Drive the quantity example through the actual graph/store and broker using temporary Git, SQLite and a scripted provider. Include one review failure, accepted feedback, fresh repair worker, skill read after original removal and fresh passing gates. Assert no operator coordination, no new grants and separate publication status.
+- [x] Repeat with missing check prerequisite, ambiguous launch and publication conflict as separate negative cases. Verify no false pass, duplicate dispatch or unauthorized overwrite. Label simulated provider behavior; run and report the offline VM gate separately.
+- [x] With explicit live authorization, run the standard measurement driver (`runtime-measure.ts --execute --repeats 1`) on the research and build graphs for each currently configured adapter route (Pi, Codex, Claude) with the new contracts and capsules. Compare completion, retries and failures against the recorded pre-change baseline; a regression blocks phase 1. The contracts are default-on for every model, so a small-model pass alone does not prove the existing routes still work.
+- [x] Update both READMEs and root `AGENTS.md` workflow guidance, including setup, disclosure, bounds, troubleshooting, exclusions and recovery. Verify package contents, typecheck and quality gates.
 
 ### US-010: Carry research and operations context (FR-9)
 

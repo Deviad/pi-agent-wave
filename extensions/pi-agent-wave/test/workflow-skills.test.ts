@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { GraphStore } from '../store.ts';
 
@@ -55,6 +57,23 @@ test('only approved private regular files can enter a run', t => {
 	main('approved\r\n'); chmodSync(config, 0o644); reject(); chmodSync(config, 0o600);
 	chmodSync(file, 0o700); reject(); rmSync(file); symlinkSync(config, file); reject();
 	rmSync(config); symlinkSync(join(root, 'wave-workflow-skills.json'), config); reject();
+});
+
+test('stale approvals fail before a branch, worktree or run is created and disclose only the key', t => {
+	const { root, store, dbPath, main, skill, approve } = fixture(t);
+	const repo = join(root, 'repo'); mkdirSync(repo);
+	const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+	git('init', '-q', '-b', 'main');
+	git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'fixture');
+	const refs = git('show-ref');
+	const trees = git('worktree', 'list', '--porcelain');
+	approve(skill); main('unapproved-canary');
+	assert.throws(() => store.initRun('test', 'build', 'Edit', undefined, undefined,
+		{ dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }), { message: /^\[skill_integrity\] [^:]+: testing\/main$/ });
+	assert.equal(git('show-ref'), refs);
+	assert.equal(git('worktree', 'list', '--porcelain'), trees);
+	const db = new DatabaseSync(dbPath, { readOnly: true });
+	try { assert.deepEqual(db.prepare('SELECT id FROM runs').all(), []); } finally { db.close(); }
 });
 
 test('reopened run uses only pinned text while new approvals are checked again', t => {

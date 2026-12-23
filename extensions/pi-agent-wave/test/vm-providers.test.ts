@@ -166,6 +166,7 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			{ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [item] } },
 		];
 		let request = '';
+		let args = JSON.stringify({ answer: 'native' });
 		const server = createServer(async (req, res) => {
 			const chunks: Buffer[] = [];
 			for await (const chunk of req) chunks.push(chunk);
@@ -173,7 +174,6 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 			request = (req.headers['content-encoding'] === 'zstd' ? zlib.zstdDecompressSync(bytes) : bytes).toString();
 			res.writeHead(200, { 'Content-Type': 'text/event-stream' });
 			const name = requestTools(JSON.parse(request))[0]?.name;
-			const args = JSON.stringify({ answer: 'native' });
 			const fn = { type: 'function_call', name, id: 'fc_1', call_id: 'call_1', arguments: args };
 			const stream = !name ? events : selected.startsWith('claude-code/') ? [
 				events[0],
@@ -214,6 +214,15 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 				assert.equal(block.name, 'submit_answer');
 				assert.equal(normalize(tools, { name: block.name, arguments: block.arguments }).answer, 'native');
 			}
+			args = JSON.stringify({ name: 'testing', key: 'boundaries' });
+			const approved = toolsFor({ readOnly: true, skills: true });
+			const skill = await propose({ ...binding, model }, 'system', 'hello', `fixture.${claim}.fixture`, 'off',
+				(m, context, options) => binding.stream(m, context, { ...options, transport: 'sse' }), approved);
+			const call = skill.content[0];
+			assert.equal(call.name, 'load_skill');
+			assert.deepEqual(JSON.parse(call.rawArguments), call.arguments);
+			assert.deepEqual(normalize(approved, { name: call.name, arguments: call.arguments }),
+				{ skill: { name: 'testing', key: 'boundaries' } });
 		} finally {
 			server.close();
 			server.closeAllConnections();
