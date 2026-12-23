@@ -568,6 +568,15 @@ class MandatoryVM(unittest.TestCase):
                 with self.assertRaises(OSError):
                     os.get_blocking(writers[-1])
 
+            # tracking() queues the final write without waiting for it. Keep the fixture alive.
+            milestone = path.with_name('vm-progress.json')
+            for _ in range(200):
+                if milestone.exists() and json.loads(milestone.read_bytes())['phase'] == 'finished':
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail('missing final progress snapshot before teardown')
+
     def test_activity_discards_stale_calls_and_retains_only_latest(self):
         import vm_progress as progress
         state = dict(attempt='digest', calls=1, phase='provider')

@@ -43,6 +43,14 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 			}
 			if (args.includes("start")) {
 				launchCount++;
+				if (args.includes('--host-services-json')) {
+					const services = JSON.parse(args[args.indexOf('--host-services-json') + 1]);
+					if (services.some((s: { name: string }) => s.name === 'wave-collection')) {
+						assert.ok(!args.includes('--vm-nat'));
+						assert.equal(services.length, 1);
+						invocations.push(...Object.keys(services[0].env));
+					}
+				}
 				if (args.includes("--vm-operations")) invocations.push("vm-operations");
 				if (args[args.indexOf("--workspace-mode") + 1] === "home") invocations.push("vm-home");
 				if (interruptedStart) return { code: -1, stdout: "", stderr: "launcher interrupted", killed: true };
@@ -221,6 +229,102 @@ for (const autoDispatch of [true, false]) test(`research split launches each sea
 			const context = store.workflowCapsule(run.runId, searches[1].id, 'worker');
 			assert.deepEqual(context.history.decisions.map(fact => fact.id), [run.operationId]);
 			assert.doesNotMatch(JSON.stringify(context), /not accepted/);
+		} finally { store.close(); }
+	} finally { fx.cleanup(); }
+});
+
+test('ordinary service requirements still follow a manual retry without a source grant', async () => {
+	const fx = await fixture();
+	try {
+		const run = await fx.init('research');
+		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB, now: () => new Date(Date.now() - 60_000) });
+		try {
+			const identity = createHeadlessAcpxAttemptIdentity({ ...run, role: 'thinker', modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: 'pi' });
+			store.claimDispatch(run.runId, run.operationId, 0, 0, ['demo']);
+			store.beginRuntimeAttempt({ identity, sessionId: 'split', requestId: null, policyDigest: store.policy(run.runId).digest });
+			store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: 'failed', error: 'worker timeout', exitCode: null } });
+			assert.ok(store.retryRuntimeAttempt(run).retry);
+			const next = await fx.execute({ op: 'next', runId: run.runId, compact: true });
+			assert.ok(Array.isArray(next.actions));
+			const action = record(next.actions[0]);
+			assert.equal(action.requiredHostService, undefined);
+			assert.deepEqual(record(action.dispatch).hostServices, ['demo']);
+			assert.equal(fx.launches, 0);
+		} finally { store.close(); }
+	} finally { fx.cleanup(); }
+});
+
+for (const graph of ['research', 'operations'] as const) test(`${graph} source approval needs an explicit offline search dispatch`, async () => {
+	const fx = await fixture(undefined, false, false, 'owner');
+	try {
+		const service = 'wave-collection';
+		const dir = join(fx.agentDir, 'wave-sources');
+		mkdirSync(dir, { mode: 0o700 });
+		const text = JSON.stringify({ version: 1, story: 'preparation', graph, task: 'prepare local change',
+			expiresUtc: new Date(Date.now() + 600000).toISOString(), profiles: [{ key: 'catalog', mode: 'json', origin: 'https://catalog.example',
+				route: '/data', pageKey: null, fields: { id: 'foreignId' }, itemKey: 'id', freshnessMs: 60000 }] });
+		const sourceGrant = createHash('sha256').update(text).digest('hex');
+		const path = join(dir, `${sourceGrant}.json`);
+		writeFileSync(path, text, { mode: 0o600 });
+		writeFileSync(join(fx.agentDir, 'host-services.jsonc'), JSON.stringify({ services: { [service]: { builtin: service } } }));
+		const commands = graph === 'research' ? undefined : [{ id: 'one', name: 'Compare', ownedPaths: [join(fx.workspace, 'out')],
+			command: { executable: 'python3', args: ['-c', 'pass'], cwd: fx.workspace } }];
+		const run = await fx.init(graph, { sourceGrant, commands });
+		// Backdate the store's retry deadline; the tool still uses its real clock.
+		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB, now: () => new Date(Date.now() - 60_000) });
+		try {
+			if (graph === 'research') {
+				const identity = createHeadlessAcpxAttemptIdentity({ ...run, role: 'thinker', modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: 'pi' });
+				store.beginRuntimeAttempt({ identity, sessionId: 'split', requestId: null, policyDigest: store.policy(run.runId).digest });
+				store.settleRuntimeAttempt({ attemptKey: identity.attemptKey, outcome: { kind: 'exited', exitCode: 0 },
+					candidate: { kind: 'research', answer: store.retainRuntimeContent(Buffer.from('split')), sources: [] },
+					observation: { sessionId: 'split', requestId: '1', sessionOrigin: 'created', captureStatus: 'complete', manifest: null } });
+				const result = await fx.execute({ ...run, op: 'decide', decision: 'accepted', reason: 'single question', autoDispatch: true,
+					payload: { slices: [{ id: 'one', name: 'Compare', task: 'compare' }] } });
+				assert.equal(result.error, undefined);
+				assert.deepEqual(store.authorizedSuccessors(run.runId, 'owner'), []);
+			}
+			assert.equal(fx.launches, 0);
+			assert.match(String((await fx.execute({ op: 'next', runId: run.runId, sourceGrant })).error), /init-only/);
+			const page = await fx.execute({ op: 'next', runId: run.runId, compact: true });
+			assert.ok(Array.isArray(page.actions));
+			const action = record(page.actions[0]);
+			assert.equal(action.requiredHostService, service);
+			const dispatch = record(action.dispatch);
+			assert.equal(dispatch.hostServices, undefined);
+			assert.match(String((await fx.execute(dispatch)).error), /source_denied/);
+			const request = { ...dispatch, hostServices: [service] };
+			process.env.PI_WAVE_VM_NETWORK = 'nat';
+			assert.match(String((await fx.execute(request)).error), /source_denied/);
+			delete process.env.PI_WAVE_VM_NETWORK;
+			rmSync(path);
+			assert.match(String((await fx.execute(request)).error), /source_denied/);
+			assert.equal(fx.launches, 0);
+			assert.equal(store.next(run.runId).operations[0].transient_attempts, 0);
+			writeFileSync(path, text, { mode: 0o600 });
+			const result = await fx.execute(request);
+			assert.equal(result.error, undefined, String(result.error));
+			assert.equal(fx.launches, 1);
+			assert.ok(fx.invocations.includes(graph === 'research' ? 'WAVE_RPC_URL' : 'WAVE_SNAPSHOT_URL'));
+			assert.match(fx.task, graph === 'research' ? /call_service.*wave-collection.*page/ : /\/inputs\/service-wave-collection/);
+			assert.match(fx.task, /"publicSources":\["catalog"\]/);
+			assert.doesNotMatch(fx.task, /catalog\.example|foreignId|wave-sources|WAVE_COLLECTION_KEY|graph\.db|127\.0\.0\.1/);
+			assert.ok(!fx.task.includes(sourceGrant) && !fx.task.includes(fx.agentDir));
+			const attemptKey = String(record(result.attempt).attemptKey);
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', error: 'worker timeout', exitCode: null } });
+			assert.ok(store.retryRuntimeAttempt({ runId: run.runId, operationId: String(dispatch.operationId) }).retry);
+			assert.deepEqual(store.authorizedReplacements(run.runId, 'owner'), []);
+			const retry = await fx.execute({ op: 'next', runId: run.runId, compact: true });
+			assert.ok(Array.isArray(retry.actions));
+			const retryAction = record(retry.actions[0]);
+			const retryDispatch = record(retryAction.dispatch);
+			assert.equal(retryAction.requiredHostService, service);
+			assert.equal(retryDispatch.hostServices, undefined);
+			assert.match(String((await fx.execute(retryDispatch)).error), /source_denied/);
+			assert.equal(fx.launches, 1);
+			const retried = await fx.execute({ ...retryDispatch, hostServices: [service] });
+			assert.equal(retried.error, undefined, String(retried.error));
+			assert.equal(fx.launches, 2);
 		} finally { store.close(); }
 	} finally { fx.cleanup(); }
 });

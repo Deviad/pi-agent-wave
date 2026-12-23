@@ -36,6 +36,10 @@ function parseService(name, raw) {
 	const where = `service ${name}`;
 	if (!NAME.test(name)) refuse(where, "name must match ^[a-z][a-z0-9-]{0,31}$");
 	if (!isRecord(raw)) refuse(where, "must be an object");
+	if (name === 'wave-collection') {
+		if (raw.builtin !== name || Object.keys(raw).length !== 1) refuse(where, '[source_denied] register the built-in collector only');
+		return { name, description: 'Bounded public source evidence', start: {}, env: {}, readyTimeoutSeconds: 5 };
+	}
 	if (typeof raw.description !== "string" || !raw.description.trim()) refuse(`${where}.description`, "is required");
 	if (!isRecord(raw.start) || Object.keys(raw.start).length === 0) refuse(`${where}.start`, "must map at least one platform to a command");
 	const start = {};
@@ -85,6 +89,7 @@ export function attachHostServices(services, names, platform = process.platform)
 		seen.add(name);
 		const service = services.find((candidate) => candidate.name === name);
 		if (!service) refuse(`service ${name}`, `is not registered${services.length ? ` (registered: ${services.map((entry) => entry.name).join(", ")})` : ""}`);
+		if (name === 'wave-collection') refuse(name, '[source_denied] an authorized source dispatch is required');
 		const command = service.start[platform];
 		if (!command) refuse(`service ${name}`, `has no start entry for ${platform}`);
 		return { name, description: service.description, executable: command.executable, args: command.args, env: service.env, readyTimeoutSeconds: service.readyTimeoutSeconds };

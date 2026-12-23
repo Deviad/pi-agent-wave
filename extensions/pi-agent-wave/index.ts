@@ -43,7 +43,7 @@ import { ORPHAN_RECOVERY, runLiveness } from "./lib/liveness.ts";
 import { assertRunDirectory, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { resolveAgentDir, resolveVmImages } from "./lib/agent-paths.mjs";
 import { syncClaudeHeaders } from "./lib/claude-auth-config.ts";
-import { attachHostServices, loadHostServices, resolveHostServicesPath, type AttachedHostService } from "./lib/host-services.mjs";
+import { collectionProtocol, dispatchServices } from './lib/collection-dispatch.ts';
 import type { AgentRow, VisibleTransport } from "./store.ts";
 import type { GraphKind, ModelPolicyInput, OperationalCommandSpec, OperationRow, ResolvedPolicy, RunInputDeclaration, RunState } from "./types.ts";
 
@@ -219,6 +219,7 @@ const GraphParams = Type.Object({
 	graph: Type.Optional(Type.Union([Type.Literal("build"), Type.Literal("research"), Type.Literal("operations")])),
 	task: Type.Optional(Type.String()),
 	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false }))),
+	sourceGrant: Type.Optional(Type.String({ pattern: '^[0-9a-f]{64}$', description: 'Init only: exact operator-approved source digest for research or operations. Explicitly attach wave-collection to each search dispatch.' })),
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Repository checkout. For repository builds use this or default to cwd; omit workspaceRoot.' })),
 	/** Repository build workspace model, frozen at init: 'projection' (default) keeps the detached worktree and journals accepted postimages; 'branch' commits the operator's whole working state as a baseline on a run-owned feature branch and commits each acceptance, so successors start from the tip. */
@@ -456,6 +457,7 @@ export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string
 }
 
 interface RunInitializationRequest {
+	readonly sourceGrant?: string;
 	readonly reviewPaths?: readonly string[];
 	readonly previousRunId?: string;
 	readonly evidenceOnly?: boolean;
@@ -472,7 +474,7 @@ interface RunInitializationRequest {
 
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
-	const options = { reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
+	const options = { sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	if (validated.root) {
 		if (request.dispatchWorkspaceRoot !== undefined) throw new Error('Conflicting roots: for repository tasks omit workspaceRoot and use dispatchWorkspaceRoot; for home mode omit dispatchWorkspaceRoot.');
@@ -1411,13 +1413,14 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
 				const collector = ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 				const progress = (kind: string, details: Record<string, unknown>) => onUpdate?.(textResult({ kind, ...details }));
+				if (params.sourceGrant !== undefined && params.op !== 'init') throw new Error('[source_denied] sourceGrant is init-only');
 				if (params.op === "init") {
 					// Direct/headless initialization is deterministic and never invokes the picker.
 					const policyInput: ModelPolicyInput = params.modelPolicy ?? { kind: "auto" };
 					const resolved = await resolvePolicy(policyInput, executor(pi));
 					const state = initializePreparedRun(graphStore, {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
-						reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
+						sourceGrant: params.sourceGrant, reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
 						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					}, resolved, ctx.cwd ?? process.cwd());
@@ -1495,9 +1498,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (!selectedModel) throw new Error(`operation ${operationId} has no selected model`);
 					// A parameter error, refused before anything is created: no run directory, record or retry.
 					const workflow = graphStore.autonomousWorkflow(runId);
-					const hostServices: AttachedHostService[] = params.hostServices
-						? attachHostServices(loadHostServices(resolveHostServicesPath(resolveAgentDir())), params.hostServices)
-						: [];
+					const requestedNetwork = process.env.PI_WAVE_VM_NETWORK ?? 'offline';
+					const hostServices = dispatchServices(resolveAgentDir(), runId, operation.node, workflow?.sourceGrant, params.hostServices, requestedNetwork);
 					const generation = graphStore.vmGeneration(runId);
 					const vmImages = generation?.images ?? resolveVmImages();
 					if (!generation && process.env.PI_WAVE_VM_IMAGES === undefined && !["Image", "noble-server-cloudimg-arm64-root.tar.xz"].every(name => statSync(join(vmImages, name), { throwIfNoEntry: false })?.isFile())) {
@@ -1511,7 +1513,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const homeRoot = run.workspace_root;
 					const review = graphStore.review(runId);
 					if (review && (!review.evidenceOnly || operation.node !== "review" || operation.read_only !== 1)) throw new Error("VM independent review requires evidenceOnly: true and read-only review");
-					const network = review ? "offline" : process.env.PI_WAVE_VM_NETWORK ?? "offline";
+					const network = review ? "offline" : requestedNetwork;
 					if (!["offline", "nat"].includes(network)) throw new Error("Invalid PI_WAVE_VM_NETWORK: expected offline or nat");
 					const resolver = network === "nat" ? process.env.PI_WAVE_VM_DNS : undefined;
 					const binding = JSON.stringify(generation ? { ...generation, network, resolver } : network === "offline" ? vmImages : { vmImages, network, resolver });
@@ -1662,6 +1664,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								const { capsule, inputBudget } = fitHistory(workflow.windows, selectedModel,
 									{ task: `${operation.task}\n`, story: storyContext, findings, briefs: briefSection, ownership: JSON.stringify(ownedPaths) },
 									{ ...context, objective: assignment === objective ? undefined : objective,
+										collection: workflow.sourceGrant ? collectionProtocol(operation.node) : undefined,
 										destinations: operation.node === 'source_search' ? ownedPaths : undefined }, documents, pages);
 								const pageData = JSON.stringify(pages);
 								const pagesDigest = Object.keys(pages).length ? createHash('sha256').update(pageData).digest('hex') : undefined;

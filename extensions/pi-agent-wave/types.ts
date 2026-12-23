@@ -140,6 +140,7 @@ export interface RunInput {
 }
 
 export interface RunInitializationOptions {
+	readonly sourceGrant?: string;
 	readonly reviewPaths?: readonly string[];
 	readonly previousRunId?: string;
 	readonly evidenceOnly?: boolean;

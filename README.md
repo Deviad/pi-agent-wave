@@ -98,6 +98,8 @@ Use **research** (`thinker_split → search → thinker_synthesize`) for a cited
 
 Use [**operations**](extensions/pi-agent-wave/README.md#operational-search-delegation) for declared commands and owned outputs (`source_search → thinker_synthesize → audit`). The join waits for every source. A `BLOCKED` source still blocks synthesis if another finishes successfully later. Check staged checkpoints before accepting `DONE`; only the supervisor supplies synthesis `DONE`, and an independent audit must pass.
 
+Research and operations work offline without public sources. Optional [source approval](extensions/pi-agent-wave/README.md#source-approval) binds an operator's named profiles to one run. You must still attach the service on each search dispatch, including retries. The current service checks authorization only; it reports a gap instead of fetching web pages.
+
 ### Where a worker actually runs
 
 The supervisor never executes a worker in its own process. `op=dispatch` builds one private run directory, materializes the task together with the evidence the worker may read, and hands off through a transport: `scripts/delegate.ts` picks `headless_delegate.py` or `herdr_delegate.py`, and those build the attempt and start it. A headless attempt runs under `headless_supervisor.py`, a supervisor process that owns the worker's PTY, its capture files and its live stream; a Herdr attempt gets a tab and a pane instead. Either way the worker itself is started as `agentfs run --session <attempt-key> … node --experimental-strip-types scripts/acpx-worker.ts`, so the copy-on-write overlay exists before ACPX starts and the agent CLI never runs outside it.

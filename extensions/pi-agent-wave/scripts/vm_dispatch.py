@@ -6,6 +6,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -38,9 +39,22 @@ def validate_inputs(inputs, evidence_only):
 RPC_ENV = {'WAVE_RPC_URL': 'http://127.0.0.1:{port}/exchange'}
 
 
+def launch_service(root, service, *, interactive=False):
+    from host_service_launcher import start_service
+    name = service['name']
+    collector = name == 'wave-collection'
+    environment = {'PATH': '/usr/bin:/bin', 'HOME': str(root / name)} if interactive or collector else None
+    headers = {}
+    if collector:
+        key = secrets.token_hex(32)
+        environment['WAVE_COLLECTION_KEY'] = key
+        headers['X-Wave-Collection'] = key
+    return dict(start_service(service, root, environment=environment), headers=headers)
+
+
 @contextmanager
 def interactive_services(root, services):
-    from host_service_launcher import start_service, stop_all, wait_ready, write_running
+    from host_service_launcher import stop_all, wait_ready, write_running
     running = {}
 
     def exchange(name, message):
@@ -52,7 +66,7 @@ def interactive_services(root, services):
             raise ValueError('interactive service exited')
         connection = HTTPConnection('127.0.0.1', entry['port'], timeout=5)
         try:
-            connection.request('POST', '/exchange', body=message.encode(), headers={'Content-Type': 'text/plain; charset=utf-8'})
+            connection.request('POST', '/exchange', body=message.encode(), headers={'Content-Type': 'text/plain; charset=utf-8', **entry['headers']})
             response = connection.getresponse()
             data = response.read(4097)
             if response.status != 200 or len(data) > 4096 or entry['process'].poll() is not None:
@@ -67,7 +81,7 @@ def interactive_services(root, services):
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,54}', name) or name in running
                     or service['env'] != RPC_ENV):
                 raise ValueError('invalid interactive service')
-            entry = start_service(service, root, environment={'PATH': '/usr/bin:/bin', 'HOME': str(root / name)})
+            entry = launch_service(root, service, interactive=True)
             running[name] = entry
             write_running(root, list(running.values()))
             if wait_ready(entry):
@@ -81,7 +95,7 @@ def interactive_services(root, services):
 
 
 def service_inputs(root, services, inputs):
-    from host_service_launcher import start_service, stop_all, wait_ready, write_running
+    from host_service_launcher import stop_all, wait_ready, write_running
     result = dict(inputs)
     for service in services:
         key = 'service-' + service['name']
@@ -90,14 +104,14 @@ def service_inputs(root, services, inputs):
             raise ValueError('VM requires distinct snapshot services')
         result[key] = ''
     for service in services:
-        entry = start_service(service, root)
+        entry = launch_service(root, service)
         try:
             write_running(root, [entry])
             if wait_ready(entry) or entry['process'].poll() is not None:
                 raise ValueError('snapshot service unavailable')
             connection = HTTPConnection('127.0.0.1', entry['port'], timeout=5)
             try:
-                connection.request('GET', '/snapshot')
+                connection.request('GET', '/snapshot', headers=entry['headers'])
                 response = connection.getresponse()
                 if response.status != 200 or entry['process'].poll() is not None:
                     raise ValueError('snapshot service failed')

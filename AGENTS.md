@@ -8,6 +8,8 @@ Ordinary autonomous workflows ([technical contract](specification.md#autonomous-
 
 For research and operations, use accepted source reports and record known coverage and unresolved conflicts as decision data. Research needs citations, not a verdict. Operations must join every source; a `BLOCKED` result cannot be outweighed by a later `DONE`. Verify declared checkpoints against staged content and supply synthesis `DONE` only after reconciling all mandatory outputs.
 
+An operator's [source approval](extensions/pi-agent-wave/README.md#source-approval) is single-use, not a launch grant. Only explicitly attach `wave-collection` on approved `search` or `source_search` dispatches, including retries. Keep guests offline. A denied or unavailable reader reports a gap, never evidence of zero matches.
+
 Follow [Before dispatch](extensions/pi-agent-wave/README.md#before-dispatch). VM independent review is read-only: repository build init with `reviewPaths` and `evidenceOnly:true`, no terminal, named inputs, services or briefs. Use an ordinary build for executed tests. Never request host commands or arbitrary host paths. For ordinary workers freeze inputs at init or attach explicitly authorized supported services.
 
 Fix dispatch prerequisites before launch; a pre-launch block is not a failed attempt. Ownership refusals are permanent; use a fresh run for changed scope, never feedback. On denied authorization stop for operator guidance, never switch models. Accept credible build review `FAIL` with findings for repair. Reserve `retry` for eligible failures or interruptions on the frozen route, not semantic verdicts.

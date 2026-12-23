@@ -12,6 +12,7 @@ import { resolveAgentDir } from './lib/agent-paths.mjs';
 import { renderCapsule, sourceObservation, workflowOwnership, type SourceOutputs, type WorkflowFact } from './lib/workflow-capsule.ts';
 import { freezeWindows } from './lib/workflow-window.ts';
 import { freezeSkills } from './lib/workflow-skills.ts';
+import { claimSources } from './lib/collection-grant.ts';
 import { eligible, readWorkflow } from './lib/workflow-eligibility.ts';
 import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
 import { automaticTransportFailure, classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
@@ -1498,7 +1499,13 @@ export class GraphStore {
 		const inputs = parseRunInputs(options.inputs ?? []);
 		const runId = `run_${randomUUID()}`;
 		const original = graphDefinition(graph);
-		const workflow = eligible(graph, Boolean(options.reviewPaths)) ? { autonomousWorkflow: { version: 1, windows: freezeWindows(policy.routes.flatMap(route => route.chain)), skills: freezeSkills(resolveAgentDir()) } } : {};
+		if (options.sourceGrant !== undefined && (graph === 'build' || options.reviewPaths || inputs.some(i => i.name === 'service-wave-collection') ||
+			(process.env.PI_WAVE_VM_NETWORK ?? 'offline') !== 'offline')) {
+			throw new Error('[source_denied] Use an offline research or operations run without a conflicting snapshot input.');
+		}
+		const resources = eligible(graph, Boolean(options.reviewPaths)) ? {
+			version: 1, windows: freezeWindows(policy.routes.flatMap(route => route.chain)), skills: freezeSkills(resolveAgentDir()),
+		} : undefined;
 		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
 		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
 		const review: Review | undefined = options.reviewPaths ? { ...freezeReview(this.dbPath, dispatchRoot!, options.reviewPaths, task, inputs, options.evidenceOnly ?? false), previousRunId: options.previousRunId } : undefined;
@@ -1545,6 +1552,10 @@ export class GraphStore {
 			if (options.workspaceModel !== undefined && !repository) throw new Error('workspaceModel applies to repository build runs only');
 			if (workspaceModel === 'branch' && repository && !existsSync(join(repository, '.git'))) throw new Error('branch workspace model requires a Git root');
 			const workspace = repository ? { workspaceModel, buildTree: existsSync(join(repository, '.git')) ? (workspaceModel === 'branch' ? freezeBranchTree(this.dbPath, runId, repository, runBranchName(runId, story)) : freezeBuildTree(this.dbPath, runId, repository)) : null } : {};
+			const source = options.sourceGrant === undefined ? {} : {
+				sourceGrant: claimSources(resolveAgentDir(), options.sourceGrant, runId, { story, graph, task }),
+			};
+			const workflow = resources ? { autonomousWorkflow: { ...resources, ...source } } : {};
 			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace, ...workflow };
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
@@ -1687,7 +1698,8 @@ export class GraphStore {
 			const op = this.getOperation(operationId);
 			const attempt = this.db.query<{ attempt_key: string; examined_revision: string | null }, [string, string]>(
 				'SELECT attempt_key,examined_revision FROM runtime_attempts WHERE run_id=? AND operation_id=? ORDER BY rowid DESC LIMIT 1').get(runId, operationId);
-			if (op.run_id !== runId || !this.autonomousWorkflow(runId) || (expectedAttempt !== undefined && expectedAttempt !== attempt?.attempt_key)) {
+			const workflow = this.autonomousWorkflow(runId);
+			if (op.run_id !== runId || !workflow || (expectedAttempt !== undefined && expectedAttempt !== attempt?.attempt_key)) {
 				throw new Error('[workflow_stale_context] mismatched operation or attempt');
 			}
 			const journal = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_integrations'").get();
@@ -1712,7 +1724,7 @@ export class GraphStore {
 			const capsule = renderCapsule(op, run.task, audience, revision, inline);
 			if (pages && capsule.history.omitted.decisions) pages['@wave/history'] = JSON.stringify(facts);
 			if (run.graph_name === 'build') return capsule;
-			const sources = { frozenInputs: this.runInputs(runId).map(input => input.name), publicSources: [] };
+			const sources = { frozenInputs: this.runInputs(runId).map(input => input.name), publicSources: workflow.sourceGrant?.keys ?? [] };
 			const context = { ...capsule, sources, sliceId: op.slice_id };
 			if (op.node !== 'source_search') return context;
 			const candidate = audience === 'supervisor' ? this.runtimeAttemptByOperation(op.id)?.candidate : null;
@@ -2628,6 +2640,7 @@ export class GraphStore {
 				const advanced = this.getState(run.id);
 				if (advanced.status === "active" && advanced.currentNode !== state.currentNode) {
 					for (const successor of this.operations(run.id, true)) {
+						if (successor.node === 'search' && this.autonomousWorkflow(run.id)?.sourceGrant) continue;
 						if (successor.status === "pending" && successor.read_only === 1) this.event({ runId: run.id, operationId: successor.id, type: "successor_authorized", payload: { decision: input.attemptKey } });
 					}
 				}
