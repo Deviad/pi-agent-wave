@@ -1,11 +1,13 @@
 import { activeProgress, renderProgress } from './lib/vm-progress.ts';
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { GraphStore } from "./store.ts";
 import { modelPolicyLabel } from "./herdr.ts";
 import { classifyFailure } from "./retry.ts";
 import { turnEndFor } from "./lib/turn-end.ts";
 import { attemptDiagnosis, blockerFor, workerLifecycle } from "./lib/worker-lifecycle.ts";
-import { ORPHAN_RECOVERY, readProcessTable, runLiveness } from "./lib/liveness.ts";
+import { ORPHAN_RECOVERY, readProcessTable, runLiveness, workerLiveness } from "./lib/liveness.ts";
 import { candidateArgument, verdictGuidance } from "./graph-core.ts";
 
 const TASK_PREVIEW_CHARS = 120;
@@ -68,6 +70,48 @@ function eventPolicy(payload: Record<string, unknown>): PolicyEvent | undefined 
 	const value = payload.policy;
 	if (value && typeof value === "object") return value as PolicyEvent;
 	return "selectedModel" in payload || "policyDigest" in payload ? (payload as PolicyEvent) : undefined;
+}
+
+export interface UncollectedFinishedOperation {
+	readonly operationId: string;
+	readonly node: string;
+	readonly agentName: string;
+	readonly attemptKey: string;
+	readonly evidence: "result-file-present" | "worker-process-gone";
+}
+
+/**
+ * Unsettled operations whose worker has already finished (result file present) or provably exited
+ * (`worker-process-gone`) without this session having captured them. Reporting only: never settles anything.
+ */
+export function uncollectedFinishedOperations(
+	store: GraphStore,
+	runId: string,
+	options: { processes?: () => readonly string[] | null; nowMs?: number } = {},
+): UncollectedFinishedOperation[] {
+	const out: UncollectedFinishedOperation[] = [];
+	const agents = store.agents(runId);
+	const processes = options.processes ?? readProcessTable;
+	const nowMs = options.nowMs ?? Date.now();
+	for (const operation of store.operations(runId, true)) {
+		// Match manual collection's registration guard; pending operations cannot be collected.
+		if (operation.status !== "running") continue;
+		const attempt = store.runtimeAttemptByOperation(operation.id);
+		if (!attempt || attempt.runId !== runId || attempt.agentId !== operation.agent_id || attempt.outcome || attempt.supersededAt) continue;
+		if (store.collectionState(attempt.attemptKey).failedAt !== null) continue;
+		const agent = agents.find((row) => row.id === attempt.agentId && row.acpx_attempt_key === attempt.attemptKey);
+		if (!agent || typeof agent.acpx_cancel_script !== "string" || !agent.acpx_cancel_script) continue;
+		const resultPath = join(dirname(agent.acpx_cancel_script), "worker-result.json");
+		if (existsSync(resultPath)) {
+			out.push({ operationId: operation.id, node: operation.node, agentName: agent.name, attemptKey: attempt.attemptKey, evidence: "result-file-present" });
+			continue;
+		}
+		const liveness = workerLiveness(agent, processes, nowMs);
+		if (liveness.state === "orphaned") {
+			out.push({ operationId: operation.id, node: operation.node, agentName: agent.name, attemptKey: attempt.attemptKey, evidence: "worker-process-gone" });
+		}
+	}
+	return out;
 }
 
 /**
@@ -181,6 +225,13 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 	const correction = strandedCorrectionCall(store, runId);
 	if (correction) {
 		lines.push("", `stranded: ${correction.note}`, `op=correct runId=${runId} operationId=${correction.operationId} candidateId=${correction.candidateId} verdict=${correction.verdict} reason="${correction.reason}"`);
+	}
+	const uncollected = uncollectedFinishedOperations(store, runId, { processes: options.processes });
+	if (uncollected.length > 0) {
+		lines.push("", "uncollected worker results (finished; this session does not capture them automatically):");
+		for (const item of uncollected) {
+			lines.push(`${item.operationId} | node=${item.node} | agent=${item.agentName} | evidence=${item.evidence} | next=call delegate_graph with op="collect" runId="${runId}" operationId="${item.operationId}", then review with op="status" and record op="decide"`);
+		}
 	}
 	return lines.join("\n");
 }

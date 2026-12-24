@@ -10,7 +10,7 @@ import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
 import { renderStatus } from '../commands.ts';
 import { blockerFor, lifecycleFor } from '../lib/worker-lifecycle.ts';
 import assert from 'node:assert/strict';
-import { ensureViewer, viewerLabel, viewerState, terminalText } from '../lib/worker-view.ts';
+import { ensureViewer, viewerExitDecision, viewerLabel, viewerState, terminalText } from '../lib/worker-view.ts';
 
 const view = { workspace: 'w1', db: '/private/db', key: 'attempt', role: 'reviewer' };
 
@@ -82,6 +82,7 @@ test('viewer starts unfocused once across resume, never passes task or identity 
 	assert.ok(await ensureViewer(input, run));
 	assert.deepEqual(commands.map(x => x[1]), ['list','create','run','list']);
 	assert.doesNotMatch(commands[2].join(' '), /injected/);
+	assert.ok(commands[1].includes(`WAVE_VIEW_AGENT=wave-reviewer-${viewerLabel(input).slice(-8)}`));
 	assert.notEqual(viewerLabel(view), viewerLabel({...view, db: '/other'}));
 });
 
@@ -103,4 +104,22 @@ test('only successful capture exits, not failure, cancellation or empty exit', (
 	assert.equal(viewerState({ ...row, kind: 'exited', candidate_id: 'candidate', decision: 'accepted' }).viewer, 'close');
 	for (const kind of ['failed','cancelled','interrupted','exited']) assert.equal(viewerState({ ...row, kind }).viewer, 'dismiss');
 	assert.equal(terminalText('\x1b]52;bad\x07\r\u009b'), ']52;bad');
+});
+
+test('viewerExitDecision closes terminal states, times dismiss and stale states, and never times out Running', () => {
+	assert.equal(viewerExitDecision({ label: 'Saved — awaiting decision', viewer: 'close' }, { elapsedInPhaseMs: 0 }).action, 'exit');
+	assert.equal(viewerExitDecision({ label: 'Cancelled', viewer: 'dismiss' }, { elapsedInPhaseMs: 0, dismissGraceMs: 120_000 }).action, 'exit');
+	const nearlyDone = viewerExitDecision({ label: 'Failed', viewer: 'dismiss' }, { elapsedInPhaseMs: 119_999, dismissGraceMs: 120_000, pollMs: 1000 });
+	assert.equal(nearlyDone.action, 'wait');
+	if (nearlyDone.action === 'wait') assert.ok(nearlyDone.delayMs <= 1);
+	assert.equal(viewerExitDecision({ label: 'Failed', viewer: 'dismiss' }, { elapsedInPhaseMs: 120_000, dismissGraceMs: 120_000 }).action, 'exit');
+	assert.equal(viewerExitDecision({ label: 'Failed', viewer: 'dismiss' }, { elapsedInPhaseMs: 0, dismissGraceMs: 0 }).action, 'exit');
+	const dismissDefault = { label: 'Failed', viewer: 'dismiss' } as const;
+	assert.equal(viewerExitDecision(dismissDefault, { elapsedInPhaseMs: 0 }).action, 'wait');
+	assert.equal(viewerExitDecision(dismissDefault, { elapsedInPhaseMs: 119_000 }).action, 'wait');
+	assert.equal(viewerExitDecision(dismissDefault, { elapsedInPhaseMs: 120_000 }).action, 'exit');
+	const staleDefault = { label: 'Unknown', viewer: 'refresh' } as const;
+	assert.equal(viewerExitDecision(staleDefault, { elapsedInPhaseMs: 599_999 }).action, 'wait');
+	assert.equal(viewerExitDecision(staleDefault, { elapsedInPhaseMs: 600_000 }).action, 'exit');
+	assert.equal(viewerExitDecision({ label: 'Running', viewer: 'refresh' }, { elapsedInPhaseMs: 10_000_000 }).action, 'wait');
 });

@@ -203,6 +203,7 @@ export class SupervisorMessenger {
 	private readonly entries = new Map<string, Entry>();
 	/** Confirmations for messages this session gave up waiting on, so a late start still counts. */
 	private readonly lapsed = new Map<string, Entry>();
+	private currentPredicate: (details: SupervisorMessageDetails) => boolean = () => true;
 	private session: MessengerSession | null = null;
 	private compacting = false;
 	private readonly ackTimeoutMs: number;
@@ -230,12 +231,9 @@ export class SupervisorMessenger {
 				return false;
 			}
 			if (details && !current(details)) {
-				const entry = this.entries.get(details.deliveryKey);
-				if (entry) {
-					clearTimeout(entry.timer);
-					entry.ackWaiter?.('held');
-					this.entries.delete(details.deliveryKey);
-				}
+				const entry = this.entries.get(details.deliveryKey) ?? this.lapsed.get(details.deliveryKey);
+				if (entry) this.discard(details.deliveryKey, entry);
+				else if (this.lapsed.has(details.deliveryKey)) this.lapsed.delete(details.deliveryKey);
 				return false;
 			}
 			if (index > lastAnswer && (message.role === 'user' || message.role === 'custom')) mixed = true;
@@ -272,6 +270,42 @@ export class SupervisorMessenger {
 		this.session = null;
 	}
 
+	/** Supplies the store-backed currency check used before any entry is (re)sent. Survives reset(). */
+	setCurrentPredicate(predicate: (details: SupervisorMessageDetails) => boolean): void {
+		this.currentPredicate = predicate;
+	}
+
+	/** Drops matching entries from both entries and lapsed without confirming them to the store. */
+	cancelWhere(predicate: (message: SupervisorMessage) => boolean): number {
+		let cancelled = 0;
+		for (const [key, entry] of [...this.entries]) {
+			if (!predicate(entry.message)) continue;
+			if (this.discard(key, entry)) cancelled++;
+		}
+		for (const [key, entry] of [...this.lapsed]) {
+			if (!predicate(entry.message)) continue;
+			if (this.discard(key, entry)) cancelled++;
+		}
+		return cancelled;
+	}
+
+	/** Removes an entry from both maps, stops its timer, and releases any submit waiter as not-acknowledged. */
+	private discard(key: string, entry: Entry): boolean {
+		let removed = false;
+		if (this.entries.get(key) === entry) { this.entries.delete(key); removed = true; }
+		if (this.lapsed.get(key) === entry) { this.lapsed.delete(key); removed = true; }
+		if (entry.timer) clearTimeout(entry.timer);
+		entry.timer = undefined;
+		const waiter = entry.ackWaiter;
+		entry.ackWaiter = undefined;
+		waiter?.("not-acknowledged");
+		return removed;
+	}
+
+	private isCurrentMessage(entry: Entry): boolean {
+		try { return this.currentPredicate(entry.message.details); } catch { return false; }
+	}
+
 	/** True while Pi is compacting. Observing an idle session ends the hold, so a missed end event cannot keep it. */
 	compactionHold(): boolean {
 		if (this.compacting && this.session?.isIdle()) this.endCompaction();
@@ -301,29 +335,33 @@ export class SupervisorMessenger {
 	private dispatch(entry: Entry): Promise<SubmissionResult> {
 		const session = this.session;
 		const key = entry.message.details.deliveryKey;
+		if (!this.isCurrentMessage(entry)) {
+			this.discard(key, entry);
+			return Promise.resolve("not-acknowledged");
+		}
 		if (!session) {
 			this.entries.delete(key);
 			return Promise.resolve("not-acknowledged");
 		}
+		const retry = entry.state === "retry-scheduled";
 		const idle = session.isIdle();
-		entry.state = idle ? "awaiting-start" : "queued";
+		const pending = idle ? "awaiting-start" : "queued";
+		entry.state = pending;
+		const unacknowledged = (keep: boolean) => {
+			if (this.entries.get(key) !== entry || entry.state !== pending) return;
+			this.entries.delete(key);
+			if (keep) this.lapsed.set(key, entry);
+			entry.ackWaiter?.("not-acknowledged");
+		};
 		if (!idle) {
-			try { session.send(entry.message); } catch { this.entries.delete(key); return Promise.resolve("not-acknowledged"); }
+			try { session.send(entry.message); } catch { unacknowledged(retry); return Promise.resolve("not-acknowledged"); }
 			return Promise.resolve("queued");
 		}
 		return new Promise<SubmissionResult>((resolve) => {
 			entry.ackWaiter = (result) => { entry.ackWaiter = undefined; if (entry.timer) clearTimeout(entry.timer); entry.timer = undefined; resolve(result); };
-			entry.timer = setTimeout(() => {
-				if (this.entries.get(key) !== entry || entry.state !== "awaiting-start") return;
-				this.entries.delete(key);
-				this.lapsed.set(key, entry);
-				entry.ackWaiter?.("not-acknowledged");
-			}, this.ackTimeoutMs);
+			entry.timer = setTimeout(() => unacknowledged(true), this.ackTimeoutMs);
 			entry.timer.unref?.();
-			try { session.send(entry.message); } catch {
-				this.entries.delete(key);
-				entry.ackWaiter?.("not-acknowledged");
-			}
+			try { session.send(entry.message); } catch { unacknowledged(retry); }
 		});
 	}
 
@@ -336,14 +374,11 @@ export class SupervisorMessenger {
 		this.advice.otherPrompt(false);
 		if (!details) return;
 		const key = details.deliveryKey;
-		let entry = this.entries.get(key);
-		if (!entry) {
-			// A late start of a copy this session stopped waiting for (abort without clearing the queue).
-			entry = this.lapsed.get(key);
-			if (!entry) return;
-			this.lapsed.delete(key);
-			this.entries.set(key, entry);
-		}
+		const entry = this.entries.get(key) ?? this.lapsed.get(key);
+		if (!entry) return;
+		if (!this.isCurrentMessage(entry)) { this.discard(key, entry); return; }
+		// A late start may acknowledge a copy this session stopped waiting for.
+		if (this.lapsed.delete(key)) this.entries.set(key, entry);
 		if (entry.state === "started" || entry.state === "provider-error") return;
 		if (entry.timer) clearTimeout(entry.timer);
 		entry.timer = undefined;
@@ -356,6 +391,8 @@ export class SupervisorMessenger {
 		if (message.role !== "assistant" || this.advice.answer(message)) return;
 		for (const [key, entry] of [...this.entries]) {
 			if (entry.state !== "started" && entry.state !== "provider-error") continue;
+			if (this.entries.get(key) !== entry) continue;
+			if (!this.isCurrentMessage(entry)) { this.discard(key, entry); continue; }
 			if (message.stopReason === "error") {
 				if (entry.state === "started") {
 					entry.state = "provider-error";
@@ -390,13 +427,13 @@ export class SupervisorMessenger {
 		if (this.entries.get(key) !== entry || entry.state !== "retry-scheduled") return;
 		if (this.compactionHold()) return; // `endCompaction` submits it.
 		void this.dispatch(entry).then((result) => {
-			// An idle session that did not start the resubmission counts as a further drop.
-			if (result === "not-acknowledged" && !this.entries.has(key)) {
-				const lapsed = this.lapsed.get(key) ?? entry;
-				lapsed.drops = Math.max(lapsed.drops, 2);
-				lapsed.state = "held";
+			// A timeout or failed retry send retains ownership. Cancellation also resolves the waiter but revokes ownership.
+			if (result === "not-acknowledged" && this.lapsed.get(key) === entry) {
+				if (!this.isCurrentMessage(entry)) { this.discard(key, entry); return; }
+				entry.drops = Math.max(entry.drops, 2);
+				entry.state = "held";
 				this.lapsed.delete(key);
-				this.entries.set(key, lapsed);
+				this.entries.set(key, entry);
 				this.session?.notify(`${summaryLine(entry.message.content, entry.message.details)}: waiting for you; it is sent with your next prompt`);
 			}
 		});
@@ -404,8 +441,9 @@ export class SupervisorMessenger {
 
 	/** An operator prompt started a run: held messages follow it. */
 	private release(): void {
-		for (const entry of this.entries.values()) {
+		for (const [key, entry] of [...this.entries]) {
 			if (entry.state !== "held") continue;
+			if (!this.isCurrentMessage(entry)) { this.discard(key, entry); continue; }
 			void this.dispatch(entry);
 		}
 	}

@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { GraphStore } from "../store.ts";
 import { Database } from "../sqlite.ts";
 import { closeRunTabs, type ExecResult } from "../herdr.ts";
+import { viewerLabel } from "../lib/worker-view.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
 
@@ -41,6 +42,16 @@ function fakeHerdr(tabs: { tab_id: string; label: string }[]) {
 const RUN = "run_11111111-2222-3333-4444-555555555555";
 
 describe("closing a run's worker tabs", () => {
+	test("duplicate recorded IDs produce just one close and one report", async () => {
+		const herdr = fakeHerdr([{ tab_id: "7", label: `${RUN}-current` }]);
+		const report = await closeRunTabs(RUN, [
+			{ name: "a", transport: "herdr", tab_id: "7" },
+			{ name: "b", transport: "herdr", tab_id: "7" },
+		], herdr.exec);
+		assert.deepEqual(herdr.calls, [["tab", "list"], ["tab", "close", "7"]]);
+		assert.deepEqual(report, [{ agentName: "a", tabId: "7", outcome: "closed" }]);
+	});
+
 	test("closes every recorded tab that still carries this run's label, and nothing else", async () => {
 		const herdr = fakeHerdr([
 			{ tab_id: "w1:t1", label: "1" },
@@ -67,6 +78,46 @@ describe("closing a run's worker tabs", () => {
 		const report = await closeRunTabs(RUN, [{ name: "a", transport: "herdr", tab_id: "w1:tB" }], async () => ({ exitCode: 1, stdout: "", stderr: "herdr: socket unavailable" }));
 		assert.deepEqual(report.map((item) => item.outcome), ["failed"]);
 		assert.match(String(report[0].detail), /tab list unavailable: herdr: socket unavailable/);
+	});
+
+	test("closes open headless viewer tabs by exact viewerLabel when viewerDbPath is given", async () => {
+		const key = `${RUN}:op_1:0`;
+		const label = viewerLabel({ db: "/tmp/test-dg.db", key, role: "implementer" });
+		const herdr = fakeHerdr([
+			{ tab_id: "w1:v1", label },
+			{ tab_id: "w1:v2", label: "Wave reviewer deadbeefdeadbeef" },
+			{ tab_id: "w1:v3", label: `${label} extra` },
+		]);
+		const agents = [{ name: "w1", transport: "headless" as const, tab_id: null, role: "implementer", acpx_attempt_key: key }];
+		const report = await closeRunTabs(RUN, agents, herdr.exec, { viewerDbPath: "/tmp/test-dg.db" });
+		assert.deepEqual(report.map((item) => [item.agentName, item.tabId, item.outcome]), [["w1", "w1:v1", "closed"]]);
+		assert.deepEqual(herdr.tabs.map((tab) => tab.tab_id), ["w1:v2", "w1:v3"]);
+
+		// Non-matching hash: viewer matching pushes no report entry when no exact viewer tab is open.
+		const wrong = fakeHerdr([{ tab_id: "w1:v4", label: label.slice(0, -1) + (label.endsWith("0") ? "1" : "0") }]);
+		const reportWrong = await closeRunTabs(RUN, agents, wrong.exec, { viewerDbPath: "/tmp/test-dg.db" });
+		assert.deepEqual(reportWrong, []);
+		assert.equal(wrong.tabs.length, 1);
+
+		// Without options the old behavior is unchanged.
+		const legacy = await closeRunTabs(RUN, agents, herdr.exec);
+		assert.deepEqual(legacy, []);
+		assert.deepEqual(herdr.tabs.map((tab) => tab.tab_id), ["w1:v2", "w1:v3"]);
+	});
+
+	test("mixed herdr and headless run closes both recorded and viewer tabs at most once each", async () => {
+		const key = `${RUN}:op_2:0`;
+		const label = viewerLabel({ db: "/tmp/test-dg.db", key, role: "reviewer" });
+		const herdr = fakeHerdr([
+			{ tab_id: "w1:h1", label: `${RUN}-op_a: implementer [auto] @ m` },
+			{ tab_id: "w1:v1", label },
+		]);
+		const report = await closeRunTabs(RUN, [
+			{ name: "herdr-worker", transport: "herdr", tab_id: "w1:h1" },
+			{ name: "headless-worker", transport: "headless", tab_id: null, role: "reviewer", acpx_attempt_key: key },
+		], herdr.exec, { viewerDbPath: "/tmp/test-dg.db" });
+		assert.deepEqual(report.map((item) => [item.agentName, item.tabId, item.outcome]), [["herdr-worker", "w1:h1", "closed"], ["headless-worker", "w1:v1", "closed"]]);
+		assert.deepEqual(herdr.tabs, []);
 	});
 });
 

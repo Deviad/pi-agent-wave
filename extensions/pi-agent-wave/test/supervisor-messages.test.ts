@@ -309,3 +309,161 @@ describe("supervisor messenger", () => {
 		assert.equal(messenger.state("k10"), null);
 	});
 });
+
+describe("stale run suppression", () => {
+	for (const staleAt of ["start", "answer", "provider recovery"]) {
+		test(`currency lost at ${staleAt} prevents confirmation`, async () => {
+			const messenger = new SupervisorMessenger();
+			const message = wake("stale");
+			let current = true, confirmed = 0;
+			messenger.attach(session(false));
+			messenger.setCurrentPredicate(() => current);
+			await messenger.submit(message, () => confirmed++);
+			current = staleAt !== "start";
+			messenger.messageStart(started(message));
+			if (staleAt === "provider recovery") messenger.messageEnd({ role: "assistant", stopReason: "error" });
+			current = staleAt === "start"; // A rejected start cannot be revived by later currency.
+			messenger.messageEnd({ role: "assistant", stopReason: "stop" });
+			assert.equal(confirmed, 0);
+			assert.equal(messenger.state("stale"), null);
+		});
+	}
+
+	for (const idle of [true, false]) {
+		test(`throwing ${idle ? "idle" : "busy"} retry stays held until the next prompt`, async (t) => {
+			const messenger = new SupervisorMessenger({ dropRetryMs: 1 });
+			t.after(() => messenger.reset());
+			const s = session(false);
+			messenger.attach(s);
+			const message = wake("command", "resume");
+			let confirmations = 0;
+			await messenger.submit(message, () => confirmations++);
+			s.idle = idle;
+			const send = s.send;
+			s.send = () => { throw new Error("retry refused"); };
+			messenger.agentSettled();
+			await tick(20);
+			assert.equal(messenger.state("command"), "held");
+			assert.equal(s.notes.length, 1);
+			assert.equal(confirmations, 0);
+			s.send = send;
+			messenger.messageStart({ role: "user" });
+			assert.equal(s.sent.length, 2);
+			messenger.messageStart(started(message));
+			messenger.messageEnd({ role: "assistant", stopReason: "stop" });
+			assert.equal(confirmations, 1);
+		});
+	}
+
+	for (const action of ["cancel", "reset", "replace", "timeout"]) {
+		test(`idle retry continuation respects ${action} with a still-current predicate`, async (t) => {
+			const messenger = new SupervisorMessenger({ dropRetryMs: 1, ackTimeoutMs: action === "timeout" ? 5 : 5000 });
+			t.after(() => messenger.reset());
+			const s = session(false);
+			messenger.attach(s);
+			await messenger.submit(wake("retry"));
+			s.idle = true;
+			messenger.agentSettled();
+			await tick(20);
+			if (action === "timeout") {
+				// The retry timer itself may have run late under load. Give its new acknowledgement timer a turn.
+				await tick(15);
+				assert.equal(messenger.state("retry"), "held");
+				return;
+			}
+			assert.equal(messenger.state("retry"), "awaiting-start");
+			if (action === "reset") messenger.reset();
+			else assert.equal(messenger.cancelWhere(() => true), 1);
+			if (action === "replace") {
+				s.idle = false;
+				await messenger.submit(wake("retry"));
+			}
+			await Promise.resolve();
+			assert.equal(messenger.state("retry"), action === "replace" ? "queued" : null);
+			messenger.messageStart({ role: "user" });
+			assert.equal(s.sent.length, action === "replace" ? 3 : 2);
+		});
+	}
+	test("held entry for a cancelled run is never sent on user messageStart release, and predicate survives reset", async () => {
+		const s = session(false);
+		const messenger = new SupervisorMessenger({ ackTimeoutMs: 20, dropRetryMs: 5 });
+		messenger.attach(s);
+		let current = true;
+		messenger.setCurrentPredicate(() => current);
+		let confirmed = 0;
+		const message = wake("stale-held");
+		await messenger.submit(message, () => { confirmed += 1; });
+		messenger.agentSettled();
+		await tick(15);
+		messenger.agentSettled();
+		assert.equal(messenger.state("stale-held"), "held");
+		current = false;
+		messenger.reset();
+		assert.equal(messenger.state("stale-held"), null);
+		// Re-create a held entry, then verify predicate (still installed after reset) blocks release.
+		messenger.attach(s);
+		current = true;
+		void messenger.submit(message, () => { confirmed += 1; });
+		messenger.agentSettled();
+		await tick(15);
+		messenger.agentSettled();
+		assert.equal(messenger.state("stale-held"), "held");
+		current = false;
+		const sentBefore = s.sent.length;
+		messenger.messageStart({ role: "user" });
+		await tick(20);
+		assert.equal(s.sent.length, sentBefore, "non-current held message is discarded, never released");
+		assert.equal(messenger.state("stale-held"), null);
+		assert.equal(confirmed, 0, "discarded message is never confirmed");
+	});
+
+	test("cancelWhere removes entries from both maps, resolves submit waiter not-acknowledged, never confirms or resurrects", async () => {
+		const s = session(false);
+		const messenger = new SupervisorMessenger({ ackTimeoutMs: 15, dropRetryMs: 5 });
+		messenger.attach(s);
+		let confirmed = 0;
+		const message = wake("cancel-where-key");
+		const pending = messenger.submit(message, () => { confirmed += 1; });
+		// message_start before ack timeout clears the ack timer so entry is 'started'; use queued path too.
+		messenger.messageStart(started(message));
+		await pending;
+		assert.equal(messenger.cancelWhere((m) => m.details.runId === message.details.runId), 1);
+		assert.equal(messenger.cancelWhere((m) => m.details.runId === message.details.runId), 0);
+		assert.equal(messenger.state("cancel-where-key"), null);
+
+		// Queued entry cancelled before messageEnd and before agentSettled retry timer fires.
+		const s2 = session(false);
+		const m2 = new SupervisorMessenger({ ackTimeoutMs: 10, dropRetryMs: 5 });
+		m2.attach(s2);
+		let confirmed2 = 0;
+		const msg2 = wake("queued-cancel");
+		await m2.submit(msg2, () => { confirmed2 += 1; });
+		const before = s2.sent.length;
+		assert.equal(m2.cancelWhere(() => true), 1);
+		m2.agentSettled();
+		await tick(40);
+		m2.filterContext([{ role: "user" }, started(msg2)], () => false);
+		m2.messageStart(started(msg2)); // late message_start for a lapsed or discarded key
+		m2.messageEnd({ role: "assistant", stopReason: "stop" });
+		await tick(40);
+		assert.equal(m2.state("queued-cancel"), null);
+		assert.equal(s2.sent.length, before);
+		assert.equal(confirmed2, 0);
+	});
+
+	test("lapsed entry is not re-adopted by late message_start when non-current", async () => {
+		const s = session();
+		const messenger = new SupervisorMessenger({ ackTimeoutMs: 10, dropRetryMs: 5 });
+		messenger.attach(s);
+		let current = true;
+		messenger.setCurrentPredicate(() => current);
+		let confirmed = 0;
+		const message = wake("lapsed-stale");
+		assert.equal(await messenger.submit(message, () => { confirmed += 1; }), "not-acknowledged");
+		current = false;
+		messenger.messageStart(started(message));
+		messenger.messageEnd({ role: "assistant", stopReason: "stop" });
+		assert.equal(confirmed, 0);
+		assert.equal(messenger.state("lapsed-stale"), null);
+	});
+});

@@ -601,6 +601,8 @@ export async function cancelRunWorkers(graphStore: GraphStore, pi: ExtensionAPI,
 		}
 	}
 	const result = graphStore.cancelRunningOperations(runId, failed.length ? `${reason}; ${failed.map(item => item.agentName).join(", ")} could not be confirmed stopped` : reason);
+	graphStore.markRunCollectionNotified(runId);
+	supervisorMessenger.cancelWhere((message) => message.details.runId === runId);
 	return { runId, cancelled, failed, diagnostics, ...result, status: result.state.status, ...(await closeEndedRunTabs(graphStore, pi, runId)) };
 }
 
@@ -841,7 +843,11 @@ export function finalizeRunDirectory(graphStore: GraphStore, runId: string, priv
 async function closeEndedRunTabs(graphStore: GraphStore, pi: ExtensionAPI, runId: string): Promise<{ tabCleanup: TabCleanup[]; tabCleanupEvidencePath: string } | null> {
 	const status = graphStore.getState(runId).status;
 	if (status !== "cancelled" && status !== "terminal") return null;
-	const tabs = await closeRunTabs(runId, graphStore.agents(runId), executor(pi));
+	if (status === "cancelled") {
+		graphStore.markRunCollectionNotified(runId);
+		supervisorMessenger.cancelWhere((message) => message.details.runId === runId);
+	}
+	const tabs = await closeRunTabs(runId, graphStore.agents(runId), executor(pi), { viewerDbPath: graphStore.dbPath });
 	if (!tabs.length) return null;
 	const path = graphStore.retainRunEvidence(runId, `tab-cleanup-${status}.json`, `${JSON.stringify({ runId, status, at: new Date().toISOString(), tabs }, null, 2)}\n`);
 	return { tabCleanup: tabs, tabCleanupEvidencePath: path };
@@ -871,7 +877,7 @@ async function collectRuntimeAttempt(graphStore: GraphStore, pi: ExtensionAPI, r
 		const attempt = graphStore.settleRuntimeAttempt({ attemptKey, outcome: { kind: "failed", exitCode: null, error: reason } });
 		progress("runtime_attempt_failed", { runId, operationId, agentName: agent.name, attemptKey, diagnosticsPath: null, via: "orphaned" });
 		// The launcher that would have closed the worker's tab is gone with its directory.
-		const tabCleanup = await closeRunTabs(runId, [agent], executor(pi));
+		const tabCleanup = await closeRunTabs(runId, [agent], executor(pi), { viewerDbPath: graphStore.dbPath });
 		const cleanup = tabCleanup.length ? graphStore.retainRunEvidence(runId, `tab-cleanup-${operationId}.json`, `${JSON.stringify({ runId, operationId, reason, at: new Date().toISOString(), tabs: tabCleanup }, null, 2)}\n`) : null;
 		return { runId, operationId, agentName: agent.name, attempt, settled: true, candidate: null, reason, diagnosticsPath: null, cleanupEvidencePath: cleanup, tabCleanup, state: graphStore.getState(runId), operation: graphStore.getOperation(operationId) };
 	}
@@ -981,6 +987,7 @@ function sendSupervisorMessage(pi: ExtensionAPI, ctx: ExtensionContext, message:
 /** How long a manual `op=collect` waits for another process that is collecting the same attempt. */
 const MANUAL_COLLECT_LOCK_WAIT_MS = 10 * 60_000;
 let autoCollectorOwner: string | null = null;
+let autoCollectorOwns: ((runId: string) => boolean) | null = null;
 
 /**
  * Runs this process initialized for a supervisor that has no session identity. Such a run records no owner,
@@ -1024,6 +1031,7 @@ export function stopAutoCollector(): void {
 	autoCollector?.dispose();
 	autoCollector = null;
 	autoCollectorOwner = null;
+	autoCollectorOwns = null;
 }
 
 /**
@@ -1079,6 +1087,7 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 	}, collectIntervalMs());
 	autoCollector = collector;
 	autoCollectorOwner = owner;
+	autoCollectorOwns = (runId: string) => owned().includes(runId);
 	collector.start();
 	return collector;
 }
@@ -1970,6 +1979,13 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 	// The session's own account of Wave's messages: started, answered, dropped, or held during compaction.
 	pi.on("message_start", (event) => { supervisorMessenger.messageStart(event.message); });
 	pi.on("message_end", (event) => { supervisorMessenger.messageEnd(event.message); });
+	supervisorMessenger.setCurrentPredicate((details) => {
+		try {
+			if (details.runId && getStore().getRun(details.runId).status === 'cancelled') return false;
+			if (!autoCollectorOwner || !autoCollectorOwns) return details.kind !== 'worker-result' && details.kind !== 'worker-result-failed' && details.kind !== 'parked-summary';
+			return currentMessage(getStore(), details, autoCollectorOwns);
+		} catch { return false; }
+	});
 	pi.on('context', (event, ctx) => {
 		const { owner, sessionId } = collectorOwnerOf(ctx);
 		const owns = (runId: string) => owner === autoCollectorOwner && (sessionId !== null

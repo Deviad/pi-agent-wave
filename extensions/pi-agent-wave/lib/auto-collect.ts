@@ -303,6 +303,19 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 			if (!active()) break;
 			if (deps.runIds().includes(runId) && deps.store.getRun(runId).status === "active") await deps.replaceFailed(runId);
 		}
+		// Cancelled runs never wake the supervisor and are excluded from pendingCollectionNotifications;
+		// record their unnotified outcomes as skipped so the bookkeeping still converges.
+		for (const runId of owned) {
+			if (deps.store.getRun(runId).status !== "cancelled") continue;
+			for (const operation of deps.store.operations(runId, true)) {
+				const attempt = deps.store.runtimeAttemptByOperation(operation.id);
+				if (!attempt || attempt.supersededAt) continue;
+				const collection = deps.store.collectionState(attempt.attemptKey);
+				if (collection.notifiedAt || (!attempt.outcome && !collection.failedAt)) continue;
+				deps.store.markCollectionNotified(attempt.attemptKey);
+				report.skipped.push({ attemptKey: attempt.attemptKey, reason: "run-cancelled-before-delivery" });
+			}
+		}
 		const deliveries: Promise<boolean>[] = [];
 		for (const target of deps.store.pendingCollectionNotifications(owned)) {
 			if (!active()) break;

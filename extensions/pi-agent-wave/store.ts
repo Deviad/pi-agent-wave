@@ -414,16 +414,35 @@ function homeWorkspaceRoot(path: string, graph: GraphKind): string {
 
 export class FreshRunRequiredError extends Error {}
 
+const RECONCILIATION = Symbol("reconciliation");
+
 export class GraphStore {
 	readonly dbPath: string;
 	private readonly db: Database;
 	private readonly now: () => Date;
 	private readonly random: () => number;
 
-	constructor(options: StoreOptions = {}) {
+	/** A targeted repair must not migrate, link VM resources or recover unrelated branch rollbacks. */
+	static openForReconciliation(dbPath: string): Pick<GraphStore, "reconcileCancelledRunOperations" | "retainRunEvidence" | "close"> {
+		return new GraphStore({ dbPath }, RECONCILIATION);
+	}
+
+	constructor(options: StoreOptions = {}, mode?: typeof RECONCILIATION) {
 		this.dbPath = options.dbPath ?? process.env.DELEGATE_GRAPH_DB ?? DEFAULT_DB_PATH;
 		this.now = options.now ?? (() => new Date());
 		this.random = options.random ?? Math.random;
+		if (mode === RECONCILIATION) {
+			if (!statSync(this.dbPath).isFile()) throw new Error("reconciliation requires an existing graph database");
+			this.db = new Database(this.dbPath);
+			try {
+				this.db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
+				if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) throw new Error(`reconciliation requires schema v${CURRENT_SCHEMA_VERSION}`);
+			} catch (error) {
+				this.db.close();
+				throw error;
+			}
+			return;
+		}
 		ensurePrivatePath(this.dbPath);
 		this.db = new Database(this.dbPath, { create: true, strict: true });
 		this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
@@ -2074,6 +2093,31 @@ export class GraphStore {
 		});
 	}
 
+	markRunCollectionNotified(runId: string): number {
+		return this.transaction(() => {
+			this.db.query("UPDATE runtime_attempts SET collection_notified_at=COALESCE(collection_notified_at,?) WHERE run_id=? AND collection_notified_at IS NULL").run(this.iso(), runId);
+			return Number(this.db.query<{ changes: number }, []>("SELECT changes() AS changes").get()?.changes ?? 0);
+		});
+	}
+
+	/** Reconciles leftover pending/running operation rows of a run that is already marked cancelled. */
+	reconcileCancelledRunOperations(runId: string, reason: string): number {
+		return this.transaction(() => {
+			const cancelled = this.db.query("SELECT 1 FROM runs r JOIN state s ON s.run_id=r.id WHERE r.id=? AND r.status='cancelled' AND s.status='cancelled'").get(runId);
+			if (!cancelled) throw new Error(`refusing to reconcile run ${runId}: cancellation not current`);
+			const now = this.iso();
+			const running = this.db.query<{ id: string; agent_id: string | null }, [string]>(
+				"SELECT id,agent_id FROM operations WHERE run_id=? AND status IN ('pending','running')"
+			).all(runId);
+			for (const operation of running) {
+				this.db.query("UPDATE operations SET status='cancelled',last_error=COALESCE(last_error,?),finished_at=COALESCE(finished_at,?) WHERE id=?").run(reason, now, operation.id);
+				if (operation.agent_id) this.db.query("UPDATE agents SET status='cancelled',last_activity_at=? WHERE id=? AND run_id=? AND status='running'").run(now, operation.agent_id, runId);
+			}
+			this.db.query("UPDATE runtime_attempts SET collection_notified_at=COALESCE(collection_notified_at,?) WHERE run_id=? AND collection_notified_at IS NULL").run(now, runId);
+			return running.length;
+		});
+	}
+
 	/**
 	 * Records that automatic collection gave up on this attempt, with the reason. The attempt is not settled:
 	 * its outcome stays open so `op=collect` can still capture whatever the worker left. First write wins.
@@ -2107,7 +2151,7 @@ export class GraphStore {
 			`SELECT a.run_id,a.operation_id,a.attempt_key,g.name AS agent_name
 			 FROM runtime_attempts a
 			 LEFT JOIN agents g ON g.id=a.agent_id
-			 WHERE a.run_id IN (${placeholders}) AND (a.outcome_json IS NOT NULL OR a.collection_failed_at IS NOT NULL) AND a.superseded_at IS NULL AND a.collection_notified_at IS NULL
+			 WHERE a.run_id IN (${placeholders}) AND (a.outcome_json IS NOT NULL OR a.collection_failed_at IS NOT NULL) AND a.superseded_at IS NULL AND a.collection_notified_at IS NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.id=a.run_id AND r.status != 'cancelled') AND NOT EXISTS (SELECT 1 FROM runtime_decisions d WHERE d.attempt_key=a.attempt_key)
 			 ORDER BY a.started_at,a.attempt_key`,
 		).all(...runIds).map((row) => ({ runId: row.run_id, operationId: row.operation_id, attemptKey: row.attempt_key, agentName: row.agent_name }));
 	}

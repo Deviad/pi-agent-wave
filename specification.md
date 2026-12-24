@@ -77,7 +77,7 @@ The default remains `projection`; the branch model stays opt-in until its live g
 
 ## Independent VM viewers
 
-After registration and on owning TUI resume, reconcile running headless attempts by workspace and a stable digest of database and attempt identity. Use Herdr only for unfocused presentation. The standalone viewer reads SQLite read-only and the existing live endpoint, renders role, model, task, elapsed time and sanitized activity, exits on successful capture and holds failures for dismissal. Never pass task or model text to a shell. No worker control, settlement, credential or retry authority moves into the viewer. Presentation failure falls back to the inline list without changing dispatch. The list is on demand when a tab is available.
+After registration and on owning TUI resume, reconcile running headless attempts by workspace and a stable digest of database and attempt identity. Use Herdr only for unfocused presentation. Each new Wave viewer reports its own pane to Herdr's Agents sidebar using a bounded role and attempt digest, never the task, model, transcript or raw key. Report `working` while running, `blocked` during failure dismissal and `unknown` for other open states. Report on change, release on exit, and keep the tab usable if sidebar reporting fails. These display states are never worker evidence. The standalone viewer reads SQLite read-only and the existing live endpoint, renders role, model, task, elapsed time and sanitized activity, exits on successful capture and cancellation, closes failure/interruption/rejected-without-candidate views after a default 120 s dismissal grace (`WAVE_VIEW_DISMISS_GRACE_MS`, immediately on Enter/`q`) and closes non-running unknown/awaiting-capture views after a default 600 s stale grace (`WAVE_VIEW_STALE_GRACE_MS`). Never pass task or model text to a shell. No worker control, settlement, credential or retry authority moves into the viewer. Presentation failure falls back to the inline list without changing dispatch. The list is on demand when a tab is available.
 
 VM broker JSON: frame provider events on LF only. Derive TypeBox tool schemas from the trusted graph node, access and remaining budgets. Claude Code, Codex and catalog models declaring openai-completions receive native tools; other Pi CLI routes stay tool-disabled. Discover the effective model or provider API from the frozen attempt catalog, not a provider name list. Bind Pi AI openai-completions with an exact unique model, HTTPS endpoint (HTTP only for loopback), model compatibility settings and attempt-private API key. Never run catalog commands or fall back to another transport on misconfiguration. Use the same proposal validation and correction budget. Accept one native call or one strict JSON {name,arguments} fallback with the same schemas. No Markdown, coercion or extra fields. Only reads can batch. Count each requested slice against the eight-read budget even when repeated. Within and across batches, retain one slice per exact (path, offset); distinct offsets may overlap. On a repeat, remind the model on the next turn to use the slices already supplied. Remove read_files at exhaustion; keep final submission available. Do not spend a correction for a valid repeat or relax path, type or offset checks. Normalize typed plans to retained slice JSON and typed findings to the existing terminal verdict contract. Tool validation grants no authority; independently check paths, services, budgets and stopped trees. On correction exhaustion report the two validation reasons in order, even across successful intermediate actions. Allowlist syntax, duplicate-key, blocks, stop, envelope, argument-integrity, schema-policy and validator-failure; retain historical shape diagnostics for reading only. A recoverable rejection adds one category-specific hint alongside the currently offered schemas for the next turn only. Non-completed streams and internal validator faults fail immediately without asking the model to repair them. Never include exception text, tool names or rejected content in diagnostics. After confirmed headless VM worker exit on settlement failure, attempt verified session close before cancellation; never infer closure from exit alone. For malformed proposal JSON or tool schema violations, allow one format correction per proposal loop using the original payload, model and deadline, without replaying checks or services. Malformed event streams fail without correction. Propagate fixed error categories for provider events, proposal JSON and other execution JSON through missing-result settlement; never include raw reply data.
 
@@ -516,8 +516,11 @@ run parks for `resolve`; that orphan path also calls `herdr.ts:closeRunTabs` for
 `evidence/<runId>/tab-cleanup-<operationId>.json`. `index.ts:closeEndedRunTabs` runs after `decide`,
 `resolve`, `cancel` and `cancelRunWorkers` when the run is `cancelled` or `terminal`: it lists tabs once
 (`herdr tab list`), and closes each `agents.tab_id` of a `herdr` agent of the run whose listed label
-starts with `<runId>-`; a reused id under another label is `not-owned`, a missing one `absent`. The
-report is retained as `tab-cleanup-<status>.json`. No stall bound exists: `last_activity_at` is written only at registration
+starts with `<runId>-`; a reused id under another label is `not-owned`, a missing one `absent`. It also closes open headless viewer tabs matching the exact `viewerLabel` computed from `dbPath`, `acpx_attempt_key` and `role` (`findViewerTabsToClose`), never closing `Wave ` labels with a wrong digest or extra suffix. Recorded tabs and viewers share one close per ID per cleanup call. The supervisor retains the report as `tab-cleanup-<status>.json`.
+
+`reconcile-stale-wave-state.ts` plans read-only. Apply skips writable startup for refusals and empty plans. For eligible work it uses only an existing current-schema database without migrations, VM linking or rollback recovery. Recheck cancellation inside the write transaction. Before each viewer close, list tabs again and recheck the exact ID and label, current run status and attempt eligibility. Skip changed targets and report them; Herdr list and close are separate calls, not an atomic compare-and-close. Retain evidence only for affected runs.
+
+No stall bound exists: `last_activity_at` is written only at registration
 and settlement, so it serves only as the launch grace.
 
 ### 1.6 Herdr IPC
@@ -950,7 +953,7 @@ verdict and clears `retry_not_before`, marks its agent `completed`, computes
 and emits a `handoff` event. `settlingWhileParked` is used when a decision is recorded while the run
 is already parked, so it does not re-advance.
 
-`op=cancel` and confirmed UI cancellation close an active or parked run by run ID. An optional operation ID must belong to the run; it does not narrow cancellation. `store.ts:cancelRunningOperations` cancels every pending or running operation and its agent, preserves finished verdicts, and writes both run statuses, per-step events and a single reason-bearing `run_cancelled` event in one transaction. Repeating cancellation does not emit events. A stop that cannot be confirmed is reported separately, not recorded as a proved process outcome.
+`op=cancel` and confirmed UI cancellation close an active or parked run by run ID. An optional operation ID must belong to the run; it does not narrow cancellation. `store.ts:cancelRunningOperations` cancels every pending or running operation and its agent, preserves finished verdicts, and writes both run statuses, per-step events and a single reason-bearing `run_cancelled` event in one transaction. Repeating cancellation does not emit events. A stop that cannot be confirmed is reported separately, not recorded as a proved process outcome. Cancellation (including `closeEndedRunTabs` when a run is `cancelled`) also marks undelivered collection notifications notified (`markRunCollectionNotified`) and suppresses the run's queued, held, retry-scheduled and lapsed `SupervisorMessenger` messages (`cancelWhere` and the currency predicate), so later user prompts never replay them.
 
 A collected settlement rejection with no candidate is a failed attempt, not a running operation, even after process exit zero. A fresh status read exposes its cause and a policy-permitted next action. Repeated collection neither retries nor creates a second failure. Writable worker environments suppress Python bytecode and pytest's cache; ownership auditing and integration preconditions still apply to all other writes.
 
@@ -1512,7 +1515,8 @@ the returned `sessionName`/`recordId`/`attemptKey` to match the stored agent and
 be true. The run-scoped cancel-all is `index.ts:cancelRunWorkers`: for each running operation it
 calls `cancelRegisteredAgent` (tolerating an already-`no-session` agent), settles an unsettled
 attempt `cancelled` (`store.ts:settleRuntimeAttempt`), and then calls
-`store.ts:cancelRunningOperations`. A worker whose stop cannot be confirmed is reported by name in
+`store.ts:cancelRunningOperations`, `markRunCollectionNotified(runId)` and
+`supervisorMessenger.cancelWhere` for that run. A worker whose stop cannot be confirmed is reported by name in
 `CancelRunReport.failed`, and the run is still recorded cancelled.
 
 ### 5.9 Integration journal
@@ -1642,7 +1646,11 @@ Ownership. `deps.runIds()` returns the runs this supervisor owns. A supervisor w
 `runs.supervisor_session_id`, and nothing else. A supervisor without one owns the runs this process
 initialized that record no session (`identitylessRunsThisProcess`); a run an identified session
 initialized is never held in that process-local set, so a session switch inside one process cannot
-carry it to the next session. A run outside the owned set is never read, so two supervisors on one
+carry it to the next session. Runs created by a previous Pi session ID (after `/new` or restarting Pi)
+are not captured by the new session's automatic collector; when such a run has a finished,
+uncaptured worker, `op=status` (`renderStatus`, via `uncollectedFinishedOperations`) lists it under
+`uncollected worker results` only for a running operation with the current matching registration, never a pending operation. The explicit `op=collect` action is one the operator or supervisor
+must run deliberately, followed by `op=decide` (see `tasks/prd-worker-tab-and-pending-cleanup.md`). A run outside the owned set is never read, so two supervisors on one
 graph database, or two sessions of one process, cannot collect each other's workers, and a run whose
 owner is gone stays collectable by hand. Replacing or ending the owner disposes its collector
 (`WorkerCollector.dispose`): `deps.active()` is false from then on, it is checked before each capture
@@ -1744,14 +1752,22 @@ result is waiting, and it is released as a follow-up to the next run an operator
 wake-up stays pending in the store, so `session_start` replays it after a restart. A late start of an
 earlier copy still acknowledges the attempt, so at most one duplicate message can result. The three
 command-triggered messages follow the same rule with in-memory state that ends with the session.
+Non-current entries (checked by `currentPredicate` before `submit`/`dispatch`, `release`, `resubmit`,
+`endCompaction`, every `messageStart` adoption and `messageEnd` confirmation) are discarded without `confirm` and never
+resurrect into `held`; `cancelWhere` purges `entries` and `lapsed` for a cancelled run and resolves
+any waiting `ackWaiter` with `'not-acknowledged'`, and `filterContext` resolves a non-current
+entry's `ackWaiter` with `'not-acknowledged'` as well. A timed-out retry or a retry whose send throws can return to `held` only while the identical entry still owns the lapsed slot; cancellation, replacement and reset revoke that ownership.
 
 Compaction hold: from `session_before_compact` until `session_compact` or `session_compact_failed`,
 or until `ctx.isIdle()` is observed true, no wake-up is submitted, none is recorded delivered and none
 spends retry backoff; the next sweep after the hold submits it. `pendingCollectionNotifications` — current,
-owned attempts that are settled or whose collection failed, with `collection_notified_at IS NULL` — is
+owned attempts on non-cancelled runs that are settled (and not already in `runtime_decisions`) or
+whose collection failed, with `collection_notified_at IS NULL` — is
 replayed at `session_start` and on each sweep, so a crash between capture and delivery, or a refused
 prompt, delays the wake-up instead of losing it. A
-superseded attempt or a cancelled run is marked notified without a message: a late signal must never
+superseded attempt or a cancelled run is marked notified (`markRunCollectionNotified`,
+`reconcileCancelledRunOperations`, and `sweepAutoCollection` reporting skipped entries with reason
+`run-cancelled-before-delivery`) without a message: a late signal must never
 revive or advance work that no longer exists.
 
 Manual `op=collect` and `op=decide` mark the attempt notified after they return, because the

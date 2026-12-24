@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { expectedHeadlessViewerLabels } from "./lib/worker-view.ts";
 
 export interface ExecResult {
 	exitCode: number;
@@ -154,7 +155,7 @@ interface ListedTab {
 	readonly label: string;
 }
 
-function listedTabs(stdout: string): ListedTab[] {
+export function listedTabs(stdout: string): ListedTab[] {
 	const value: unknown = JSON.parse(stdout);
 	const root = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 	const container = typeof root.result === "object" && root.result !== null ? (root.result as Record<string, unknown>) : root;
@@ -166,14 +167,33 @@ function listedTabs(stdout: string): ListedTab[] {
 	});
 }
 
-/**
- * Closes the Herdr worker tabs a run's agent rows recorded and that are still open. A tab is closed only
- * when its current label still starts with `<runId>-`, the run label every worker tab is created with,
- * because Herdr reuses tab ids: a recorded id may now name an unrelated tab, which is reported, not closed.
- */
-export async function closeRunTabs(runId: string, agents: readonly Pick<FocusableAgent, "name" | "transport" | "tab_id">[], exec: CommandExecutor): Promise<TabCleanup[]> {
+/** Open Herdr tabs whose entire label exactly matches a viewer label, deduplicated by tab_id. */
+export function findViewerTabsToClose(
+	tabs: readonly { tab_id: string; label: string }[],
+	labels: ReadonlyMap<string, string>,
+): { tab_id: string; label: string }[] {
+	const out: { tab_id: string; label: string }[] = [];
+	const seen = new Set<string>();
+	for (const tab of tabs) {
+		if (!labels.has(tab.label) || seen.has(tab.tab_id)) continue;
+		seen.add(tab.tab_id);
+		out.push({ tab_id: tab.tab_id, label: tab.label });
+	}
+	return out;
+}
+
+type CloseableAgent = Pick<FocusableAgent, "name" | "transport" | "tab_id"> & Partial<Pick<FocusableAgent, "role" | "acpx_attempt_key">>;
+
+/** Herdr reuses IDs: verify the run prefix for recorded workers and the entire label for viewers. */
+export async function closeRunTabs(
+	runId: string,
+	agents: readonly CloseableAgent[],
+	exec: CommandExecutor,
+	options?: { viewerDbPath?: string },
+): Promise<TabCleanup[]> {
 	const recorded = agents.filter((agent): agent is typeof agent & { tab_id: string } => agent.transport === "herdr" && typeof agent.tab_id === "string" && agent.tab_id.length > 0);
-	if (!recorded.length) return [];
+	const viewerOwners = options?.viewerDbPath ? expectedHeadlessViewerLabels(options.viewerDbPath, agents) : new Map<string, string>();
+	if (!recorded.length && !viewerOwners.size) return [];
 	let tabs: ListedTab[];
 	try {
 		const listed = await exec("herdr", ["tab", "list"]);
@@ -181,19 +201,37 @@ export async function closeRunTabs(runId: string, agents: readonly Pick<Focusabl
 		tabs = listedTabs(listed.stdout);
 	} catch (error) {
 		const detail = `tab list unavailable: ${error instanceof Error ? error.message : String(error)}`;
-		return recorded.map((agent) => ({ agentName: agent.name, tabId: agent.tab_id, outcome: "failed", detail }));
+		const failed: TabCleanup[] = recorded.map((agent) => ({ agentName: agent.name, tabId: agent.tab_id, outcome: "failed", detail }));
+		for (const agentName of viewerOwners.values()) {
+			if (recorded.some((entry) => entry.name === agentName)) continue;
+			failed.push({ agentName, tabId: "", outcome: "failed", detail });
+		}
+		return failed;
 	}
 	const report: TabCleanup[] = [];
+	const seenTabIds = new Set<string>();
+	const closeOne = async (agentName: string, tabId: string) => {
+		try {
+			const closed = await exec("herdr", ["tab", "close", tabId]);
+			report.push(closed.exitCode === 0 ? { agentName, tabId, outcome: "closed" } : { agentName, tabId, outcome: "failed", detail: (closed.stderr || closed.stdout).trim() });
+		} catch (error) {
+			report.push({ agentName, tabId, outcome: "failed", detail: error instanceof Error ? error.message : String(error) });
+		}
+	};
 	for (const agent of recorded) {
+		if (seenTabIds.has(agent.tab_id)) continue;
+		seenTabIds.add(agent.tab_id);
 		const tab = tabs.find((candidate) => candidate.tab_id === agent.tab_id);
 		if (!tab) { report.push({ agentName: agent.name, tabId: agent.tab_id, outcome: "absent" }); continue; }
 		if (!tab.label.startsWith(`${runId}-`)) { report.push({ agentName: agent.name, tabId: agent.tab_id, outcome: "not-owned", detail: `label ${JSON.stringify(tab.label)}` }); continue; }
-		try {
-			const closed = await exec("herdr", ["tab", "close", agent.tab_id]);
-			report.push(closed.exitCode === 0 ? { agentName: agent.name, tabId: agent.tab_id, outcome: "closed" } : { agentName: agent.name, tabId: agent.tab_id, outcome: "failed", detail: (closed.stderr || closed.stdout).trim() });
-		} catch (error) {
-			report.push({ agentName: agent.name, tabId: agent.tab_id, outcome: "failed", detail: error instanceof Error ? error.message : String(error) });
-		}
+		await closeOne(agent.name, agent.tab_id);
+	}
+	// Viewer tabs: push entries only for open tabs found by exact label match; never emit 'absent' for viewers.
+	for (const tab of findViewerTabsToClose(tabs, viewerOwners)) {
+		const agentName = viewerOwners.get(tab.label);
+		if (agentName === undefined || seenTabIds.has(tab.tab_id)) continue;
+		seenTabIds.add(tab.tab_id);
+		await closeOne(agentName, tab.tab_id);
 	}
 	return report;
 }

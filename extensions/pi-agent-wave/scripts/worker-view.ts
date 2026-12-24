@@ -6,22 +6,29 @@ import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { liveViewFor, refreshLiveView } from '../lib/live-stream.ts';
-import { terminalText, viewerState } from '../lib/worker-view.ts';
+import { terminalText, viewerExitDecision, viewerSidebar, viewerState, viewerTimingsFromEnv } from '../lib/worker-view.ts';
 
-async function display(path: string, key: string): Promise<boolean> {
+async function display(path: string, key: string): Promise<void> {
 	const db = new DatabaseSync(path, { readOnly: true });
 	let top: number | undefined, tail = 0, lastCall = 0;
 	let previous: string[] = [];
+	let dismissRequested = false;
+	let phaseKey = '';
+	let phaseStartedAt = Date.now();
+	const timings = viewerTimingsFromEnv();
+	const sidebar = viewerSidebar();
 	const input = (data: Buffer) => {
 		const key = data.toString();
 		if (key === 'g') top = 0;
 		if (key === 'G' || key === '\x1b[F') top = undefined;
 		if (key === '\x1b[A' || key === 'k') top = Math.max(0, (top ?? tail) - 1);
 		if (key === '\x1b[B' || key === 'j') top = Math.min(tail, (top ?? tail) + 1);
-		if (key === '\x03') process.kill(process.pid, 'SIGINT');
+		if (key === '\x03' || key === '\r' || key === '\n' || key === 'q') dismissRequested = true;
 	};
 	try {
-		if (process.stdin.isTTY) process.stdin.setRawMode(true).on('data', input);
+		if (process.stdin.isTTY) process.stdin.setRawMode(true);
+		process.stdin.on('data', input);
+		process.stdin.resume();
 		db.exec('PRAGMA busy_timeout=2000');
 		const query = db.prepare(`SELECT a.name, a.role, a.selected_model, a.current_task, a.run_directory,
 			a.acpx_cancel_script, a.agentfs_session_id, a.last_activity_at, r.started_at, r.superseded_at,
@@ -38,12 +45,16 @@ async function display(path: string, key: string): Promise<boolean> {
 			WHERE r.attempt_key=? AND a.transport='headless' ORDER BY b.created_at,b.id LIMIT 1`);
 		for (;;) {
 			const row = query.get(key);
-			if (!row) return true; // Pruned; no longer anything to follow.
+			if (!row) return; // Pruned; no longer anything to follow.
+			const now = Date.now();
 			const diagnosis = row.kind === 'failed' ? failureDiagnostic(path, {
 				runId: String(row.run_id), operationId: String(row.operation_id), attemptKey: key,
 			}, String(row.failure)) : undefined;
 			const state = viewerState(row, diagnosis && `${diagnosis} | attempt=${key}`);
-			if (state.viewer === 'close') return true;
+			const currentPhase = `${state.label}|${state.viewer}`;
+			if (currentPhase !== phaseKey) { phaseKey = currentPhase; phaseStartedAt = now; }
+			const decision = viewerExitDecision({ label: state.label, viewer: state.viewer }, { elapsedInPhaseMs: now - phaseStartedAt, ...timings });
+			if (dismissRequested || decision.action === 'exit') return;
 			if (state.timer && typeof row.run_directory === 'string') await refreshLiveView(key, row.run_directory, 30);
 			const live = liveViewFor(key);
 			const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(String(row.started_at))) / 1000));
@@ -61,24 +72,24 @@ async function display(path: string, key: string): Promise<boolean> {
 				? [draft[0], state.viewer === 'dismiss' ? 'Draft incomplete' : `↑/↓ scroll · g start · G tail${top === undefined ? '' : ' (paused)'}`, ...draft.slice(start, start + height)].join('\n')
 				: live?.lines.length ? live.lines.join('\n') : live?.note].filter(Boolean).join('\n');
 			const task = truncateToWidth(terminalText(String(row.current_task)).replaceAll('\n', ' '), width);
-			process.stdout.write('\x1b[2J\x1b[H' + terminalText(`${header}\n${stripVTControlCharacters(task)}\n\n${activity}\n`));
-			if (state.viewer === 'dismiss') return false;
-			await sleep(1000);
+			const countdown = decision.reason === 'dismiss-grace'
+				? `\nClosing in ${Math.ceil((timings.dismissGraceMs - (now - phaseStartedAt)) / 1000)}s · press Enter or q to close now` : '';
+			process.stdout.write('\x1b[2J\x1b[H' + terminalText(`${header}\n${stripVTControlCharacters(task)}\n\n${activity}\n`) + countdown);
+			await sidebar(state);
+			await sleep(Math.min(decision.delayMs, 250));
 		}
 	} finally {
-		if (process.stdin.isTTY) { process.stdin.off('data', input); process.stdin.setRawMode(false).pause(); }
+		process.stdin.off('data', input);
+		if (process.stdin.isTTY) process.stdin.setRawMode(false);
+		process.stdin.pause();
 		db.close();
+		await sidebar();
 	}
 }
 
 const { WAVE_VIEW_DB, WAVE_VIEW_KEY } = process.env;
 if (WAVE_VIEW_DB && WAVE_VIEW_KEY) {
-	const closed = await display(WAVE_VIEW_DB, WAVE_VIEW_KEY).catch(() => {
+	await display(WAVE_VIEW_DB, WAVE_VIEW_KEY).catch(() => {
 		console.log('Viewer unavailable. Use /graph agents in the supervisor.');
-		return false;
 	});
-	if (!closed) {
-		console.log('Press Enter to dismiss this view.');
-		process.stdin.once('data', () => process.stdin.pause()).resume();
-	}
 }
