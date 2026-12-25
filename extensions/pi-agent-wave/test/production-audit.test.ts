@@ -34,7 +34,7 @@ function runner(failing?: string): Runner {
 describe("production host audit bundle", () => {
 	test("defines direct argv commands and parses stable summaries", () => {
 		const commands = auditCommands(repoRoot);
-		assert.deepEqual(commands.filter(c => c.name.includes('matrix')).map(c => c.args.slice(-2)), [['extensions/pi-agent-wave/test/support/acpx-matrix-gate.mjs', '--execute']]);
+		assert.deepEqual(commands.filter(c => c.name.includes('matrix')).map(c => c.args.slice(-3)), [['extensions/pi-agent-wave/test/support/acpx-matrix-gate.mjs', '--execute', '--release']]);
 		assert.ok(!commands.some(c => c.name === 'token-cleanup'));
 		assert.ok(commands.every((command) => command.executable && Array.isArray(command.args) && command.cwd));
 		assert.deepEqual(summarizeAuditOutput("full-node", "# tests 10\n# pass 9\n# fail 0\n# skipped 1\n"), { tests: 10, pass: 9, fail: 0, skipped: 1 });
@@ -85,16 +85,17 @@ describe("production host audit bundle", () => {
 		const digest = productionSourceDigest(root);
 		assert.notEqual(beforeVm, digest);
 		assert.equal(productionSourceDigest(`${root}/`), digest);
-		for (const adapter of ['pi', 'codex', 'claude']) {
+		for (const adapter of ['pi', 'qwen', 'codex', 'claude']) {
 			const path = join(root, `agent-output/production-acpx-worker-backend/vm-matrix-abc123/${adapter}.json`);
 			mkdirSync(dirname(path), { recursive: true });
-			writeFileSync(path, `${JSON.stringify({ adapter, productionSourceSha256: digest })}\n`, { mode: 0o600 });
+			writeFileSync(path, `${JSON.stringify({ adapter: adapter === 'qwen' ? 'pi' : adapter, model: adapter === 'qwen' ? 'alibaba/qwen4-max' : 'alibaba/deepseek-v4.1-flash-1214', productionSourceSha256: digest })}\n`, { mode: 0o600 });
 		}
 		const output = join(directory, "audit.json");
 		const bundle = runProductionAudit(root, output, runner(), () => ({ ...cleanMachine }));
 		assert.equal(bundle.ok, true, JSON.stringify({ stale: bundle.artifacts.filter((artifact) => !artifact.sourceCurrent).map((artifact) => [artifact.path, artifact.productionSourceSha256]), cleanup: bundle.cleanup, secret: bundle.secretScan, changed: bundle.sourceChangedDuringAudit }));
 		assert.equal(bundle.commands.length, EXPECTED_AUDIT_COMMANDS.length);
-		assert.equal(bundle.artifacts.length, 3);
+		assert.equal(bundle.artifacts.length, 4);
+		assert.equal(artifactsCurrent(bundle.artifacts.filter(a => !a.path.endsWith('/qwen.json'))), false);
 		assert.equal(artifactsCurrent([]), false);
 		assert.ok(bundle.commands.every((command) => command.outputSha256.length === 64));
 		assert.ok(bundle.artifacts.every((artifact) => artifact.sha256.length === 64 && artifact.mode === "600"));

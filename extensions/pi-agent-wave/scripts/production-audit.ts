@@ -50,7 +50,7 @@ export const EXPECTED_AUDIT_SUMMARIES: AuditExpectations = Object.freeze({
 	pack: Object.freeze({ files: 128, externalArtifacts: 0 }),
 	publish: Object.freeze({ files: 128, externalArtifacts: 0 }),
 	"install-rehearsal": Object.freeze({ tests: 1, pass: 1, fail: 0, skipped: 0 }),
-	"vm-live-matrix": Object.freeze({ tests: 3, pass: 3, fail: 0, skipped: 0 }),
+	"vm-live-matrix": Object.freeze({ tests: 4, pass: 4, fail: 0, skipped: 0 }),
 });
 
 export const EXPECTED_AUDIT_COMMANDS = Object.freeze(["full-node", "bun-package", "typecheck", "pack", "publish", "install-rehearsal", "vm-live-matrix", "secret-scan", "cleanup-scan", "diff-check"] as const);
@@ -99,7 +99,7 @@ export function auditCommands(root: string): AuditCommand[] {
 		{ name: "pack", executable: "npm", args: ["pack", "--dry-run", "--json", "--ignore-scripts"], cwd: packageRoot },
 		{ name: "publish", executable: "npm", args: ["publish", "--dry-run", "--json", "--ignore-scripts"], cwd: packageRoot },
 		{ name: "install-rehearsal", executable: "node", args: ["--experimental-strip-types", "--test", "extensions/pi-agent-wave/test/package-install-rehearsal.test.ts"], cwd: root },
-		{ name: "vm-live-matrix", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/test/support/acpx-matrix-gate.mjs", "--execute"], cwd: root },
+		{ name: "vm-live-matrix", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/test/support/acpx-matrix-gate.mjs", "--execute", "--release"], cwd: root },
 		{ name: "secret-scan", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/scripts/production-secret-scan.ts", "agent-output/production-acpx-worker-backend"], cwd: root },
 		{ name: "cleanup-scan", executable: "node", args: ["--experimental-strip-types", "extensions/pi-agent-wave/scripts/production-cleanup-scan.ts"], cwd: root },
 			{ name: "diff-check", executable: "git", args: ["diff", "--check"], cwd: root },
@@ -146,7 +146,7 @@ export function productionSourceDigest(root: string): string {
 function artifacts(root: string, sourceSha256: string, directory: unknown): ProductionAuditBundle["artifacts"] {
 	const parent = 'agent-output/production-acpx-worker-backend';
 	if (typeof directory !== 'string' || directory !== join(root, parent, basename(directory)) || !/^vm-matrix-[a-zA-Z0-9]{6}$/.test(basename(directory)) || !lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return [];
-	const relativePaths = ['pi', 'codex', 'claude'].map(adapter => join(parent, basename(directory), `${adapter}.json`));
+	const relativePaths = ['pi', 'qwen', 'codex', 'claude'].map(adapter => join(parent, basename(directory), `${adapter}.json`));
 	if (!relativePaths.every(path => lstatSync(join(root, path), { throwIfNoEntry: false })?.isFile())) return [];
 	return relativePaths.map((relativePath) => {
 		const path = join(root, relativePath);
@@ -154,7 +154,11 @@ function artifacts(root: string, sourceSha256: string, directory: unknown): Prod
 		let productionSourceSha256: string | undefined;
 		try {
 			const report = JSON.parse(value.toString("utf8"));
-			if (report.adapter === basename(path, '.json')) productionSourceSha256 = report.productionSourceSha256;
+			const slot = basename(path, '.json');
+			const matches = slot === 'qwen' ? report.adapter === 'pi' && report.model === 'alibaba/qwen4-max'
+				: slot === 'pi' ? report.adapter === 'pi' && report.model === 'alibaba/deepseek-v4.1-flash-1214'
+				: report.adapter === slot;
+			if (matches) productionSourceSha256 = report.productionSourceSha256;
 		} catch { productionSourceSha256 = undefined; }
 		return { path: relativePath, bytes: value.length, sha256: hash(value), mode: (statSync(path).mode & 0o777).toString(8), productionSourceSha256, sourceCurrent: productionSourceSha256 === sourceSha256 };
 	});
@@ -204,7 +208,7 @@ function evidenceFiles(directory: string): string[] {
 }
 
 export function artifactsCurrent(records: ProductionAuditBundle["artifacts"]): boolean {
-	return records.length === 3 && records.every((artifact) => artifact.sourceCurrent && artifact.mode === '600');
+	return records.length === 4 && ['pi', 'qwen', 'codex', 'claude'].every(slot => records.some(r => basename(r.path) === `${slot}.json`)) && records.every((artifact) => artifact.sourceCurrent && artifact.mode === '600');
 }
 
 export function summariesValid(commands: AuditCommandRecord[], expectations: AuditExpectations = EXPECTED_AUDIT_SUMMARIES): boolean {

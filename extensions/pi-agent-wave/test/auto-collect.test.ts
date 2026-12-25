@@ -7,12 +7,19 @@ import { GraphStore } from "../store.ts";
 import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { stripVTControlCharacters } from 'node:util';
+import { renderStatus } from "../commands.ts";
+import { mixedProposal } from './support/proposal-display.ts';
+import { attemptDetail, listRows, renderAgentDetail, renderAgentList, resetAgentListForTests, restoreAgentList } from '../agent-list.ts';
+import { visibleWidth } from '@earendil-works/pi-tui';
+import { renderFollow, renderWatch, watchRun } from "../index.ts";
 import { captureMessage, collectionInFlight, failureMessage, sweepAutoCollection, WAKE_ANSWER_BYTES, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits, type SweepDependencies } from "../lib/auto-collect.ts";
 import { collectionLockHolder, collectionLockPath, tryCollectionLock, waitForCollectionLock } from "../lib/collection-lock.ts";
 import { CURRENT_SCHEMA_VERSION } from "../store.ts";
 import { currentMessage } from '../lib/parked-delivery.ts';
-import type { SupervisorMessageDetails } from "../lib/supervisor-messages.ts";
+import { convertToLlm } from '@earendil-works/pi-coding-agent';
+import { renderSupervisorMessage, SUPERVISOR_MESSAGE_TYPE, type SupervisorMessageDetails } from "../lib/supervisor-messages.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -102,6 +109,158 @@ function deps(fixture: Fixture, overrides: Partial<SweepDependencies> = {}): Swe
 }
 
 describe("automatic worker collection", () => {
+	const rejection = 'verification.guest-rejected';
+	const unknown = 'cause unknown; inspect the retained outcome';
+	for (const [scenario, vmFailure, stale, expected] of [
+		['matching rejection', rejection, false, `${rejection}: guest supervisor rejected execution; detail unavailable`],
+		['wrong attempt', rejection, true, unknown],
+		['unknown category', 'verification.unknown', false, unknown],
+	] as const) {
+		test(`T1 legacy VM failure across public surfaces: ${scenario}`, async () => {
+			const f = fixture();
+			const { store, runId, operationId, attemptKey } = f;
+			store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', exitCode: 1, error: 'ambiguous worker launch' } });
+			store.retainRunEvidence(runId, `failure-${operationId}.json`, JSON.stringify({
+				runId, operationId, attemptKey: stale ? 'previous' : attemptKey, vmFailure,
+			}));
+			rmSync(f.runDir, { recursive: true });
+			const viewer = spawnSync(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../scripts/worker-view.ts')], {
+				env: { WAVE_VIEW_DB: store.dbPath, WAVE_VIEW_KEY: attemptKey, WAVE_VIEW_DISMISS_GRACE_MS: '500' },
+				encoding: 'utf8', timeout: 5000,
+			});
+			assert.equal(viewer.status, 0, viewer.stderr);
+			let notification = '';
+			const delivery = deps(f, { deliver(message, confirm) {
+				const view = renderSupervisorMessage(message, { expanded: true, keyHint: () => 'ctrl+o' }, { fg: (_, text) => text });
+				assert.ok(view);
+				notification = view.render(240).join('\n');
+				confirm();
+				return 'started';
+			} });
+			await sweepAutoCollection(delivery);
+			const surfaces = { status: renderStatus(store, runId), watch: renderWatch(watchRun(store, runId)),
+				viewer: viewer.stdout.replace(/\s+/g, ' '), notification };
+			const label = expected + (stale ? '' : '; private evidence:');
+			assert.deepEqual(Object.entries(surfaces).filter(([, text]) => !text.includes(label) || /timeout|timed out/i.test(text)), []);
+		});
+	}
+	for (const mode of ['guest', 'mixed', 'legacy', 'history'] as const) for (const width of mode === 'guest' ? [80] : [80, 40]) test(`T7/T8 ${mode} across operator surfaces at ${width}x24`, async t => {
+		const f = fixture();
+		const { store, runId, operationId, attemptKey } = f;
+		const table = JSON.parse(readFileSync(new URL('./support/vm/guest-detail.json', import.meta.url), 'utf8'));
+		const guest = { ...table.base, ...table.valid.find((item: { reason?: string }) => item.reason === 'inventory.metadata'),
+			elapsedMs: 87654321, entriesVisited: 87654322, programBytes: 87654323 };
+		store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', exitCode: 1, error: 'private-canary' } });
+		const vmFailure = mode === 'guest' ? rejection : mode === 'history' ? 'provider.deadline' : 'proposal.invalid';
+		const custom = { role: 'custom', customType: SUPERVISOR_MESSAGE_TYPE, display: true, timestamp: 1 } as const;
+		const baseline: ReturnType<typeof convertToLlm>[] = [];
+		const bundle = { runId, operationId, attemptKey, vmFailure, raw: 'private-canary\x1b[31m' };
+		const path = store.retainRunEvidence(runId, `failure-${operationId}.json`, JSON.stringify(bundle));
+		await sweepAutoCollection(deps(f, { deliver(message) {
+			baseline.push(convertToLlm([{ ...custom, ...message }]));
+			return 'started'; // Leave the same attempt pending for the comparison.
+		} }));
+		writeFileSync(path, JSON.stringify({ ...bundle,
+			proposalDiagnostic: mode === 'mixed' || mode === 'history' ? mixedProposal(attemptKey) : undefined,
+			vmDiagnostic: mode === 'guest' ? { version: 1, guest, secondary: 'journal.ambiguous-launch' } : undefined }));
+		rmSync(f.runDir, { recursive: true });
+		const tab = spawnSync('python3', ['-c', `
+import os, pty, subprocess, sys, termios
+master, slave = pty.openpty()
+termios.tcsetwinsize(slave, (24, ${width}))
+with subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, env={k:v for k,v in os.environ.items() if k.startswith('WAVE_VIEW_')}) as viewer:
+    os.close(slave)
+    screen = b''
+    while b'close now' not in screen.replace(b'\\r\\n', b' '):
+        data = os.read(master, 8192)
+        assert data
+        screen += data
+    os.write(master, b'q')
+    assert viewer.wait(timeout=3) == 0
+    print(screen.split(b'\\x1b[2J\\x1b[H')[-1].decode().replace('\\r', '').rstrip())
+`, process.execPath, '--experimental-strip-types', join(import.meta.dirname, '../scripts/worker-view.ts')], {
+			env: { PATH: process.env.PATH, WAVE_VIEW_DB: store.dbPath, WAVE_VIEW_KEY: attemptKey }, encoding: 'utf8', timeout: 8000,
+		});
+		assert.equal(tab.status, 0, tab.stderr);
+		assert.ok(tab.stdout.trimEnd().split('\n').length < 24);
+		assert.doesNotMatch(tab.stdout, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+		const messages: string[] = [];
+		const inputs: ReturnType<typeof convertToLlm>[] = [];
+		const prior = mode === 'guest' ? unknown : mode === 'history' ? 'provider.deadline: provider proposal deadline exceeded; inspect frozen route and retry eligibility' : 'proposal.invalid: invalid proposal; check the currently offered tools and their required fields';
+		const expected = `[delegate-graph] worker failure retained: run ${runId}, operation ${operationId} (node ${store.getOperation(operationId).node}), attempt ${attemptKey}.\nreason: ${prior}; private evidence: ${runId}/${operationId} attempt ${attemptKey}\nrecovery: Inspect the retained failure. Only the existing policy and run state determine retry eligibility.`;
+		const delivery = deps(f, { deliver(message, confirm) {
+			assert.equal(message.details.deliveryKey, attemptKey);
+			inputs.push(convertToLlm([{ ...custom, ...message }]));
+			for (const expanded of [false, true]) {
+				const view = renderSupervisorMessage(message, { expanded, keyHint: () => 'ctrl+o' }, { fg: (_, text) => text });
+				assert.ok(view);
+				const lines = view.render(width);
+				assert.ok(lines.every(line => visibleWidth(line) <= width));
+				messages.push(stripVTControlCharacters(lines.join('\n')));
+				if (!expanded) messages.push(stripVTControlCharacters(view.render(160).join('\n')));
+			}
+			confirm();
+			return 'started';
+		} });
+		await sweepAutoCollection(delivery);
+		await sweepAutoCollection(delivery);
+		assert.equal(JSON.stringify(inputs), JSON.stringify(baseline));
+		assert.deepEqual(inputs, [convertToLlm([{ ...custom, content: expected, details: {} }])]);
+		assert.equal(messages.length, 3);
+		const [collapsed, wide, expanded] = messages;
+		if (mode !== 'guest') {
+			t.after(resetAgentListForTests);
+			restoreAgentList(store, [runId]);
+			const list = renderAgentList(listRows(store), '', null, false, null, false, width).join('\n');
+			const detail = renderAgentDetail(attemptDetail(store, { number: 1, runId, operationId, attemptKey }), null, false, width).join('\n');
+			const view = watchRun(store, runId);
+			const surfaces = { status: renderStatus(store, runId), watch: renderWatch(view), follow: renderFollow(view, '', null, null, false, width).join('\n'), detail, tab: tab.stdout, expanded };
+			const compact = mode === 'mixed' ? 'Invalid proposal: text + toolCall; correction rejected' : mode === 'legacy' ? 'Invalid provider proposal; detail unavailable' : 'provider.deadline: provider proposal deadline exceeded';
+			if (process.env.WAVE_TEST_DIAGNOSTIC_CAPTURE) console.log({ ...surfaces, list, collapsed, wide });
+			assert.ok(wide.startsWith(compact), wide);
+			assert.ok(collapsed.startsWith(compact.slice(0, 30)) && collapsed.includes('ctrl+o'), collapsed);
+			assert.ok(list.includes(compact.slice(0, 30)), list);
+			assert.match(expanded, /No candidate/);
+			assert.match(expanded, /recovery: Inspect/);
+			assert.ok(expanded.split('\n').length <= 24);
+			assert.ok(tab.stdout.split('\n').every(line => visibleWidth(line) <= width));
+			assert.doesNotMatch(list + collapsed + wide, /private-canary/);
+			for (const [name, text] of Object.entries(surfaces)) {
+				const flat = text.replace(/\s+/g, ' ');
+				assert.doesNotMatch(flat, /private-canary|8765432|\x1b/);
+				if (mode === 'legacy') assert.ok(flat.includes(compact), name + flat);
+				else {
+					assert.match(flat, /Call 3: text \+ toolCall .*Correction after call 3: .*rejected on call 4.*Call 4: text \+ toolCall/, name + flat);
+					if (mode === 'history') assert.match(flat, /provider.deadline: .*Earlier history.*Call 3/);
+					else assert.match(flat, /Invalid provider proposal .*Call 3/);
+				}
+			}
+			return;
+		}
+		const primary = `${rejection}: workspace inventory rejected file metadata`;
+		const secondary = '; secondary: recovery refused an ambiguous launch';
+		const surfaces = { status: renderStatus(store, runId), watch: renderWatch(watchRun(store, runId)), tab: tab.stdout, expanded };
+		for (const [name, text] of Object.entries(surfaces)) {
+			const flat = text.replace(/\s+/g, ' ');
+			assert.ok(flat.includes(primary + secondary + '; private evidence:'), name);
+			assert.equal(flat.split('secondary:').length, 2, name);
+			assert.doesNotMatch(text, /private-canary|8765432|ValueError|entriesVisited|elapsedMs|programBytes/);
+		}
+		const flat = expanded.replace(/\s+/g, ' ');
+		assert.ok(flat.indexOf(primary) < flat.indexOf(runId), flat);
+		assert.ok(collapsed.replace(/\s+/g, ' ').startsWith(primary + secondary));
+		assert.equal(collapsed.split('\n').length, 2);
+		assert.ok(collapsed.includes('ctrl+o'));
+		assert.ok(wide.startsWith(primary + secondary));
+		assert.doesNotMatch(collapsed + wide, /private-canary|8765432|ValueError|entriesVisited|elapsedMs|programBytes/);
+		assert.ok(flat.includes('recovery: Inspect the retained failure. Only the existing policy and run state determine retry eligibility.'));
+		if (process.env.WAVE_TEST_DIAGNOSTIC_CAPTURE) {
+			for (const [name, text] of Object.entries({ ...surfaces, collapsed, wide })) {
+				const sanitized = text.replace(/[a-f0-9-]{8,}/g, token => 'x'.repeat(token.length));
+				console.log(`--- ${name} ---\n${sanitized}`);
+			}
+		}
+	});
 	test('active backoff is not parked backoff; manual delivery invalidates queued briefs', async () => {
 		const f = fixture({ writeResult: true });
 		const queued: SupervisorMessageDetails[] = [];

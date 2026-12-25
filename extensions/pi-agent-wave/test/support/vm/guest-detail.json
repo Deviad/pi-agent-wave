@@ -1,0 +1,28 @@
+{
+  "base": {"kind":"execute","phase":"setup","reason":"setup.failed","exception":"ValueError","elapsedMs":0,"programBytes":0,"timeoutMs":null,"entriesVisited":null,"observedBytes":null,"limitBytes":null},
+  "valid": [
+    {},
+    {"kind":"check","phase":"spawn","reason":"spawn.argument-too-long","exception":"OSError"},
+    {"phase":"spawn","reason":"spawn.failed","exception":"other"},
+    {"phase":"wait","reason":"wait.timeout","exception":"TimeoutExpired","timeoutMs":20000},
+    {"phase":"wait","reason":"wait.failed","exception":"SubprocessError"},
+    {"phase":"cleanup","reason":"cleanup.failed","exception":"OSError"},
+    {"phase":"inventory","reason":"inventory.metadata","entriesVisited":0},
+    {"phase":"inventory","reason":"inventory.file-size","entriesVisited":1,"observedBytes":4194305,"limitBytes":4194304},
+    {"phase":"inventory","reason":"inventory.tree-size","entriesVisited":6,"observedBytes":20971521,"limitBytes":20971520},
+    {"kind":"verify","phase":"verify","reason":"verify.failed","programBytes":null,"exception":"KeyError"},
+    {"kind":"verify","phase":"encode","reason":"encode.failed","programBytes":null,"exception":"TypeError","elapsedMs":9007199254740991}
+  ],
+  "invalid": [
+    {"kind":"other"}, {"kind":"verify"}, {"phase":"verify","reason":"verify.failed"},
+    {"exception":"canary"}, {"phase":[]}, {"reason":"spawn.failed"}, {"reason":"setup.unknown"},
+    {"command":"canary"}, {"elapsedMs":true}, {"elapsedMs":-1}, {"elapsedMs":0.5}, {"elapsedMs":9007199254740992},
+    {"programBytes":null}, {"programBytes":false}, {"entriesVisited":0}, {"timeoutMs":1}, {"limitBytes":1,"observedBytes":2},
+    {"phase":"spawn","reason":"spawn.argument-too-long"},
+    {"phase":"wait","reason":"wait.timeout","timeoutMs":20000},
+    {"phase":"wait","reason":"wait.timeout","exception":"TimeoutExpired"},
+    {"phase":"inventory","reason":"inventory.failed"},
+    {"phase":"inventory","reason":"inventory.file-size","entriesVisited":1,"limitBytes":1},
+    {"phase":"inventory","reason":"inventory.tree-size","entriesVisited":1,"limitBytes":1,"observedBytes":1}
+  ]
+}

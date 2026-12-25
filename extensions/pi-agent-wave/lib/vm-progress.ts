@@ -77,12 +77,13 @@ export function activeProgress(agent: AgentRow | undefined, attempt: RuntimeAtte
 	return readProgress(agent.run_directory, agent.name, attempt.attemptKey);
 }
 
-export function renderProgress(p: VmProgress | undefined, now = Date.now()): string {
+export function renderProgress(p: VmProgress | undefined, now = Date.now(), surface: 'summary' | 'detail' = 'summary'): string {
 	if (!p) return 'no progress reported';
 	const age = Math.max(0, Math.floor((now - p.at) / 1000));
 	const snapshot = p.snapshot === 'indexed' ? `indexed, ${p.reads}/8 reads used, ${p.repeats} repeated` :
 		p.snapshot === 'inline' ? 'inline; reads not offered' : 'unknown';
-	const stream = p.phase !== 'provider' ? '' : p.lastEventAt === undefined ? ' · stream activity unknown' :
+	const detail = surface === 'detail';
+	const stream = p.phase !== 'provider' || (detail && !p.calls) ? (detail ? ' · stream n/a' : '') : p.lastEventAt === undefined ? ' · stream activity unknown' :
 		p.lastEventAt === null ? ' · no stream event yet' : ` · last stream event ${Math.max(0, Math.floor((now - p.lastEventAt) / 1000))}s ago`;
-	return `${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · last progress ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
+	return `${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · ${detail ? 'milestone' : 'last progress'} ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
 }

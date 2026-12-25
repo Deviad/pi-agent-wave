@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+Repository paths in branch and projection builds must be NFC UTF-8 (256 bytes per path, 255 per segment). Letters and decimal digits may be Unicode, as in `Cáceres.json`; punctuation is limited to dot, underscore and hyphen within segments. Reserved names and ambiguous inventories remain unsupported.
+
 pi-agent-wave gives Pi a durable, evidence-gated delegation graph. New dispatch is VM-only. This development build requires headless dispatch on Apple silicon. See [Restricted VM dispatch](#restricted-vm-dispatch) before use. Legacy AgentFS, Herdr, Claude and Codex instructions below are historical, not fallback options.
 
 ## Failed VM debugging evidence
@@ -10,7 +12,52 @@ Evidence is best effort. Checks capture up to 4096 bytes; final programs up to 6
 
 `VM settlement refused` includes a safe validation code. For example, `inventory.missing-owned-edit` means the stopped tree contained no eligible owned change, `inventory.unowned-change` means a change fell outside ownership, and `journal.tree-digest` means the stored tree failed integrity validation. `validation.unknown` is deliberately nonspecific. A response alone does not establish any of these causes or authorize a retry.
 
-Worker tabs and inline agent detail show the current call’s **Live transcript** separately from progress: the `request` (system prompt, messages, tool schemas, sampling), `reasoning`, public `text`, `tool` calls with their arguments, and the submitted `proposal` envelope, each labelled by kind and streamed as the provider produces it. The request is visible while the provider is waiting, before the first response byte; a rejected proposal stays visible. The transcript is untrusted display-only data, never a result: credentials and host paths are redacted, terminal escapes and bidi overrides stripped, and each entry and the whole transcript are byte-bounded (overflow marks it truncated and discards). A blocked writer disables the preview without stalling the provider. Reasoning is display-only and is not part of the retained capture. The tab supports ↑/↓ or j/k to scroll, g for the beginning and G to resume tailing. Reopening reads the current private snapshot, not previous calls; stale, duplicate and post-finish frames are ignored.
+### Provider proposal failures
+
+`Invalid proposal: text + toolCall; correction rejected` is an example, not a reconstruction. Expand the notice or open the worker detail to see, for example, call 3 returning two non-thinking blocks, a one-block correction request and call 4 failing again. The single correction happens inside the attempt. It does not grant a retry. `No candidate` describes settlement, not validation. A later timeout or guest failure stays primary; `Earlier history` is context only.
+
+Wave shows at most the last two events and the first three block kinds per event. `256+` is a lower bound. Zero non-thinking blocks and one unsupported block are distinct failures. `Invalid provider proposal; detail unavailable` means the terminal cause is known but the shape isn't. Missing, mismatched or incomplete evidence cannot prove zero rejections or recover past responses.
+
+Under the graph home, `evidence/<runId>/failure-<operationId>.json` may contain `proposalDiagnostic`; `evidence/<runId>/proposal-<attemptBinding>.json` is keyed by the SHA-256 of the attempt key. Graph prune removes these records. Measurement and matrix reports use private `proposal-diagnostics/<runId>/<attemptBinding>.json` relative to the owning evidence directory, not scratch. Remove those exports manually with that evidence when no longer needed. Do not publish private bundles or feed diagnostic text to workers.
+
+Each paid run needs explicit consent for the exact routes, limits and trial count. Incomplete evidence blocks certification. To roll back, disable experimental guidance first; if diagnostics regress, revert producers and readers together, preserve old records and coarse labels, rerun compatibility and policy controls and require a separately authorized DeepSeek 1214, Qwen 4 Max, Codex and Claude matrix before rollout.
+
+#### Offline proposal replay (source checkout only)
+
+From the package directory run `node --experimental-strip-types --test test/proposal-replay.test.ts` for deterministic synthetic cases, or `node --experimental-strip-types test/support/proposal-replay.ts /absolute/private/replay` to recompute private JSON metrics. Neither command starts workers or contacts providers. Replay checks retained facts, not raw responses; it cannot recover the historical shape.
+
+Use a private tree (directories 0700, files 0600, no links). Put one intact US-002 matrix directory per matched repetition at `baseline/1/`, `baseline/2/`, … and, for a guidance comparison, `candidate/1/`, … . Each contains `pi/`, `qwen/`, `codex/`, `claude/` and their sibling `<slot>.json` certificates. Both `pi` and `qwen` use the Pi adapter. Each child has its own repeat 1. Keep failed slots and missing routes in place; do not renumber successes. Both `summary.json` and `summary.md` must match the report; neither adds a trial. Matrix certification and replay require exited attempts without a terminal cause, complete coverage, at least one validated reply per attempt, no unvalidated calls and no unresolved rejection or correction. A direct measurement without a matrix certificate cannot qualify.
+
+Freeze the workload, exact approved routes, timeout in milliseconds, repeat count (1–1000), fixture and production SHA-256 values independently of results. Place `plan.json` beside `baseline/` (illustrative placeholders; replace with actual values, omit `candidate` for baseline only):
+
+```json
+{
+  "models": { "pi": "alibaba/deepseek-v4.1-flash-1214", "qwen": "alibaba/qwen4-max", "codex": "openai-codex/model", "claude": "claude-code/model" },
+  "repeats": 1, "runTimeoutMs": 1200000, "fixtureSha256": "<64 lowercase hex>",
+  "baseline": "<Phase A digest>", "candidate": "<changed source digest>",
+  "target": ["text", "toolCall"],
+  "consentVerified": false, "offlinePassed": false, "independentReviewPassed": false,
+  "cleanupVerified": false, "sourceDiffVerified": false
+}
+```
+
+`target` is a synthetic example of an exact ordered `blocks` shape (zero to three kinds). The flags are external attestations, not grants. Set true only with independent records covering every trial: prior route/repeat/spend consent, offline gates, privacy/completeness/policy review, cleanup, and verified fixture/limits/source identity with only the intended intervention differing. Artifacts cannot prove these checks or costs.
+
+Exit 1 blocks review. Inspect `blockers`, route `trials` and `gaps`: ratios use verified observations only, `N/A` means no denominator, and incomplete coverage never qualifies. Cancellation probes are not research runs. Exit 0 recommends diagnostics only when the baseline passes without reproducing the target, or operator review for a matched reduction with equal per-route validated totals, no route regression and clean matrices. Neither is rollout authorization or a reliability guarantee. Keep output private.
+
+### Live transcript
+
+Worker tabs and inline agent detail show the current call’s newest safe output separately from progress: the `request` (system prompt, messages, tool schemas, sampling), `reasoning`, public `text`, `tool` calls with arguments, the `proposal` envelope and check/service exchanges. The request appears before the response; even a rejected proposal can appear. This is untrusted display-only data, never a result. Credentials and host paths are redacted, terminal escapes and bidi overrides stripped. Reasoning stays out of retained capture. A blocked preview never stalls the provider.
+
+**Reading the clocks.** `stream` measures time since the last provider event, `live text` since the live displayable body changed and `milestone` since the last confirmed workflow step. Unknown or unavailable does not mean zero. Events can arrive without displayable text: unfinished lines and possible secrets wait for a safe boundary, and a CLI call may show only the request and final response. Silence alone does not establish a stall.
+
+**Worker tab keys.** ↑/k and ↓/j pause and scroll one snapshot; g pauses at its oldest retained row. Reaching the bottom stays PAUSED. Clocks and live collection continue; `live buffer advancing` means the newer body differs. G or End resumes LIVE at the latest retained tail on the next redraw, even if the provider is idle. A new call clears the snapshot. Reopening reads the current private snapshot, not previous calls. Stale and post-finish updates are ignored. Inline detail adds no global shortcuts.
+
+**Limits and missing text.** Per entry, request/proposal/tool retain up to 16384 UTF-16 code units, text/reasoning 8192 and checks/services and their returns 4096. The window holds at most 48000 units, 256 fragments and 104000 serialized bytes. `older output omitted` means the oldest safe output rolled off. `some content omitted` means an unsafe or oversized unit was withheld (unfinished input is bounded at 65536 Unicode scalars per kind). Later safe output can still appear. Legacy attempts may show only a `truncated` prefix and `live text unknown`. No key can reconstruct missing text.
+
+The native provider adapter stops forwarding previews for a call when its 49152-byte frame budget runs out or the pipe fills. Stream events can continue without new live text. The rolling window covers only received frames. Ambiguous internal tabs can cause an entire line and its folded continuations to be masked.
+
+**Rollout and rollback.** Ship the writer, reader and viewer together; verify with a fresh synthetic attempt. No migration is needed. To roll back, revert only those feature changes and their documentation together. Leave private attempt files and graph state untouched and verify older snapshots still render.
 
 VM progress is available in status, watch, the agent list and worker tabs. `vmProgress` on a watch row is an optional attempt-local snapshot; `at` is milliseconds since epoch, not a heartbeat. The clock advances locally. Calls count provider requests, not graph attempts. During a streaming request, the last stream event (including a tool delta) has its own age, independent of the last broker milestone. `no stream event yet` means an observer is ready; `stream activity unknown` means no usable observation, including buffered providers. The private `vm-activity.json` holds just attempt digest, call and event time. Activity cannot extend a deadline or establish liveness. Indexed reads include repeats; inline snapshots offer no reads. A correction consumes the existing proposal correction, not a graph retry. Submission is not acceptance. Missing telemetry means no progress reported; live output and terminal results remain separate. Reconnecting while the attempt is active reads its latest private snapshot.
 
@@ -19,6 +66,10 @@ This document is the reference for installing, configuring, and operating the pa
 For reasoning-capable `openai-codex` models, VM requests use `low` when thinking is off or omitted. Explicit effort settings keep their existing mappings.
 
 For Codex, `stream failed: no-response` means no response or stream callback was observed; it does not diagnose a network failure. `incomplete` means a callback was observed but no successful result followed. `event` reports an allowlisted error code or `unknown`. These labels omit provider messages and do not change retry policy.
+
+## Native proposal compatibility
+
+After thinking blocks are excluded, one native tool call may have one text block before or after it. Only the call is validated for execution. Wave never falls back to the text if the call fails. Multiple calls or extra blocks still fail. JSON-only transports still require a single text envelope.
 
 ## Before dispatch
 
@@ -245,7 +296,7 @@ Writable workers start with `RUFF_NO_CACHE=true` and private, disposable `MYPY_C
 | `PI_MODEL_ROUTING`, `PI_MODEL_CATALOG` | resolver, doctor, picker | Explicit `model-routing.jsonc` and `models.json` paths |
 | `PI_HOST_SERVICES` | extension, doctor | Explicit `host-services.jsonc` path; default `<agent dir>/host-services.jsonc` (see **Host services**) |
 | `DELEGATE_GRAPH_DB` | extension, settlement | Graph database path; default `~/.local/share/delegate-graph/delegate-graph.db`. Tests and the measurement driver point it at a temporary file |
-| `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_CODEX`, `PI_WAVE_MATRIX_CLAUDE` | VM matrix | Exact provider/model IDs, with Pi-managed OAuth for Claude |
+| `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_QWEN`, `PI_WAVE_MATRIX_CODEX`, `PI_WAVE_MATRIX_CLAUDE` | VM matrix | Exact provider/model IDs, with Pi-managed OAuth for Claude |
 | `CODEX_HOME` | launcher, doctor | Codex credential and configuration home; default `~/.codex` |
 | `HERDR_ENV`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID` | extension, launcher | Set by Herdr in a workspace shell; complete identity selects the Herdr transport under `auto` |
 | `PI_DELEGATE_WAIT_TIMEOUT_MS` | launcher | Bound on waiting for a worker to settle; default `3600000` |
@@ -872,7 +923,7 @@ Use a new headless run. The first VM dispatch pins the directory for subsequent 
 - **Interactive services:** register a trusted disposable host service with the sole mapping `WAVE_RPC_URL` = `http://127.0.0.1:{port}/exchange`. Bind loopback only. An ordinary worker can ask the broker for up to three POST exchanges while proposing changes. Each request and response is UTF-8 text up to 4096 bytes, status 200, no redirects. The provider sees replies. The service retains state between exchanges and stops before final execution. No arbitrary URLs, socket forwarding or interactive services for declared operations. Treat requests as untrusted; never offer host shell or filesystem access.
 - **Home and operations:** begin empty, not from host files. Use a dedicated non-hidden home subdirectory and explicit owned outputs. Operations run `python3 -c`, `node -e` or a frozen script input name in the guest, with the declared workspace as logical cwd. Checkpoints come from staged output, not a prior destination. Output excerpts can reach the provider.
 
-Ordinary workers accept up to 256 KiB of declared inputs combined, subject to the serialized request limit. The guest sees read-only `/inputs/<name>` files, never the original host paths. Evidence-only review still refuses inputs. Host preparation recipes are skipped. For independent review set `evidenceOnly: true`: the reviewer receives the retained UTF-8 before/after text, executable flags and any previous report inline (48,000 bytes for the complete task), with no terminal and no checkout. An ordinary read-only build successor can inspect uncommitted changes only when they match this run’s accepted, applied journal entries at HEAD. Wave supplies the retained file contents, not working-tree bytes. The index must remain unchanged. Otherwise the checkout must be clean with a local `.git` directory, regular files only, at most 4096 entries including directories, 4 MiB per file and 16 MiB of serialized source. Executables remain protected. Owned regular files may contain arbitrary bytes; binary assets are listed by name and can be inspected with guest checks. Above 48,000 serialized text bytes, the provider receives an inventory and can request up to eight 8192-character slices from the frozen source before proposing one program. Each read adds a provider turn under the same deadline. The stopped inventory allows 8192 entries and 20 MiB of raw file data; at most 128 files may be edited.
+Ordinary workers accept up to 256 KiB of declared inputs combined, subject to the serialized request limit. The guest sees read-only `/inputs/<name>` files, never the original host paths. Evidence-only review still refuses inputs. Host preparation recipes are skipped. For independent review set `evidenceOnly: true`: the reviewer receives the retained UTF-8 before/after text, executable flags and any previous report inline (48,000 bytes for the complete task), with no terminal and no checkout. An ordinary read-only build successor can inspect uncommitted changes only when they match this run’s accepted, applied journal entries at HEAD. Wave supplies the retained file contents, not working-tree bytes. The index must remain unchanged. Otherwise the checkout must be clean with a local `.git` directory, regular files only, at most 4096 entries including directories, 4 MiB per file, 16 MiB raw and 24 MiB serialized source. The dispatch specification and VM fixture are capped at 25 and 26 MiB respectively. Executables remain protected. Owned regular files may contain arbitrary bytes; binary assets are listed by name and can be inspected with guest checks. Above 48,000 serialized text bytes, the provider receives an inventory and can request up to eight 8192-character slices from the frozen source before proposing one program. Each read adds a provider turn under the same deadline. The stopped inventory allows 8192 entries and 20 MiB of raw file data; at most 128 files may be edited.
 
 **Interactive checks:** ordinary workers can request up to three Python checks, each starting from the frozen snapshot in a fresh VM. They can invoke `/busybox` and, if configured, `/usr/bin/node`. A check has 20 seconds offline or 120 seconds with NAT and returns its exit status and the first 4096 bytes of combined output. Read-only checks must leave the tree unchanged. Writable checks may try owned edits; only the final program can deliver them. Each check adds a provider turn. The settlement proof retains statuses and digests, not the output. A passing command is not a review verdict.
 
@@ -913,6 +964,10 @@ A denied authorization is permanent. ACPX exits with code 5 and prints `Permissi
 A worker that exits without a candidate, because its capture was empty or incomplete, is a transient `worker-empty-answer` failure: `retry` spends the same-model budget and then the chain, and the raw stream is retained for diagnosis. An owned-write worker that changed nothing and whose reply was not captured settles this way too; the staging manifest that every such attempt produces is never evidence of work on its own. No positive verdict is ever inferred from an exit code.
 
 ## Failure recovery
+
+Read `verification.guest-rejected` as a supervisor rejection. A verified reason such as `workspace inventory rejected file metadata` identifies the failure site, not a filename. Only a confirmed child wait timeout gets the child deadline label. `guest supervisor rejected execution; detail unavailable` is the fallback for older guests and missing or invalid details. It cannot establish the historical trigger. `secondary: recovery refused an ambiguous launch` means recovery found a launch claim without a stopped tree. It is not the original cause or a retry grant.
+
+The private bundle keeps `vmFailure` and may add `vmDiagnostic` with a verified guest record and/or a separate settlement code. Counters stay private. Older hosts still reject new error frames; newer hosts treat old errors as coarse rejections. This wire compatibility does not make generation pins interchangeable. Prepare a fresh generation for changed guest or transfer sources. Never modify a pinned image or repin a running attempt. For rollback, restore the previous guest, host and optional detail reader as a unit with their compatible generation, retaining the legacy category label. Leave existing bundles and journals intact; no migration is needed.
 
 For failed attempts, use the fixed cause and the attempt-scoped private evidence reference when available. A provider failure, snapshot refusal, guest error, verification timeout and missing or out-of-scope edit require different checks. A reported application test timeout is unverified, not a collection timeout. `cause unknown` means no supported terminal proof. Rejection history shows provider call numbers, not retry counts: an unavailable tool or missing required field still shares the single correction allowance. Earlier rejections do not establish the final cause. Never use diagnostics as permission to retry or widen ownership.
 
@@ -970,7 +1025,7 @@ It writes `agent-output/production-acpx-worker-backend/final-audit.json` with di
 
 ### Live ACPX matrix
 
-Set `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_CODEX` and `PI_WAVE_MATRIX_CLAUDE` to exact `provider/model` IDs for the corresponding adapters. Use the same credentials and VM images as ordinary dispatch. No raw Claude token file or model fallback. From the source checkout:
+For release, set `PI_WAVE_MATRIX_PI=alibaba/deepseek-v4.1-flash-1214`, `PI_WAVE_MATRIX_QWEN=alibaba/qwen4-max`, and exact `PI_WAVE_MATRIX_CODEX` and `PI_WAVE_MATRIX_CLAUDE` IDs. Append `--release` after the matrix action (for example `npm run test:acpx -- --dry-run --release`). Without that flag the original three-adapter smoke test never runs a second Pi model and cannot certify a release. Use the same credentials and VM images as ordinary dispatch. No raw Claude token file or model fallback. From the source checkout:
 
 ```bash
 cd extensions/pi-agent-wave
@@ -983,7 +1038,7 @@ All routes must pass local checks before any worker starts. Each adapter cancels
 
 ### Matched live measurement
 
-`test/support/runtime-measure.ts` drives the production tool with real Pi-adapter workers through a fixed task and records phase durations, attempts, retries, fallbacks and outcomes into `agent-output/runtime-measure-<date>/`. `--graph research` (default) runs the research graph on a fixed corpus; `--graph build` runs the build graph on a temporary Git corpus with one implementation slice, integrates a coding candidate with `op=integrate` before deciding it, and reads review, test and audit verdicts from the worker's `VERDICT:` line; `--graph operations` runs a fixture source command through the operations graph. `--model` selects the model and therefore the adapter (`openai-codex/*` Codex, `claude-code/*` Claude, anything else Pi); the driver derives the adapter from the model and preflights that adapter's credential; nothing is enabled and preflights that adapter's credential:
+`test/support/runtime-measure.ts` drives the production tool with real Pi-adapter workers through a fixed task and records phase durations, attempts, retries, fallbacks and outcomes into a new private `agent-output/runtime-measure-<graph>-<uuid>/` per invocation. Execution prints `evidenceDir` and tests exclusive publication there before dispatch. An explicit `--evidence-dir` must be new or empty, private (0700), writable and free of symlink components; use a different directory for every invocation. `--graph research` (default) runs the research graph on a fixed corpus; `--graph build` runs the build graph on a temporary Git corpus with one implementation slice, integrates a coding candidate with `op=integrate` before deciding it, and reads review, test and audit verdicts from the worker's `VERDICT:` line; `--graph operations` runs a fixture source command through the operations graph. `--model` selects the model and therefore the adapter (`openai-codex/*` Codex, `claude-code/*` Claude, anything else Pi); the driver preflights that adapter's credential:
 
 ```bash
 node --experimental-strip-types test/support/runtime-measure.ts --dry-run
@@ -992,7 +1047,13 @@ node --experimental-strip-types test/support/runtime-measure.ts --execute --repe
 node --experimental-strip-types test/support/runtime-measure.ts --graph build --execute --repeats 3
 ```
 
-Only `--execute` spends credits. candidates are accepted automatically by the driver (recorded as such), and cost is reported as unknown. It measures latency, turns and recovery, not quality. While workers run it samples `op=watch` every 20 s and keeps the samples as evidence. Recorded runs of 2026-09-12: research 3 + 3 repeats before the report contract was removed (runtime median 422 s), build 3 repeats (runtime median 905 s, all terminal with review PASS, test GREEN, audit PASS), operations smoke 4 (terminal, checkpoint observed), and a post-removal research smoke (terminal, 266 s), all under `agent-output/runtime-measure-*`.
+Only `--execute` spends credits. The driver accepts candidates automatically and reports cost as unknown. It measures latency, turns and recovery, not quality. While workers run it samples `op=watch` every 20 s. Only aggregate `watch` counts (`samples`, `agentRows`, `rowsWithActivity`) survive, never activity or pane text. No samples means no observation, not worker inactivity.
+
+The measurement exit status describes execution, not export. Check `exportFailures` and both summaries. A publication failure logs `write-failed` and attempts to leave `export-failed.json`; missing or inconsistent evidence also blocks certification even if the marker could not be written. The matrix preserves validated reports and diagnostics even on nonzero exit, marks incomplete exports separately, and never certifies them. Scratch cleanup remains the default.
+
+Offline rehearsal: `node --experimental-strip-types --test test/proposal-drivers.test.ts` runs both CLIs in a disposable package with synthetic preflight and tool responses backed by real temporary graph stores. It does not verify provider, launcher or VM behavior.
+
+Recorded runs of 2026-09-12: research 3 + 3 repeats before the report contract was removed (runtime median 422 s), build 3 repeats (runtime median 905 s, all terminal with review PASS, test GREEN, audit PASS), operations smoke 4 (terminal, checkpoint observed), and a post-removal research smoke (terminal, 266 s), all under `agent-output/runtime-measure-*`.
 
 ### Live result probe
 

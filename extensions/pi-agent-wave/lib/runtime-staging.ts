@@ -48,8 +48,9 @@ function projectedBytes(value: string): Buffer {
  * diagnostic; the rule itself lives here so init, staging and publication cannot drift apart.
  */
 export function guestPathSupported(path: string): boolean {
-	if (!path || path.length > 256 || path.startsWith("/") || /\.py[co]$/i.test(path)) return false;
-	return path.split("/").every(part => /^[a-zA-Z0-9_.-]+$/.test(part) && ![".", "..", ".git", "__pycache__"].includes(part.toLowerCase()));
+	if (!path || Buffer.byteLength(path) > 256 || path.normalize("NFC") !== path || /\.py[co]$/i.test(path)) return false;
+	return path.split("/").every(part => Buffer.byteLength(part) <= 255 && /^[\p{L}\p{Nd}_.-]+$/u.test(part)
+		&& ![".", "..", ".git", "__pycache__"].includes(part.toLowerCase()));
 }
 
 /** Fail closed before launch if a projected postimage is malformed, unsafe or oversize. */

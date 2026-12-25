@@ -1,0 +1,30 @@
+{
+  "valid": {
+    "version": 1, "binding": "c7ce66d0fb14e3c2d4d920918cc6cc7e488668b08dddeb7b85e44de3b9f3eb01",
+    "calls": 4, "validatedReplies": 4, "rejectedReplies": 2,
+    "events": [{"call":3,"reason":"blocks","kinds":["text","toolCall"],"count":2},{"call":4,"reason":"blocks","kinds":["other","text","text"],"count":"256+"}],
+    "correction": {"afterCall":3,"hint":"blocks","nextCall":4,"result":"rejected"}
+  },
+  "variants": [
+    {"calls":0,"validatedReplies":0,"rejectedReplies":0,"events":[{"call":null,"reason":"validator-failure"}],"correction":null},
+    {"calls":1,"validatedReplies":1,"rejectedReplies":1,"events":[{"call":1,"reason":"blocks","count":0,"kinds":[]}],"correction":{"afterCall":1,"hint":"blocks","nextCall":null,"result":"scheduled"}},
+    {"calls":2,"validatedReplies":1,"rejectedReplies":0,"events":[{"call":1,"reason":"snapshot.unknown-key"}],"correction":{"afterCall":1,"hint":"snapshot.unknown-key","nextCall":2,"result":"sent"}},
+    {"calls":2,"validatedReplies":1,"rejectedReplies":1,"events":[{"call":1,"reason":"syntax"}],"correction":{"afterCall":1,"hint":"syntax","nextCall":2,"result":"interrupted"}},
+    {"calls":3,"validatedReplies":3,"events":[{"call":1,"reason":"schema-policy","detail":"missing-field"},{"call":3,"reason":"syntax"}],"correction":{"afterCall":1,"hint":"schema-policy","nextCall":2,"result":"accepted"}}
+  ],
+  "invalid": [
+    {"binding":"stale"}, {"version":true}, {"version":2}, {"unknown":"secret"}, {"calls":2147483648}, {"calls":3}, {"validatedReplies":false}, {"rejectedReplies":1},
+    {"events":[{"call":3,"reason":"blocks","kinds":["unknown"],"count":1},{"call":4,"reason":"blocks"}]},
+    {"correction":{"afterCall":3,"hint":"blocks","nextCall":4,"result":"accepted"}},
+    {"correction":{"afterCall":3,"hint":"blocks","nextCall":null,"result":"scheduled"}},
+    {"correction":{"afterCall":3,"hint":"syntax","nextCall":4,"result":"rejected"}},
+    {"correction":null}
+  ],
+  "badEvent": [
+    {"call":3,"reason":"blocks","kinds":["text"],"count":2}, {"call":3,"reason":"blocks","kinds":[],"count":false},
+    {"call":3,"reason":"blocks","kinds":["other","text","text"],"count":256}, {"call":3,"reason":"blocks","kinds":["secret"],"count":1},
+    {"call":3,"reason":"blocks","kinds":[],"count":0,"detail":"missing-field"}, {"call":4,"reason":"blocks","kinds":[],"count":0},
+    {"call":3,"reason":"blocks","kinds":[],"count":0,"text":"secret"}
+  ],
+  "legacy":[{"shape":"text+toolCall+other+more"}]
+}

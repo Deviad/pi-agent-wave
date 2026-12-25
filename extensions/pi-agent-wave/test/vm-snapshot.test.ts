@@ -102,6 +102,48 @@ test("automatic VM choice requires the exact committed marker combination and fr
 
 const snapshot = join(import.meta.dirname, "../scripts/vm_snapshot.py");
 
+test("Unicode names survive Git snapshot and stopped inventory without aliasing", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-unicode-"));
+	try {
+		const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+		git("init", "-q");
+		writeFileSync(join(root, "Cáceres.json"), "{}");
+		git("add", ".");
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
+		execFileSync("python3", ["-I", "-B", "-c", `
+import pathlib, sys
+sys.path.insert(0,sys.argv[1])
+from vm_snapshot import snapshot
+from stopped_tree import check_paths, derive_delta, valid
+s = snapshot(pathlib.Path.cwd(), sys.argv[2])
+assert s == {'Cáceres.json': '{}'}
+assert derive_delta(s, ['note'], {'Cáceres.json':'e30=', 'note':'eA=='}, None)['owned'] == {'note':'x'}
+assert valid('資料/頁２')
+for name in ['e\\u0301', 'a\\u202eb', '../é', '.Git/é', 'é'*128, 'é/'*90+'x']:
+    assert not valid(name), name
+try: check_paths({'Straße', 'STRASSE'})
+except ValueError: pass
+else: raise AssertionError('ambiguous inventory')`, join(import.meta.dirname, "../scripts"), git("rev-parse", "HEAD").toString().trim()], { cwd: root });
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("binary expansion fits independently of raw source and serialized limits", () => {
+	execFileSync("python3", ["-I", "-B", "-c", `
+import sys
+sys.path.insert(0,sys.argv[1])
+from vm_snapshot import projected_create_only
+from stopped_tree import encode_file
+mib = 1024**2
+binary = encode_file(bytes(4*mib))
+files = [dict(path=str(i), text=binary, revision='base') for i in range(4)]
+assert len(projected_create_only(files, 'base')) == 4
+for oversized in [files + [dict(path='extra', text='x', revision='base')],
+                  [dict(item, text=chr(1)*(4*mib)) for item in files[:2]]]:
+    try: projected_create_only(oversized, 'base')
+    except ValueError: pass
+    else: raise AssertionError('oversize projection accepted')`, join(import.meta.dirname, "../scripts")]);
+});
+
 test("expanded snapshot permits only owned binary replacement", () => {
 	const root = mkdtempSync(join(tmpdir(), "wave-binary-"));
 	try {

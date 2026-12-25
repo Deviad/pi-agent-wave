@@ -15,10 +15,11 @@ class ProposalDeadline(TimeoutError):
 class Rejection(ValueError):
     def __init__(self, reason, blocks=None, *, detail=None):
         self.detail = detail if reason == 'schema-policy' and detail in DETAIL_HINTS else None
-        self.shape = None
+        self.shape = self.count = self.kinds = None
         if blocks is not None:
-            kinds = [b['type'] if b['type'] in ('text', 'toolCall') else 'other' for b in blocks[:3]]
-            self.shape = '+'.join(kinds) or 'empty'
+            self.count = len(blocks) if len(blocks) <= 255 else '256+'
+            self.kinds = [b['type'] if b['type'] in ('text', 'toolCall') else 'other' for b in blocks[:3]]
+            self.shape = '+'.join(self.kinds) or 'empty'
             if len(blocks) > 3:
                 self.shape += '+more'
         self.reason = reason if reason in HINTS else 'validator-failure'
@@ -102,9 +103,15 @@ def parse(text):
 
 def decode(spec, deadline, policy, message, native):
     blocks = [b for b in message['content'] if b['type'] != 'thinking']
-    if len(blocks) != 1:
+    if len(blocks) == 1:
+        block = blocks[0]
+    elif native and len(blocks) == 2:
+        # Commentary is never a fallback proposal, even when it contains valid JSON.
+        block, commentary = blocks if blocks[0]['type'] == 'toolCall' else reversed(blocks)
+        if block['type'] != 'toolCall' or commentary['type'] != 'text' or not isinstance(commentary.get('text'), str):
+            raise Rejection('blocks', blocks)
+    else:
         raise Rejection('blocks', blocks)
-    block = blocks[0]
     if block['type'] == 'toolCall' and native:
         if not isinstance(block.get('rawArguments'), str) or block.get('argumentsParseError'):
             raise Rejection('argument-integrity')

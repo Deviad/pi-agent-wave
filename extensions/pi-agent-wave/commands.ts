@@ -118,7 +118,7 @@ export function uncollectedFinishedOperations(
  * Renders the on-demand supervisor dashboard without starting timers or polling. Its size follows the
  * run's progress, not its tasks: each task is a `taskSummary`, and `taskOf` appends one operation's full text.
  */
-export function renderStatus(store: GraphStore, runId: string, options: { taskOf?: string; processes?: () => readonly string[] | null } = {}): string {
+export function renderStatus(store: GraphStore, runId: string, options: { taskOf?: string; processes?: () => readonly string[] | null; audience?: 'display' | 'model' } = {}): string {
 	const state = store.getState(runId);
 	const frozen = store.policy(runId);
 	const policy = modelPolicyLabel(frozen.input);
@@ -166,13 +166,13 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 				const live = liveness.get(operation.id);
 				const evidence = live?.state === 'awaiting-collect' && !turnEndFor(worker?.acpx_cancel_script).ended ? undefined : live;
 				const lifecycle = workerLifecycle({ runStatus: state.status, operationStatus: operation.status, attempt, collection,
-					liveness: evidence, advice: store.parkedAdvice(attempt.attemptKey), blocker: originalBlocker, diagnosis: attemptDiagnosis(store.dbPath, attempt) });
+					liveness: evidence, advice: store.parkedAdvice(attempt.attemptKey), blocker: originalBlocker, diagnosis: attemptDiagnosis(store.dbPath, attempt, options.audience) });
 				byOperation.set(operation.id, lifecycle.label);
 				if (attempt.agentId) byAgent.set(attempt.agentId, lifecycle.label);
 				if (worker?.run_directory && lifecycle.timer) {
 					lines.push(`${operation.id} | ${renderProgress(activeProgress(worker, attempt))}`);
 				}
-				lines.push(`${operation.id} | process=${lifecycle.label} | acceptance=${attempt.acceptance} | ${lifecycle.detail} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision?.decision ?? "-"}`);
+				lines.push(`${operation.id} | process=${lifecycle.label} | acceptance=${attempt.acceptance}${lifecycle.compact ? '\n' : ' | '}${lifecycle.detail} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision?.decision ?? "-"}`);
 			}
 		}
 	}

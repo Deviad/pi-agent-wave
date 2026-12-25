@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { realpathSync, mkdtempSync, rmSync } from 'node:fs';
+import { markExportFailure, preflightEvidence, privateDirectory, promote, publish } from './proposal-measurement.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,14 +13,19 @@ const driver = fileURLToPath(new URL('./runtime-measure.ts', import.meta.url));
 const adapters = ['pi', 'codex', 'claude'];
 const variable = adapter => `PI_WAVE_MATRIX_${adapter.toUpperCase()}`;
 
-export function matrixRoutes(env) {
-	return adapters.map(adapter => {
-		const key = variable(adapter);
+export const releaseSlots = ['pi', 'qwen', 'codex', 'claude'];
+const piPins = new Map([['pi', 'alibaba/deepseek-v4.1-flash-1214'], ['qwen', 'alibaba/qwen4-max']]);
+
+export function matrixRoutes(env, release = false) {
+	return (release ? releaseSlots : adapters).map(slot => {
+		const adapter = slot === 'qwen' ? 'pi' : slot;
+		const key = variable(slot);
 		const model = env[key];
-		if (!model || !/^[\w][\w.-]*\/[\w][\w.:/-]*$/.test(model) || selectAcpAgent(model) !== adapter) {
+		if (typeof model !== 'string' || model.length > 256 || model.includes('..') || !/^[\w][\w.-]*\/[\w][\w.:/-]*$/.test(model) || selectAcpAgent(model) !== adapter) {
 			throw new Error(`${key} must name an exact provider/model for ${adapter}`);
 		}
-		return { adapter, model };
+		if (release && piPins.has(slot) && model !== piPins.get(slot)) throw new Error(`${key} must name ${piPins.get(slot)}`);
+		return { adapter, model, slot };
 	});
 }
 
@@ -51,42 +57,94 @@ export function verifyRun(record, { model }) {
 	}
 }
 
-function measure(route, mode, evidence) {
-	const { adapter, model } = route;
-	const scratch = mkdtempSync(join(tmpdir(), 'wave-matrix-'));
+/** @param {import('../../lib/proposal-diagnostic.ts').ProposalDiagnostic} facts */
+function successfulHistory({ events, correction, rejectedReplies }) {
+	if (!correction) return events.length === 0 && rejectedReplies === 0;
+	// Parsing binds the correction to the first event. Snapshot failures aren't rejected replies.
+	return correction.result === 'accepted' && events.length === 1 &&
+		rejectedReplies === (events[0].reason.startsWith('snapshot.') ? 0 : 1);
+}
+
+/** @param {import('./proposal-measurement.ts').MeasurementReport} report */
+export function verifyMeasurement(report, route) {
+	verifyRun(report, route);
+	assert.equal(report.coverage, 'complete');
+	for (const op of report.operations) {
+		const row = report.attempts.find(a => a.operationId === op.id && a.node === op.node);
+		assert.ok(row && row.outcome === 'exited' && row.cause === null && row.coverage === 'complete');
+		const facts = row.diagnostic;
+		assert.ok(facts && facts.validatedReplies > 0 && facts.calls === facts.validatedReplies);
+		assert.ok(successfulHistory(facts));
+	}
+}
+
+/** @param {(command: string, args: string[], options: import('node:child_process').SpawnSyncOptions) => { status: number | null }} spawn */
+export function measure(route, mode, evidence, spawn = spawnSync) {
+	const { adapter, model, slot = adapter } = route;
+	if (slot !== adapter && !(slot === 'qwen' && adapter === 'pi' && model === piPins.get(slot))) throw new Error('invalid matrix slot');
+	if (!adapters.includes(adapter)) throw new Error('invalid matrix adapter');
+	const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'wave-matrix-'));
+	let failed = false;
 	try {
-		const result = spawnSync(process.execPath, ['--experimental-strip-types', driver, `--${mode}`, '--model', model,
+		const destination = mode === 'execute' ? join(evidence.directory, slot) : undefined;
+		if (destination) preflightEvidence(destination);
+		const result = spawn(process.execPath, ['--experimental-strip-types', driver, `--${mode}`, '--model', model,
 			'--graph', 'research', '--transport', 'headless', '--repeats', '1', '--evidence-dir', scratch,
 			'--stop-on-failure', '--matrix-lifecycle'], { cwd: root, shell: false, stdio: 'ignore' });
-		if (result.status !== 0) throw new Error(`${adapter} ${mode} failed; check the VM images, credentials and route`);
+		let promoted;
+		if (destination) {
+			try { promoted = promote(scratch, destination, { adapter, model }, evidence.digest); }
+			catch { markExportFailure(destination); console.error(`${adapter} measurement export unavailable`); }
+		}
+		const record = promoted?.report;
+		if (result.status !== 0) throw new Error(`${adapter} ${mode} failed (exit ${result.status ?? 'unknown'}); coverage: ${record?.coverage ?? 'unavailable'}${mode === 'execute' && !promoted?.exported ? '; export failed' : ''}`);
 		if (mode !== 'execute') return;
-		const record = JSON.parse(readFileSync(join(scratch, 'run-runtime-v1-1.json'), 'utf8'));
-		try { verifyRun(record, route); } catch { throw new Error(`${adapter} lifecycle or settlement evidence failed validation`); }
+		if (!promoted?.exported) throw new Error(`${adapter} measurement export failed`);
+		try { verifyMeasurement(record, route); } catch { throw new Error(`${adapter} lifecycle or settlement evidence failed validation`); }
 		const { runId, cancelledRunId, completions } = record;
-		writeFileSync(join(evidence.directory, `${adapter}.json`), JSON.stringify({ ...route, runId, cancelledRunId, completions,
-			productionSourceSha256: evidence.digest }), { flag: 'wx', mode: 0o600 });
-	} finally { rmSync(scratch, { recursive: true, force: true }); }
+		publish(evidence.directory, `${slot}.json`, JSON.stringify({ adapter, model, runId, cancelledRunId, completions,
+			productionSourceSha256: evidence.digest }));
+	} catch (error) { failed = true; throw error; }
+	finally {
+		try { rmSync(scratch, { recursive: true, force: true }); }
+		catch { if (!failed) throw new Error('matrix cleanup failed'); console.error('matrix cleanup failed'); }
+	}
 }
 
 function main(args) {
-	if (args.length !== 1 || !['--dry-run', '--preflight', '--execute'].includes(args[0])) {
-		throw new Error('Usage: npm run test:acpx -- --dry-run | --preflight | --execute');
+	const release = args.length === 2 && args[1] === '--release';
+	const slots = release ? releaseSlots : adapters;
+	if ((!release && args.length !== 1) || !['--dry-run', '--preflight', '--execute'].includes(args[0])) {
+		throw new Error('Usage: npm run test:acpx -- (--dry-run | --preflight | --execute) [--release]');
 	}
 	if (args[0] === '--dry-run') {
-		console.log(JSON.stringify({ transport: 'headless', graph: 'research', models: adapters.map(variable), workersStarted: 0 }));
+		console.log(JSON.stringify({ transport: 'headless', graph: 'research', models: slots.map(variable), workersStarted: 0 }));
 		return;
 	}
-	const routes = matrixRoutes(process.env);
+	const routes = matrixRoutes(process.env, release);
 	const execute = args[0] === '--execute';
 	const digest = productionSourceDigest(root);
 	const parent = join(root, 'agent-output', 'production-acpx-worker-backend');
 	let directory;
 	runRoutes(routes, execute, (route, mode) => {
-		if (mode === 'execute' && !directory) {
-			mkdirSync(parent, { recursive: true, mode: 0o700 });
-			directory = mkdtempSync(join(parent, 'vm-matrix-'));
+		try {
+			if (mode === 'execute' && !directory) {
+				privateDirectory(parent);
+				directory = mkdtempSync(join(parent, 'vm-matrix-'));
+			}
+			measure(route, mode, { directory, digest });
+		} catch (error) {
+			const blocked = mode === 'execute' ? slots.slice(slots.indexOf(route.slot) + 1) : slots;
+			const status = JSON.stringify({ failed: route.slot, blocked, productionSourceSha256: digest });
+			console.error(status);
+			if (directory) {
+				try { publish(directory, 'matrix-failure.json', status); }
+				catch { console.error('matrix failure export unavailable'); }
+			}
+			try { if (digest !== productionSourceDigest(root)) console.error('production sources changed during matrix'); }
+			catch { console.error('matrix source digest unavailable'); }
+			throw error;
 		}
-		measure(route, mode, { directory, digest });
 	});
 	if (digest !== productionSourceDigest(root)) throw new Error('production sources changed during matrix');
 	console.log(JSON.stringify(execute ? { tests: routes.length, pass: routes.length, fail: 0, skipped: 0, directory }
@@ -94,5 +152,9 @@ function main(args) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-	try { main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 1; }
+	try { main(process.argv.slice(2)); }
+	catch (error) {
+		console.error(error.code ? 'matrix unavailable; detail unavailable' : error.message);
+		process.exitCode = 1;
+	}
 }

@@ -8,7 +8,7 @@ import { Database } from '../sqlite.ts';
 import { GraphStore } from '../store.ts';
 import { BUILD_GRAPH } from '../graph-core.ts';
 import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
-import { stageVmDelta } from '../lib/runtime-staging.ts';
+import { guestPathSupported, stageVmDelta } from '../lib/runtime-staging.ts';
 import { RuntimeContentStore } from '../lib/runtime-content.ts';
 
 const MODEL = 'openai-codex/gpt-5.6-sol';
@@ -73,7 +73,7 @@ function gate(store: GraphStore, runId: string, tree: string, git: Git, node: 'r
 }
 
 test('US-011: init refuses a tracked path outside the guest grammar and leaks no branch or worktree', () => {
-	for (const unsupported of ['my notes.txt', 'docs/caf\u00e9.md']) {
+	for (const unsupported of ['my notes.txt', 'docs/question?.md']) {
 		const { dir, repo, dbPath, git } = fixture({ [unsupported]: 'operator\n' });
 		const store = new GraphStore({ dbPath });
 		try {
@@ -97,6 +97,16 @@ test('US-011: init refuses a tracked path outside the guest grammar and leaks no
 			db.close();
 		} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 	}
+});
+
+test('branch adoption preserves Unicode Git names without relaxing path guards', () => {
+	for (const name of ['Cáceres.json', '資料/頁２']) assert.ok(guestPathSupported(name));
+	for (const name of ['e\u0301', 'a\u202eb', '../é', '.Git/é', 'é'.repeat(128), 'é/'.repeat(90) + 'x']) assert.ok(!guestPathSupported(name));
+	const { dir, repo, dbPath } = fixture({ 'docs/Cáceres.json': '{}' });
+	const store = new GraphStore({ dbPath });
+	try {
+		assert.ok(store.initRun('unicode', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }).runId);
+	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('US-011: unrelated operator files survive publication untouched', () => {

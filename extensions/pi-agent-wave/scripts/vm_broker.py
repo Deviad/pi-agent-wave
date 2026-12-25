@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vm_diagnostic import DETAIL_HINTS, HINTS, PROVIDER_FAILURE, broker_code
 from vm_progress import activity, mark, tracking, provider_call
 from vm_draft import begin, preview, publish
+from vm_proposal_facts import ProposalFacts
 from vm_proposal import CatalogFailure, ProposalDeadline, Rejection, schema, decode
 from vm.replay import recover
 from vm.transfer import boot, prepare, node_runtime
@@ -120,13 +121,23 @@ def ask(spec, payload, system, deadline, policy=None):
     with activity(native, env) as writer:
         if writer is not None:
             draft['pass_fds'] = (*draft.get('pass_fds', ()), writer)
+        facts = spec.get('_proposal_facts')
+        if facts:
+            facts.start()
         result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, **draft)
     if result.returncode and native:
         message = result.stderr.removesuffix('\n')
         raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
     result.check_returncode()
     mark('returned')
-    message = assistant_message(result.stdout, provider, model)
+    try:
+        message = assistant_message(result.stdout, provider, model)
+    except Rejection:
+        if facts:
+            facts.validating()
+        raise
+    if facts:
+        facts.validating()
     publish('proposal', json.dumps(message.get('content')))
     return decode(spec, deadline, policy, message, native)
 
@@ -234,10 +245,19 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
 
 
 def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
+    facts = ProposalFacts(evidence_path, spec.get('attempt'))
+    try:
+        return _proposal(spec, prompt, check, exchange, evidence_path, facts)
+    finally:
+        facts.finish('interrupted')
+        facts.publish(final=True)
+
+
+def _proposal(spec, prompt, check, exchange, evidence_path, facts):
     from vm_skill_reader import SkillReader
     reader = SkillReader(evidence_path, spec.get('workflow', {}).get('skillsDigest'))
     # Cache transport only for this proposal loop; settlement compares the original spec exactly.
-    spec = spec.copy()
+    spec = dict(spec, _proposal_facts=facts)
     source = {p: text for p, text in spec['source'].items() if not text.startswith('\0')}
     payload = {'task': prompt, 'owned': spec['owned'], 'readOnly': spec['readOnly']}
     if 'buildInput' in spec:
@@ -319,17 +339,20 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
                     instructions += check_guide
             calls += 1
             content = ask(spec, request, instructions + hint, deadline, policy)
+            facts.finish('accepted')
         except (ProposalDeadline, subprocess.TimeoutExpired):
             raise ProviderFailure('VM proposal deadline exceeded') from None
         except Rejection as error:
             reason = error.reason
             call = None if isinstance(error, CatalogFailure) else calls
+            facts.observe(reason, error, catalog=call is None)
             record_rejection(evidence_path, spec.get('attempt'), call, reason, detail=error.detail, shape=error.shape)
             mark('rejected', reason=reason)
             if corrected or not HINTS[reason]:
                 reasons = f'{corrected} then {reason}' if corrected else reason
                 raise ProviderFailure(f'VM provider invalid proposal ({reasons})') from None
             corrected = reason
+            facts.schedule(reason)
             mark('correcting')
             category = f'{reason}: {error.detail}' if error.detail else reason
             hint = f' Your previous reply was invalid ({category}). {DETAIL_HINTS.get(error.detail, HINTS[reason])}'
@@ -354,11 +377,13 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
                 namespace = None
                 if reason == 'snapshot.unknown-key':
                     namespace = missing_namespace(item['read'], spec)
+                facts.observe(reason)
                 record_rejection(evidence_path, spec.get('attempt'), calls, reason, namespace=namespace)
                 mark('rejected', reason=reason, reads=8 - remaining_reads, repeats=repeats)
                 if corrected:
                     raise
                 corrected = reason
+                facts.schedule(reason)
                 mark('correcting')
                 hint = f' Read batch rejected at item {position} ({reason}). No slices added. '
                 if namespace == 'declared-input':

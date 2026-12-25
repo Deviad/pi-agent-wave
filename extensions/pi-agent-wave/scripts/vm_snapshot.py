@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stopped_tree import check_paths, encode_file, parents, source_bytes
+from stopped_tree import MAX_SERIALIZED_SOURCE, check_paths, encode_file, parents, source_bytes
 
 MAX_SOURCE = 16 * 1024 * 1024
 MAX_LISTING = 2 * 1024 * 1024
@@ -149,7 +149,7 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
     for entry in entries:
         header, raw_name = entry.split(b'\t', 1)
         mode, kind, oid, size = header.split()
-        name = raw_name.decode('ascii')
+        name = raw_name.decode('utf-8')
         if name in source or name in directories:
             raise ValueError('duplicate entry')
         if (mode, kind) == (b'040000', b'tree'):
@@ -173,7 +173,7 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
             raise ValueError('expanded snapshot requires explicit mode tracking')
         total += len(blob)
     check_paths(set(source) | directories)
-    if parents(set(source)) != directories or len(json.dumps(source)) > MAX_SOURCE:
+    if parents(set(source)) != directories or len(json.dumps(source)) > MAX_SERIALIZED_SOURCE:
         raise ValueError('unsupported snapshot layout or encoding size')
     additions: set[bytes] = set()
     if applied:
@@ -188,12 +188,13 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
             data = source_bytes(text)
             if name in executables or name in seen or encode_file(data) != text or len(data) > 4 * 1024 * 1024:
                 raise ValueError('invalid integration projection')
+            total += len(data) - len(source_bytes(source.get(name, '')))
             seen.add(name)
             source[name] = text
         names = set(source)
         dirs = parents(names)
         check_paths(names | dirs)
-        if names & dirs or len(names | dirs) > 4096 or len(json.dumps(source)) > MAX_SOURCE:
+        if names & dirs or len(names | dirs) > 4096 or total > MAX_SOURCE or len(json.dumps(source)) > MAX_SERIALIZED_SOURCE:
             raise ValueError('unsupported projected snapshot')
         additions = {name.encode() for name in names - tracked}
     if build_owned is not None:
@@ -243,7 +244,7 @@ def projected_create_only(applied: list[dict[str, str]], revision: str) -> dict[
     names = set(source)
     dirs = parents(names)
     check_paths(names | dirs)
-    if names & dirs or len(names | dirs) > 4096 or total > MAX_SOURCE or len(json.dumps(source)) > MAX_SOURCE:
+    if names & dirs or len(names | dirs) > 4096 or total > MAX_SOURCE or len(json.dumps(source)) > MAX_SERIALIZED_SOURCE:
         raise ValueError('unsupported projected snapshot')
     return source
 

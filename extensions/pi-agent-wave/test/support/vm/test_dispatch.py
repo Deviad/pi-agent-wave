@@ -1,5 +1,5 @@
 """Run with WAVE_TEST_IMAGE_DIR. Real ACPX, VM, collector; no live provider."""
-from contextlib import closing, nullcontext
+from contextlib import chdir, closing, nullcontext
 import json
 import os
 import subprocess
@@ -28,6 +28,44 @@ def latest_transcript_with(states, kind, attempts=200):
             return states[-1]
         time.sleep(0.01)
     raise AssertionError(f'{kind} never became visible in the latest transcript snapshot')
+
+
+def transcript_boundary(folder, digest):
+    """Keep every atomic publication for the TS reader, including intermediate redactions."""
+    import io
+    import vm_draft as draft
+    auth = folder / 'providers/pi-agent/auth.json'
+    auth.parent.mkdir(parents=True)
+    auth.write_text(json.dumps({'test': 'KNOWN_CANARY\nSECOND_CANARY'}))
+    secret = ('before\nBe\x1bar\u202eer BEAR_CANARY\nhttps://USER_CANARY:PASS_CANARY@example.invalid/\n'
+              '/Users/PATH_CANARY/private\nAuthorization: HEAD_CANARY\n FOLD_CANARY\n\tMORE_CANARY\n'
+              'password="QUOTE_CANARY\nCLOSE_CANARY" after\n-----BEGIN PRIVATE KEY-----\nKEY_CANARY\n'
+              '-----END PRIVATE KEY-----\nKNOWN_CANARY\nSECOND_CANARY\nBearer\nNEXT_CANARY\nsafe-end\n')
+    frames = [[1, 'native', '']]
+    def add(kind, text):
+        frames.extend(json.loads(frame) for frame in draft._frames(1, kind, text))
+    for _ in range(260):
+        add('check', 'tiny')
+    add('tool', 'x' * 65537)
+    add('tool', 'recovered')
+    add('text', 'x' * 9000 + 'long-end\n')
+    for i in range(4):
+        add('proposal', '🌊e\u0301"\\' * 2800 + f'unicode-{i}')
+    frames.extend([1, 'text', c] for c in secret)
+    add('text', '')
+    add('reasoning', 'a' * 8180 + '\n' + secret)
+    add('tool', '{"name":"keep","password":"TOOL_CANARY"}')
+    add('request', json.dumps({'nested': ['Be\u202earer JSON_CANARY', 'password="ESC_CANARY\nTAIL_CANARY"'],
+                               'cookie': 'COOKIE_CANARY', 'task': 'keep-task'}))
+    add('text', 'Be\tarer TAB_CANARY\npass\tword="MULTI_CANARY\nSUFFIX_CANARY"\n')
+    add('text', '\ud800final-marker\n')
+    write = draft._write
+    def capture(path, state):
+        write(path, state)
+        os.link(path, folder / str(state['sequence']))
+    with patch.object(draft, '_write', capture):
+        draft._listen(io.BytesIO(b''.join(json.dumps(f).encode() + b'\n' for f in frames)),
+                      folder / 'vm-draft.json', digest)
 
 
 class MandatoryVM(unittest.TestCase):
@@ -267,6 +305,306 @@ class MandatoryVM(unittest.TestCase):
             broker.proposal(spec, ['objective'])
             self.assertNotIn('Blocked:', legacy.call_args.args[2])
 
+    def rolling(self, scenario):
+        import vm_draft as draft
+        now = [1000]
+        state = {}
+        maxima = [0, 0, 0]
+        def capture(path, snapshot):
+            encoded = json.dumps(snapshot).encode()
+            state.update(json.loads(encoded))
+            entries = state['entries']
+            sizes = [len(e['text'].encode('utf-16-le')) // 2 for e in entries]
+            for size, entry in zip(sizes, entries):
+                self.assertLessEqual(size, draft._CAPS[entry['kind']])
+            for i, (value, limit) in enumerate(zip((len(encoded), sum(sizes), len(entries)), (104000, 48000, 256))):
+                maxima[i] = max(maxima[i], value)
+                self.assertLessEqual(value, limit)
+        def send(kind, text, end=False, call=1):
+            frames = list(draft._frames(call, kind, text))
+            yield from frames if end else frames[:-1]
+        class Reader(closing):
+            def __iter__(self):
+                return self.thing
+        with tempfile.TemporaryDirectory() as tmp, patch.object(draft, '_write', capture), \
+                patch('time.time', side_effect=lambda: now[0] / 1000):
+            completed = []
+            def run():
+                yield from scenario(send, state, now)
+                completed.append(True)
+            draft._listen(Reader(run()), Path(tmp) / 'vm-draft.json', 'digest')
+            self.assertTrue(completed, 'listener stopped before the end of the scenario')
+        self.assertTrue(state.get('entries'))
+        print(self._testMethodName, 'max bytes/units/fragments', maxima)
+
+    def test_transcript_T1_open_streams_and_clock(self):
+        def scenario(send, state, now):
+            yield from send('native', '', True)
+            self.assertIsNone(state.get('visibleAt'))
+            for kind in ('text', 'reasoning'):
+                for i in range(3):
+                    now[0] += 1000
+                    yield from send(kind, f'old-{i}\n' + ('A' * 60 + '\n') * 140 + f'new-{i}\n')
+                    text = state['entries'][-1]['text']
+                    self.assertTrue(text.endswith(f'new-{i}\n') and f'old-{i}' not in text)
+                    self.assertTrue(state['rolled'] and state['truncated'])
+                    self.assertEqual(state['visibleAt'], now[0])
+                last = state['visibleAt']
+                now[0] += 1000
+                yield from send('native', '', True)
+                yield from send(kind, 'unfinished')
+                self.assertEqual(state['visibleAt'], last)
+                yield from send(kind, '', True)
+                self.assertTrue(state['entries'][-1]['text'].endswith('unfinished'))
+                self.assertEqual(state['visibleAt'], now[0])
+            yield from send('cli', '', True, 2)
+            yield from send('text', 'late\n')
+            self.assertEqual((state['entries'], state['visibleAt'], state['truncated']), ([], None, False))
+            yield from send('text', 'ok\n', call=2)
+            last = now[0]
+            now[0] += 1000
+            yield from send('text', ' \n', call=2)
+            self.assertEqual(state['visibleAt'], last)
+            same = 'z' * 8191 + '\n'
+            yield from send('text', same, call=2)
+            last = now[0]
+            now[0] += 1000
+            yield from send('text', same, call=2)
+            self.assertEqual(state['visibleAt'], last)
+            yield from send('tool', 'new-label', True, 2)
+            self.assertEqual(state['visibleAt'], now[0])
+        self.rolling(scenario)
+
+    def test_transcript_T2_interleaved_and_total(self):
+        def scenario(send, state, now):
+            yield from send('text', 'oldest\n')
+            yield from send('tool', 'interleaved', True)
+            yield from send('text', 'a' * 6000 + '\n' + 'newer\n')
+            yield from send('reasoning', 'middle\n')
+            yield from send('text', 'b' * 6000 + '\n')
+            self.assertEqual([e['kind'] for e in state['entries']], ['tool', 'text', 'reasoning', 'text'])
+            self.assertEqual(state['entries'][1]['text'], 'newer\n')
+            self.assertLessEqual(sum(len(e['text']) for e in state['entries'] if e['kind'] == 'text'), 8192)
+            for i in range(8):
+                yield from send('tool', 'z' * 19995 + f'end-{i}', True)
+                self.assertTrue(state['entries'][-1]['text'].endswith(f'end-{i}'))
+            yield from send('text', 'still-live\n', True)
+            yield from send('tool', 'new-tool', True)
+            self.assertEqual([e['text'] for e in state['entries'][-2:]], ['still-live\n', 'new-tool'])
+        self.rolling(scenario)
+
+    def test_transcript_T3_T4_every_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            transcript_boundary(root, 'a' * 64)
+            seen = set()
+            maxima = [0, 0, 0]
+            for file in root.glob('[0-9]*'):
+                raw = file.read_bytes()
+                state = json.loads(raw)
+                body = ''.join(e['text'] for e in state['entries'])
+                self.assertFalse(any(leak in body for leak in ('CANARY', '\x1b', '\u202e')), file.name)
+                for marker in ('before', 'after', 'safe-end', 'recovered', 'long-end', 'keep', 'final-marker',
+                               'unicode-0', 'unicode-1', 'unicode-2', 'unicode-3'):
+                    if marker in body:
+                        seen.add(marker)
+                for i, value in enumerate((len(raw), len(body.encode('utf-16-le')) // 2, len(state['entries']))):
+                    maxima[i] = max(maxima[i], value)
+            print(self._testMethodName, 'max bytes/units/fragments', maxima)
+            self.assertEqual(seen, {'before', 'after', 'safe-end', 'recovered', 'long-end', 'keep', 'final-marker',
+                                    'unicode-0', 'unicode-1', 'unicode-2', 'unicode-3'})
+            self.assertTrue(all(v <= cap for v, cap in zip(maxima, (104000, 48000, 256))))
+            last = json.loads((root / 'vm-draft.json').read_bytes())
+            self.assertTrue(last['omitted'] and last['rolled'] and last['truncated'])
+            self.assertTrue(any('keep-task' in e['text'] for e in last['entries']))
+
+    def test_transcript_T4_unsafe_overflow_and_failed_write(self):
+        import io
+        import vm_draft as draft
+        events = [[1, 'native', '']]
+        def add(kind, text, end=True):
+            frames = list(draft._frames(1, kind, text))
+            events.extend(json.loads(f) for f in (frames if end else frames[:-1]))
+        add('text', 'before\npassword="' + 'x' * 65536 + '\n', False)
+        add('tool', 'other-mode')
+        add('text', 'HIDDEN_SUFFIX"\n')
+        add('text', 'resumed\n')
+        states = []
+        def capture(path, state):
+            if not states:
+                states.append(state)
+                raise OSError('synthetic publication failure')
+            states.append(state)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(draft, '_write', capture):
+            draft._listen(io.BytesIO(b''.join(json.dumps(f).encode() + b'\n' for f in events)),
+                          Path(tmp) / 'vm-draft.json', 'digest')
+        self.assertNotIn('HIDDEN_SUFFIX', json.dumps(states))
+        self.assertTrue(states[-1]['omitted'])
+        self.assertEqual([e['text'] for e in states[-1]['entries']], ['before\n', 'other-mode', 'resumed\n'])
+
+    def test_transcript_T4_tab_overlap_after_rollover(self):
+        import vm_draft as draft
+        def scenario(send, state, now):
+            samples = ('Bearer fake\tCANARY', 'Be\tarer\tother\tCANARY', 'Auth\torization: hidden\n\tCANARY',
+                       'Bearer known\tCANARY tail', 'Bearer multi\tline\nCANARY')
+            yield from self.check_tab_samples(samples, send, state)
+        with patch.object(draft.evidence, '_known', return_value=['fakeCANARY', 'knownCANARY tail', 'multiline\nCANARY']):
+            self.rolling(scenario)
+
+    def test_transcript_T4_ambiguous_tabs_after_rollover(self):
+        import vm_draft as draft
+        def scenario(send, state, now):
+            samples = ('prefix\tBearer fake\tCANARY', 'prefix\tAuth\torization: hidden\n\tCANARY',
+                       'two words\tBe\tar\ter\tfake\tCANARY',
+                       'two words\tProxy-Auth\toriza\ttion: hidden\n first\n\t\tCANARY',
+                       'one\ttwo\tSet-Co\tokie: hidden\n\tfirst\n  CANARY',
+                       'prefix\tX-API-\tKey: hidden\n \tCANARY')
+            yield from self.check_tab_samples(samples, send, state)
+        with patch.object(draft.evidence, '_known', return_value=[]):
+            self.rolling(scenario)
+
+    def check_tab_samples(self, samples, send, state):
+        for call, sample in enumerate(samples, 1):
+            yield from send('text', 'x' * 9000 + '\n', call=call)
+            self.assertTrue(state['rolled'])
+            with self.subTest(sample=sample):
+                yield from send('text', '\tbefore-marker\n', call=call)
+                for char in sample + '\nsafe-marker\n\t  indented-marker\n':
+                    yield from send('text', char, call=call)
+                    body = json.dumps(state['entries'])
+                    self.assertNotIn('CANARY', body)
+                    self.assertNotIn('tail', body)
+                for marker in ('before-marker', 'safe-marker', 'indented-marker'):
+                    self.assertIn(marker, body)
+
+    def test_transcript_T9_dropped_envelope(self):
+        import vm_draft as draft
+        write = os.write
+        states = []
+        def drop(fd, data):
+            if b'lose-this' in data:
+                raise BlockingIOError()
+            return write(fd, data)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(draft, '_write', lambda _, s: states.append(s)), \
+                patch.object(draft, 'provider_call', return_value=1) as call, patch.object(os, 'write', drop), \
+                draft.preview(Path(tmp) / 'vm.json', 'digest'):
+            draft.begin(1, False, {})
+            draft.publish('request', 'x' * 64 + 'lose-this')
+            draft.publish('request', '{"credential":"CANARY"}')
+            call.return_value = 2
+            draft.begin(2, False, {})
+            draft.publish('request', 'recovered')
+        self.assertNotIn('CANARY', json.dumps(states))
+        self.assertFalse(any(s['entries'] for s in states if s['call'] == 1))
+        self.assertIn('recovered', json.dumps(states[-1]))
+        self.assertFalse(states[-1]['truncated'])
+
+    def test_transcript_T9_broker_observer_isolation(self):
+        import io
+        import threading
+        import time
+        import vm_broker as broker
+        import vm_draft as draft
+        import vm_progress as progress
+        canary = 'DRAFT_ONLY_CANARY'
+        def scenario(mode, root):
+            path = root / 'acpx/test/vm.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(model='fixture/model', attempt='test', pi='pi', thinking=None)))
+            event = dict(id=1, method='session/prompt', params=dict(sessionId='test', prompt=[dict(text='prompt')]))
+            outputs, inputs, drafts = [], [], []
+            write = progress._write
+            release = threading.Event()
+            timed_out = threading.Event()
+            activity = threading.Event()
+            finished = threading.Event()
+            def capture(target, state):
+                write(target, state)
+                outputs.append((target.name, state))
+                if target.name == 'vm-activity.json' and state['lastEventAt']:
+                    activity.set()
+                if state.get('phase') == 'finished':
+                    finished.set()
+            def publish(target, state):
+                drafts.append(state)
+                if mode == 'failed':
+                    raise OSError('synthetic publication failure')
+                write(target, state)
+            def unread(reader, *_):
+                with reader:
+                    if not release.wait(5):
+                        timed_out.set()
+            def cli(argv, **kwargs):
+                inputs.append((argv, kwargs['input']))
+                draft.publish('check', canary)
+                if len(inputs) == 1:
+                    with progress.activity(True, {}) as writer:
+                        os.write(writer, b'.')
+                        self.assertTrue(activity.wait(2))
+                    if mode == 'unread':
+                        draft.publish('check', 'x' * 1000000)
+                        self.assertEqual(draft._pipe.get().lost_call, 1)
+                return subprocess.CompletedProcess(argv, 0, 'fixture', '')
+            def session(path, spec, prompt, tmp):
+                try:
+                    for _ in range(2):
+                        prompt = broker.ask(spec, json.dumps(prompt), 'system', time.monotonic() + 10)
+                    return prompt
+                finally:
+                    release.set()
+            out = io.StringIO()
+            observer = (lambda *_: nullcontext()) if mode == 'disabled' else draft.preview
+            with patch.object(broker, 'preview', observer), patch.object(broker, 'session', session), \
+                    patch.object(draft, '_listen', unread if mode == 'unread' else draft._listen), \
+                    patch.object(draft, '_write', publish), patch.object(progress, '_write', capture), \
+                    patch.object(broker, 'native_catalog', return_value=False), patch.object(broker, 'schema', return_value=[]), \
+                    patch.object(broker, 'assistant_message', return_value={'content': []}), \
+                    patch.object(broker, 'decode', return_value='authoritative'), patch.object(broker.subprocess, 'run', cli), \
+                    patch.object(sys, 'stdin', io.StringIO(json.dumps(event))), patch.object(sys, 'stdout', out):
+                self.assertIsNone(broker.serve(path))
+                self.assertTrue(finished.wait(2))
+            self.assertFalse(timed_out.is_set())
+            self.assertEqual(len(inputs), 2)
+            self.assertEqual(canary in json.dumps(drafts), mode in ('enabled', 'failed'))
+            self.assertEqual(path.with_name('vm-draft.json').exists(), mode == 'enabled')
+            # Exercise the graph summary reader against the same private directory.
+            graph = subprocess.check_output(['node', '--experimental-strip-types', '--input-type=module', '-e',
+                "import {readProgress, renderProgress} from './lib/vm-progress.ts';"
+                "console.log(renderProgress(readProgress(process.argv[1], 'test', 'test')))", str(root)],
+                cwd=SCRIPTS.parent, text=True)
+            self.assertIn('call 2', graph)
+            self.assertNotIn(canary, json.dumps([outputs, inputs, out.getvalue(), graph]))
+            self.assertIn('end_turn', out.getvalue())
+            self.assertIn('authoritative', out.getvalue())
+            return inputs, out.getvalue()
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = scenario('disabled', Path(tmp))
+        for mode in ('enabled', 'unread', 'failed'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(scenario(mode, Path(tmp)), baseline)
+
+    def test_transcript_T9_cleanup_preserves_outcome(self):
+        import vm_draft as draft
+        close = os.close
+        def fail(fd):
+            close(fd)
+            raise OSError('synthetic close failure')
+        def worker(path, error):
+            with draft.preview(path, 'digest'):
+                if error:
+                    raise error
+                return 'authoritative'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os, 'close', fail):
+            path = Path(tmp) / 'vm.json'
+            with self.subTest(outcome='success'):
+                self.assertEqual(worker(path, None), 'authoritative')
+            with self.subTest(outcome='failure'), self.assertRaisesRegex(ValueError, 'worker failure'):
+                worker(path, ValueError('worker failure'))
+            with self.subTest(outcome='join failure'), patch.object(draft.threading.Thread, 'join', side_effect=RuntimeError):
+                self.assertEqual(worker(path, None), 'authoritative')
+            with self.subTest(outcome='setup failure'), patch.object(os, 'set_blocking', side_effect=OSError):
+                self.assertEqual(worker(path, None), 'authoritative')
+
     def test_transcript_is_lossy_private_and_redacted(self):
         import io
         import vm_draft as draft
@@ -301,7 +639,7 @@ class MandatoryVM(unittest.TestCase):
             self.assertEqual(by['proposal'], '{"answer":"ok","program":""}')
             self.assertFalse(state['truncated'])
             self.assertEqual(replay([1, 'text', 'Caf'], [1, 'text', 'é\nunfinished'])['entries'][0]['text'], 'Café\n')
-            self.assertTrue(replay([1, 'text', 'x' * 8193])['truncated'])
+            self.assertTrue(replay([1, 'text', 'x' * 8193], [1, 'text', ''])['truncated'])
             draft._listen(io.BytesIO(b'[2,"native",""]\n[1,"text","late"]\n'), target, 'digest')
             state = json.loads(target.read_text())
             self.assertEqual((state['call'], state['entries']), (2, []))
@@ -885,7 +1223,7 @@ class MandatoryVM(unittest.TestCase):
                 if namespace == 'declared-input':
                     self.assertIn('run_check', args[2].split('batch rejected')[-1])
                 return broker.decode({}, 0, {}, dict(content=[dict(type='thinking'), dict(type='text', text='draft-canary'),
-                                     dict(type='toolCall', rawArguments='token-canary')]), True)
+                                     dict(type='toolCall', rawArguments='token-canary'), dict(type='toolCall')]), True)
             with tempfile.TemporaryDirectory() as tmp, patch.object(broker, 'ask', side_effect=reject) as ask, patch.object(broker, 'mark') as marks:
                 path = Path(tmp) / 'vm.json'
                 with self.assertRaisesRegex(broker.ProviderFailure, 'snapshot.unknown-key then blocks'):
@@ -893,7 +1231,7 @@ class MandatoryVM(unittest.TestCase):
                 data = vm_evidence.load(path, 'test')
                 self.assertEqual(data['proposalRejections'], [
                     dict(call=1, reason='snapshot.unknown-key', namespace=namespace),
-                    dict(call=2, reason='blocks', shape='text+toolCall')])
+                    dict(call=2, reason='blocks', shape='text+toolCall+toolCall')])
                 self.assertNotIn('canary', str(data) + str(marks.call_args_list) + ask.call_args.args[2])
                 self.assertIsNone(vm_evidence.load(path, 'another-attempt'))
                 resource = dict(vm_request=str(path), acpx_attempt_key='test', attempt_dir=tmp, run_dir=tmp)
@@ -1106,6 +1444,24 @@ class MandatoryVM(unittest.TestCase):
                 provider.assert_not_called()
                 self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [dict(call=None, reason='validator-failure')])
 
+    def test_native_commentary_never_selects_an_ambiguous_or_invalid_call(self):
+        import vm_proposal as proposal
+        text = dict(type='text', text='{"name":"run_check","arguments":{"check":"canary"}}')
+        tool = dict(type='toolCall', name='submit_answer', arguments={}, rawArguments='{}')
+        with patch.object(proposal, 'schema') as validate:
+            for blocks, native, reason in [
+                    ([text, tool], False, 'blocks'), ([tool, tool], True, 'blocks'),
+                    ([text, tool, tool], True, 'blocks'), ([text, text, tool], True, 'blocks'),
+                    ([text, text], True, 'blocks'), ([dict(type='image'), tool], True, 'blocks'),
+                    ([dict(text, text=None), tool], True, 'blocks'),
+                    ([text, dict(tool, rawArguments='{')], True, 'syntax'),
+                    ([dict(tool, argumentsParseError=True), text], True, 'argument-integrity'),
+                    ([text, dict(tool, arguments={'answer': 'other'})], True, 'argument-integrity')]:
+                with self.subTest(blocks=blocks, native=native), self.assertRaises(proposal.Rejection) as raised:
+                    proposal.decode({}, 0, {}, dict(content=blocks, stopReason='stop'), native)
+                self.assertEqual(raised.exception.reason, reason)
+            validate.assert_not_called()
+
     def test_native_planner_correction_never_runs_an_unvalidated_call(self):
         import vm_broker as broker
         spec = dict(model='openai-codex/custom', pi='pi', providerNode='node', thinking='high',
@@ -1120,6 +1476,16 @@ class MandatoryVM(unittest.TestCase):
         check = dict(type='toolCall', name='run_check', arguments=dict(check='pass'), rawArguments='{"check":"pass"}')
         with patch.dict(os.environ, {'CODEX_HOME': 'fixture'}):
             import vm_evidence
+            commentary = dict(type='text', text='{"name":"run_check","arguments":{"check":"canary"}}')
+            mixed = [reply(commentary, dict(type='thinking'), check), reply(check), reply(final, commentary)]
+            with patch.object(broker.subprocess, 'run', side_effect=mixed) as run, patch.object(broker, 'mark') as marks:
+                checks = []
+                result = broker.proposal(spec, 'task', lambda command: checks.append(command) or {})
+                self.assertEqual(json.loads(result['answer']), plan)
+                self.assertEqual(checks, ['pass', 'pass'])
+                self.assertEqual(run.call_count, 3)
+                self.assertNotIn('canary', str(run.call_args_list))
+                self.assertNotIn('correcting', str(marks.call_args_list))
             incomplete = dict(slices=[dict(id='canary', name='UI', task='edit')])
             bad = reply(dict(final, arguments=incomplete, rawArguments=json.dumps(incomplete)))
             with tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run', side_effect=[bad, reply(final)]) as run:
@@ -1130,7 +1496,7 @@ class MandatoryVM(unittest.TestCase):
                     dict(call=1, reason='schema-policy', detail='missing-field')])
                 self.assertIn('missing-field', run.call_args.args[0][-3])
                 self.assertNotIn('canary', str(run.call_args_list))
-            unavailable = reply(dict(final, name='private-canary'))
+            unavailable = reply(commentary, dict(final, name='private-canary'))
             malformed = reply(dict(final, rawArguments='{"slices":'))
             with tempfile.TemporaryDirectory() as tmp, patch.object(broker.subprocess, 'run', side_effect=[unavailable, malformed]) as run:
                 path = Path(tmp) / 'vm.json'
@@ -1516,6 +1882,57 @@ class Dispatch(unittest.TestCase):
     def test_collection(self):
         self.run_attempt(False, generation=os.environ.get('WAVE_TEST_GENERATION'))
 
+    @unittest.skipUnless(os.environ.get('WAVE_TEST_RUNTIME_DIR'), 'requires pinned Linux Node')
+    def test_offline_generation_inventory_diagnostic(self):
+        prepare = [sys.executable, '-I', '-B', str(SCRIPTS.parent / 'lib/vm/prepared.py')]
+        with tempfile.TemporaryDirectory() as tmp:
+            images = Path(tmp).resolve()
+            for name in ('Image', 'noble-server-cloudimg-arm64-root.tar.xz'):
+                (images / name).symlink_to(Path(os.environ['WAVE_TEST_IMAGE_DIR']) / name)
+            for name in ('node', 'node-v24.21.0-linux-arm64.tar.xz', 'pip.whl'):
+                (images / name).symlink_to(Path(os.environ['WAVE_TEST_RUNTIME_DIR']) / name)
+            with patch.dict(os.environ, WAVE_TEST_IMAGE_DIR=str(images), PI_WAVE_VM_IMAGES=str(images)):
+                pin = subprocess.check_output(prepare, text=True).strip()
+                self.assertEqual(subprocess.check_output([*prepare, '--reuse', pin], text=True).strip(), pin)
+                with chdir(SCRIPTS.parent):
+                    self.run_attempt(False, generation=pin)
+                self.run_attempt(False, model='offline/rejected-inventory', generation=pin)
+
+    def assert_inventory_rejection(self, private, resource, command):
+        with self.assertRaises(core.DelegateError):
+            core.settle_runtime_attempt(private, resource)
+        self.assertFalse((private / 'runtime-settlement-fixture.json').exists())
+        bundle = private / 'failure-fixture.json'
+        data = json.loads(bundle.read_bytes())
+        self.assertEqual(data['vmFailure'], 'verification.guest-rejected')
+        diagnostic = data['vmDiagnostic']
+        self.assertEqual(diagnostic['secondary'], 'journal.ambiguous-launch')
+        self.assertEqual(set(diagnostic), {'version', 'guest', 'secondary'})
+        guest = diagnostic['guest']
+        self.assertEqual(set(guest), {'kind', 'phase', 'reason', 'exception', 'elapsedMs', 'programBytes',
+                                      'timeoutMs', 'entriesVisited', 'observedBytes', 'limitBytes'})
+        self.assertEqual((guest['kind'], guest['phase'], guest['reason']),
+                         ('execute', 'inventory', 'inventory.metadata'))
+        self.assertEqual(guest['programBytes'], len(command.encode()))
+        self.assertGreater(guest['entriesVisited'], 0)
+        display = '''
+import { GraphStore } from './store.ts';
+import { failureDiagnostic } from './lib/failure-diagnostic.ts';
+import { readFileSync } from 'node:fs';
+const [path, runId, operationId, attemptKey] = process.argv.slice(1);
+const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
+try {
+    store.retainRunEvidence(runId, `failure-${operationId}.json`, readFileSync(path));
+    console.log(failureDiagnostic(store.dbPath, { runId, operationId, attemptKey }));
+} finally { store.close(); }
+'''
+        summary = subprocess.check_output([core.NODE, '--experimental-strip-types', '--input-type=module',
+                                           '-e', display, str(bundle), resource['run_id'], resource['operation_id'],
+                                           resource['acpx_attempt_key']], cwd=SCRIPTS.parent, text=True).strip()
+        public = ('verification.guest-rejected: workspace inventory rejected file metadata; '
+                  'secondary: recovery refused an ambiguous launch')
+        self.assertEqual(summary, f"{public}; private evidence: {resource['run_id']}/fixture attempt {resource['acpx_attempt_key']}")
+
     def test_review(self):
         self.run_attempt(True)
 
@@ -1733,6 +2150,8 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             if corrected:
                 labels = (json.dumps({'label': 'Caffè "A"\\B'}, ensure_ascii=False) + '\n').encode()
                 command += f"; open('strings.json','xb').write({labels!r})"
+            if model_id == 'rejected-inventory':
+                command += "; os.chmod('screen.py', 0o600)"
             if command:
                 call = dict(name='submit_changes', arguments=dict(answer=answer, program=command))
             else:
@@ -1848,6 +2267,10 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 return
             result = subprocess.run([core.first_launcher(resource)], env=environment, timeout=160, check=False)
             debug = Path(resource['vm_request']).with_suffix('.debug')
+            if model_id == 'rejected-inventory':
+                self.assert_inventory_rejection(private, resource, command)
+                self.assertEqual((repo / 'screen.py').read_text(), 'before')
+                return
             if result.returncode and debug.is_file():
                 self.fail(json.loads(debug.read_bytes()).get('broker', 'VM worker failed'))
             self.assertEqual(result.returncode, 0)
@@ -1895,7 +2318,9 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['--collect']:
+    if sys.argv[1:2] == ['--transcript']:
+        transcript_boundary(Path(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1:2] == ['--collect']:
         core.ACTIVE_TRANSPORT = 'headless'
         destination = Path(sys.argv[2])
         destination.write_text(json.dumps(core.settle_runtime_attempt(destination.parent, json.load(sys.stdin))))

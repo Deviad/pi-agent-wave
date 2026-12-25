@@ -12,8 +12,11 @@
  * VERDICT: line of the answer) and accepts every exited candidate automatically, which it records as such. Nothing here is independent
  * review, a quality benchmark, or product activation: the adapter is enabled only in a temporary store.
  */
+import { randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { productionSourceDigest } from "../../scripts/production-audit.ts";
+import { captureAttempts, finished, finishMeasurement, measurementReport, preflightEvidence, saveSummary, type MeasurementAttempt, type MeasurementReport } from "./proposal-measurement.ts";
 import { homedir } from "node:os";
 import { inspectRouteCredential } from "../../scripts/doctor.mjs";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -40,7 +43,9 @@ const repeats = Number.parseInt(option("--repeats", "1"), 10);
 const transport = option("--transport", "headless");
 if (transport !== "headless" && transport !== "herdr") throw new Error("--transport must be headless or herdr");
 const contracts = ["runtime-v1"] as const;
-const evidenceDir = resolve(option("--evidence-dir", join(REPO, "agent-output", `runtime-measure-${new Date().toISOString().slice(0, 10)}`)));
+const evidencePath = option("--evidence-dir", join(REPO, "agent-output", `runtime-measure-${graph}-${randomUUID()}`));
+if (evidencePath.split("/").includes("..")) throw new Error("invalid evidence directory");
+const evidenceDir = resolve(evidencePath);
 const runTimeoutMs = Number.parseInt(option("--run-timeout-ms", String((graph === "build" ? 40 : 20) * 60_000)), 10);
 /** The adapter the model routes to; its credential store is preflighted. */
 const adapter = model.startsWith("openai-codex/") ? "codex" : model.startsWith("claude-code/") ? "claude" : "pi";
@@ -62,7 +67,12 @@ function assertUsableRunRoot(base: string): void {
 	if (!stat.isDirectory()) throw new Error(`run root ${base} is not a directory; refusing to start`);
 	try { accessSync(base, constants.W_OK); } catch { throw new Error(`run root ${base} is not writable; refusing to start`); }
 }
-if (mode === "execute") assertUsableRunRoot(runRootBase);
+if (mode === "execute") {
+	assertUsableRunRoot(runRootBase);
+	try { preflightEvidence(evidenceDir); }
+	catch { console.error("measurement evidence preflight failed"); process.exit(1); }
+	console.log(JSON.stringify({ evidenceDir }));
+}
 
 const RESEARCH_TASK = "research: determine where cache invalidation is triggered in this repository, which module owns the cache, and whether invalidation can be skipped. Cite file paths for every claim.";
 const BUILD_TASK = "implement: the admin bulk import in src/import.ts writes rows without invalidating the cache in src/cache.ts. Make bulkImport invalidate the cache for every imported key, keeping its signature and existing behaviour otherwise. Only src/import.ts may change.";
@@ -90,7 +100,7 @@ const plan = {
 	verdicts: "review, test and audit verdicts are read from the final VERDICT: line of the worker's answer; a FAIL or NOT_OK follows the graph edge back to implementation",
 	integration: graph === "build" ? "a runtime coding candidate with staged changes is applied with op=integrate before op=decide; the launcher never writes the host tree at settlement" : graph === "operations" ? "a runtime operational candidate's staged owned artifacts (checkpoint, results) are placed with op=integrate before op=decide; the checkpoint is observed at settlement" : "none: research candidates carry no file changes",
 };
-console.log(JSON.stringify(plan, null, 2));
+if (mode !== "execute") console.log(JSON.stringify(plan, null, 2));
 if (mode === "dry-run") process.exit(0);
 
 const blockers: string[] = [];
@@ -113,12 +123,16 @@ if (blockers.length) { console.log(JSON.stringify({ blocked: blockers, workersSt
 if (mode === "preflight") { console.log(JSON.stringify({ prerequisitesAvailable: true, workersStarted: 0 })); process.exit(0); }
 
 // ---- execute -------------------------------------------------------------------------------------
-mkdirSync(evidenceDir, { recursive: true, mode: 0o700 }); chmodSync(evidenceDir, 0o700);
+const reports: MeasurementReport[] = [];
+const route = { model, adapter };
+let sourceDigest: string;
+try { sourceDigest = productionSourceDigest(REPO); }
+catch { console.error("measurement source digest unavailable"); process.exit(1); }
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const now = () => performance.now();
 interface Timed { readonly kind: string; readonly operationId: string | null; readonly node: string | null; readonly ms: number; readonly detail: Record<string, unknown> }
 interface RunRecord {
-	cancelledRunId?: string;
+	cancelledRunId?: string; graph: string; transport: string; runTimeoutMs: number;
 	contract: string; repeat: number; runId: string | null; runRoot: string | null; startedAt: string; finishedAt: string | null; totalMs: number | null; finalStatus: string | null; terminal: boolean;
 	dispatches: number; collects: number; completions: number; retries: number; modelFallbacks: number; parked: boolean; failures: string[]; postSettlementFailures: string[]; phases: Timed[]; operations: Record<string, unknown>[];
 	privateRunDirs: string[]; progress: { kind: string; at: number; details: Record<string, unknown> }[]; ledgerPath: string | null; error: string | null;
@@ -201,10 +215,15 @@ function parsed(result: unknown): Record<string, any> {
 }
 
 async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRecord> {
-	const record: RunRecord = { contract, repeat, runId: null, runRoot: null, startedAt: new Date().toISOString(), finishedAt: null, totalMs: null, finalStatus: null, terminal: false, dispatches: 0, collects: 0, completions: 0, retries: 0, modelFallbacks: 0, parked: false, failures: [], postSettlementFailures: [], phases: [], operations: [], privateRunDirs: [], progress: [], ledgerPath: null, error: null, verdicts: [], integrations: [], workspace: null, watchSamples: [] };
+	const record: RunRecord = { contract, repeat, graph, transport, runTimeoutMs, runId: null, runRoot: null, startedAt: new Date().toISOString(), finishedAt: null, totalMs: null, finalStatus: null, terminal: false, dispatches: 0, collects: 0, completions: 0, retries: 0, modelFallbacks: 0, parked: false, failures: [], postSettlementFailures: [], phases: [], operations: [], privateRunDirs: [], progress: [], ledgerPath: null, error: null, verdicts: [], integrations: [], workspace: null, watchSamples: [] };
 	const root = runRootBase === SCRATCH_ROOT ? makeScratchDir(`pi-wave-measure-${contract}-`) : mkdtempSync(join(runRootBase, `pi-wave-measure-${contract}-`));
 	record.runRoot = root;
-	const repo = join(root, "repo"); mkdirSync(repo); if (graph === "operations") operationsCorpus(repo); else corpus(repo);
+	const repo = join(root, "repo");
+	const attempts = new Map<string, MeasurementAttempt>();
+	const capture = (operationId?: string) => {
+		try { return !!record.runId && captureAttempts(dbPath, record.runId, route, attempts, operationId); }
+		catch { return false; }
+	};
 	const slices = graph === "build" ? buildSlices(repo) : RESEARCH_SLICES;
 	const dbPath = join(root, "graph.db");
 	const started = now();
@@ -216,6 +235,7 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 		return value;
 	};
 	try {
+		mkdirSync(repo); if (graph === "operations") operationsCorpus(repo); else corpus(repo);
 		const tool = await loadTool(dbPath);
 		if (flag("--matrix-lifecycle")) {
 			const invoke = async (params: Record<string, unknown>) => parsed(await tool.execute(params, progress, ctx));
@@ -286,8 +306,9 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 					record.watchSamples.push({ at: Math.round(now() - started), agents, panes });
 				} catch { /* sampling only */ }
 			}, 20_000);
-			await Promise.all(running.map(async (operation) => {
+			const results = await Promise.allSettled(running.map(async (operation) => {
 				const collected = await timed("collect", operation.id, operation.node, () => tool.execute({ op: "collect", runId, operationId: operation.id }, progress, ctx).then(parsed));
+				capture(operation.id);
 				record.collects += 1;
 				if (collected.error) { record.failures.push(`collect: ${collected.error}`); return; }
 				const slicePayload = operation.node === PLAN_NODE ? { slices } : {};
@@ -327,6 +348,8 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 					record.retries += 1; if (retried.retry && retried.retry.modelAttempt > operation.model_attempt) record.modelFallbacks += 1;
 				}
 			})).finally(() => clearInterval(watcher));
+			const rejected = results.find(result => result.status === "rejected");
+			if (rejected) throw rejected.reason;
 		}
 		record.workspace = graph === "operations" ? { status: existsSync(join(repo, "runs", "fixture-source", "checkpoint.json")) ? "checkpoint placed" : "", diff: existsSync(join(repo, "runs", "fixture-source", "checkpoint.json")) ? readFileSync(join(repo, "runs", "fixture-source", "checkpoint.json"), "utf8").slice(0, 2000) : "" } : workspaceState(repo);
 		const { GraphStore } = await import("../../store.ts");
@@ -346,7 +369,6 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 				}
 			}
 			record.operations = store.operations(runId).map((operation) => ({ id: operation.id, node: operation.node, status: operation.status, modelAttempt: operation.model_attempt, transientAttempts: operation.transient_attempts, selectedModel: operation.selected_model, classifierReason: operation.classifier_reason, retryReason: operation.retry_reason, fallbackReason: operation.fallback_reason, verdict: operation.verdict, lastError: operation.last_error }));
-			{ const path = join(evidenceDir, `ledger-${contract}-${repeat}.json`); writeFileSync(path, JSON.stringify(store.runtimeLedger(runId), null, 2) + "\n", { mode: 0o600 }); record.ledgerPath = path; }
 			const events = store.events(runId, 10_000);
 			record.retries = events.filter((event) => event.type === "retry").length;
 			record.modelFallbacks = events.filter((event) => event.type === "model_fallback").length;
@@ -355,9 +377,11 @@ async function measureRun(contract: "runtime-v1", repeat: number): Promise<RunRe
 		record.error = error instanceof Error ? error.message : String(error);
 	} finally {
 		record.finishedAt = new Date().toISOString(); record.totalMs = Math.round(now() - started);
-		writeFileSync(join(evidenceDir, `run-${contract}-${repeat}.json`), JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-		if (keepRunRoot) console.log(JSON.stringify({ keptRunRoot: root, evidence: join(root, "evidence"), failures: join(root, "failures") }));
-		else rmSync(root, { recursive: true, force: true });
+		const report = finishMeasurement(root, keepRunRoot, evidenceDir, () => {
+			const swept = capture();
+			return measurementReport(record, route, sourceDigest, [...attempts.values()], !!record.runId && !swept);
+		});
+		if (report) reports.push(report);
 	}
 	return record;
 }
@@ -367,16 +391,11 @@ for (let repeat = 1; repeat <= repeats; repeat += 1) for (const contract of cont
 	console.log(JSON.stringify({ starting: { contract, repeat } }));
 	const record = await measureRun(contract, repeat);
 	records.push(record);
-	console.log(JSON.stringify({ finished: { contract, repeat, runId: record.runId, status: record.finalStatus, terminal: record.terminal, totalMs: record.totalMs, dispatches: record.dispatches, retries: record.retries, modelFallbacks: record.modelFallbacks, failures: record.failures.length, postSettlementFailures: record.postSettlementFailures.length, error: record.error } }));
+	const report = reports.find(item => item.repeat === repeat);
+	console.log(JSON.stringify({ finished: report ? finished(report) : { contract, repeat, terminal: record.terminal, failures: record.failures.length, error: record.error === null ? null : "measurement error; detail unavailable", coverage: "write-failed" } }));
 }
-const phaseSum = (record: RunRecord, kind: string) => record.phases.filter((phase) => phase.kind === kind).reduce((sum, phase) => sum + phase.ms, 0);
-const summary = {
-	schemaVersion: 1, measuredAt: new Date().toISOString(), plan, hostPiVersion: spawnSync("pi", ["--version"], { encoding: "utf8" }).stdout.trim(), sampleCounts: Object.fromEntries(contracts.map((contract) => [contract, records.filter((record) => record.contract === contract).length])),
-	runs: records.map((record) => ({ contract: record.contract, repeat: record.repeat, runId: record.runId, runRoot: record.runRoot, terminal: record.terminal, finalStatus: record.finalStatus, totalMs: record.totalMs, dispatches: record.dispatches, collects: record.collects, completions: record.completions, retries: record.retries, modelFallbacks: record.modelFallbacks, failures: record.failures, postSettlementFailures: record.postSettlementFailures, error: record.error, dispatchMs: phaseSum(record, "dispatch"), collectMs: phaseSum(record, "collect"), completionMs: phaseSum(record, "record-completed") + phaseSum(record, "decide"), integrateMs: phaseSum(record, "integrate"), backoffMs: phaseSum(record, "backoff"), verdicts: record.verdicts, integrations: record.integrations, workspaceChanged: record.workspace ? record.workspace.status.trim().length > 0 : null, criticalPathNote: "collect phases of a fan-out overlap; collectMs is the sum, totalMs is elapsed wall time" })),
-	cost: "unknown: provider usage is not reported by the worker path and is not estimated",
-};
-writeFileSync(join(evidenceDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
-const lines = ["# Matched live measurement", "", `Measured ${summary.measuredAt} on Pi ${summary.hostPiVersion}, model \`${model}\`, adapter ${adapter}, ${graph} graph, ${repeats} repeat(s) per contract. Cost: ${summary.cost}.`, "", "| contract | repeat | terminal | status | total ms | dispatches | retries | fallbacks | completions | failures | post-settle | verdicts | workspace changed | error |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |", ...summary.runs.map((run) => `| ${run.contract} | ${run.repeat} | ${run.terminal} | ${run.finalStatus} | ${run.totalMs} | ${run.dispatches} | ${run.retries} | ${run.modelFallbacks} | ${run.completions} | ${run.failures.length} | ${run.postSettlementFailures.length} | ${run.verdicts.map((item) => `${item.node}=${item.verdict ?? "none"}`).join(" ") || "-"} | ${run.workspaceChanged ?? "-"} | ${run.error ?? ""} |`), "", "Runtime-v1 candidates were accepted automatically by the driver; this measures latency, turns and recovery, not quality or independent review. Review, test and audit verdicts were read from the worker. A post-settle count is how many post-settlement failures the collects reported, which settle the attempt and report a teardown that did not converge. Sums of parallel collect phases exceed elapsed time by design."];
-writeFileSync(join(evidenceDir, "summary.md"), lines.join("\n") + "\n", { mode: 0o600 });
-console.log(JSON.stringify({ evidenceDir, summary: join(evidenceDir, "summary.md"), runs: summary.runs.length, terminal: summary.runs.filter((run) => run.terminal).length }));
+try {
+	saveSummary(evidenceDir, reports, records.length - reports.length);
+	console.log(JSON.stringify({ summary: "summary.md", exportFailures: records.length - reports.length, runs: records.length, terminal: records.filter(run => run.terminal).length }));
+} catch { console.error("measurement summary: write-failed"); }
 process.exitCode = records.every((record) => record.terminal && !record.error) ? 0 : 1;

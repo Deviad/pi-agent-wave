@@ -1,4 +1,4 @@
-"""Private, untrusted VM debugging data. Never an input to staging or retry policy."""
+"""Private VM evidence. Only brokerGuest is verified; nothing drives staging or retry policy."""
 import base64
 import difflib
 import hashlib
@@ -211,13 +211,21 @@ def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, na
         state = load(path, attempt) or dict(binding=_binding(attempt), checks=[])
         state['proposalRejections'] = [*state.get('proposalRejections', []), category][-2:]
         _publish(path.with_suffix('.debug'), state)
-    except (OSError, ValueError, TypeError, RecursionError):
+    except Exception:
+        # A broken optional publisher must not suppress a correction or replace the rejection.
         return
 
 
 def record_broker_failure(path, attempt, error, code):
     try:
         state = load(path, attempt) or dict(binding=_binding(attempt), checks=[])
+        if (code == 'verification.guest-rejected' and type(error) is ValueError
+                and error.args == ('guest supervisor rejected execution',)):
+            detail = getattr(error, 'vm_guest_detail', None)
+            if detail is not None:
+                from vm.guest import valid_guest_detail
+                if valid_guest_detail(detail):
+                    state.setdefault('brokerGuest', detail)
         state['broker'] = safe_sanitizer(path.parent)(settlement_trace(error, code))
         _publish(path.with_suffix('.debug'), state)
     except (OSError, ValueError, TypeError, RecursionError):
@@ -238,5 +246,9 @@ def _read(path, attempt):
         return None
     state = json.loads(target.read_bytes())
     if isinstance(state, dict) and state.get('binding') == _binding(attempt):
+        if 'brokerGuest' in state:
+            from vm.guest import valid_guest_detail
+            if not valid_guest_detail(state['brokerGuest']):
+                del state['brokerGuest']
         return state
     return None

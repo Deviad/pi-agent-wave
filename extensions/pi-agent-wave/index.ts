@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { dispatchPage } from "./lib/dispatch-actions.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, parseKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeAttempt, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
 import { createHash } from "node:crypto";
@@ -532,7 +532,7 @@ export async function refreshWatchLiveViews(graphStore: GraphStore, runId: strin
  * (`herdr pane read`), otherwise the stream its supervisor publishes. It decides nothing and is consulted by
  * no gate. No branch reads the attempt's capture file, and a worker that publishes nothing says so.
  */
-export function watchRun(graphStore: GraphStore, runId: string): WatchView {
+export function watchRun(graphStore: GraphStore, runId: string, audience: 'display' | 'model' = 'display'): WatchView {
 	const state = graphStore.getState(runId);
 	const agents = graphStore.agents(runId);
 	const liveness = runLiveness(graphStore, runId);
@@ -540,7 +540,7 @@ export function watchRun(graphStore: GraphStore, runId: string): WatchView {
 	for (const operation of graphStore.operations(runId, true)) {
 		const agent = agents.find((candidate) => candidate.id === operation.agent_id);
 		const attempt = graphStore.runtimeAttemptByOperation(operation.id);
-		const lifecycle = attempt && lifecycleFor(graphStore, attempt, liveness.get(operation.id));
+		const lifecycle = attempt && lifecycleFor(graphStore, attempt, liveness.get(operation.id), audience);
 		if (operation.status !== 'running' && !lifecycle?.visible) continue;
 		const paneId = agent?.herdr_pane_id ?? null;
 		const rendered = attempt?.outcome ? null : paneId ? paneLines(paneId, WATCH_PANE_LINES) : liveViewFor(attempt?.attemptKey ?? '')?.lines ?? null;
@@ -611,13 +611,13 @@ function listActions(graphStore: GraphStore, pi: ExtensionAPI): AgentListActions
 }
 
 /** The follow view: the watch overview redrawn in a widget while the operator holds it open; a number plus Enter opens that worker's details. */
-export function renderFollow(view: WatchView, pending = "", confirmation: CancelConfirmation | null = null, cursorIndex: number | null = null, cancelling = false): string[] {
+export function renderFollow(view: WatchView, pending = "", confirmation: CancelConfirmation | null = null, cursorIndex: number | null = null, cancelling = false, width = process.stdout.columns || 80): string[] {
 	const lines = [`watch ${view.runId} | node=${view.node} | status=${view.status} | ${cursorIndex === null ? "keys: Enter opens the running worker or focuses the list, up/down move, number then Enter opens by number, r refresh, q close, Esc cancels the run's workers" : "focused: up/down move, Enter opens, q unfocuses, Esc cancels the run's workers"}`];
 	if (!view.agents.length) lines.push(view.status === "active" ? "(no running workers; dispatch pending operations to see them here)" : `(run is ${view.status}; nothing is running)`);
 	view.agents.forEach((agent, index) => {
 		const mark = cursorIndex === null ? "" : cursorIndex === index ? "\u203a " : "  ";
 		lines.push(`${mark}${index + 1}. ${agent.agentName ?? agent.operationId} | ${agent.node} | ${agent.processState ?? "unregistered"} | ${agent.lastActivity ?? (agent.paneId ? "(no output yet)" : "(no live output yet)")}`);
-		if (agent.detail) lines.push(`     ${agent.detail}`);
+		if (agent.detail) lines.push(...(agent.detail.includes('\n') ? wrapTextWithAnsi(agent.detail, width) : [`     ${agent.detail}`]));
 		for (const recent of agent.recent.slice(-3, -1)) lines.push(`     ${recent}`);
 	});
 	if (pending) lines.push(`selecting: ${pending}_ (Enter opens, Esc clears)`);
@@ -1473,7 +1473,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				if (params.op === "status") {
 					const state = graphStore.getState(runId);
 					progress("status", { runId, status: state.status, node: state.currentNode });
-					return textResult(renderStatus(graphStore, runId, { taskOf: params.operationId }));
+					return textResult(renderStatus(graphStore, runId, { taskOf: params.operationId, audience: 'model' }));
 				}
 				if (params.op === "brief") {
 					const operationId = required(params.operationId, "operationId");
@@ -1485,7 +1485,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					// One-shot operators read this immediately, so read the live views first: the renderer
 					// itself stays synchronous and this is the only place the tool waits.
 					await refreshWatchLiveViews(graphStore, runId);
-					const view = watchRun(graphStore, runId);
+					const view = watchRun(graphStore, runId, 'model');
 					progress("watch", { runId, status: view.status, node: view.node, agents: view.agents.map((agent) => ({ agentName: agent.agentName, node: agent.node, processState: agent.processState, detail: agent.detail, lastActivity: agent.lastActivity })) });
 					return textResult(view);
 				}
@@ -1826,7 +1826,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const state = graphStore.getState(runId);
 					const current = graphStore.runtimeAttempt(attemptKey);
 					refreshWorkerViews(runId);
-					const diagnosis = current.outcome?.kind === 'failed' ? { diagnosis: failureDiagnostic(graphStore.dbPath, current, current.outcome.error) } : {};
+					const diagnosis = current.outcome?.kind === 'failed' ? { diagnosis: failureDiagnostic(graphStore.dbPath, current, current.outcome.error, 'model') } : {};
 					if (state.status !== 'active' || current.supersededAt || current.decision) {
 						autoCollector?.start();
 						return textResult({ runId, operationId, attemptKey, candidateId: current.candidateId, outcome: current.processState,

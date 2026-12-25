@@ -1,5 +1,6 @@
 """Diskless guest init only. The child never inherits a serial or supervisor descriptor."""
 import base64
+import errno
 import hmac
 import json
 import os
@@ -8,36 +9,136 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path('/workspace')
 STAMP = 1700000000
 
 
-def checked_metadata(path):
+TREE_LIMIT = 20 * 1024 * 1024
+FILE_LIMIT = 4 * 1024 * 1024
+ERROR_DOMAIN = b'\0WAVE_ERROR:v1\0'
+ERROR_LIMIT = 2048
+EXCEPTIONS = (ValueError, TypeError, KeyError, subprocess.TimeoutExpired, OSError, subprocess.SubprocessError)
+REASONS = {
+    'setup': ('setup.failed',),
+    'spawn': ('spawn.argument-too-long', 'spawn.failed'),
+    'wait': ('wait.timeout', 'wait.failed'),
+    'cleanup': ('cleanup.failed',),
+    'inventory': ('inventory.metadata', 'inventory.entry-count', 'inventory.path-length',
+                  'inventory.file-size', 'inventory.tree-size', 'inventory.file-type',
+                  'inventory.link-count', 'inventory.failed'),
+    'verify': ('verify.failed',),
+    'encode': ('encode.failed',),
+}
+COUNTERS = ('elapsedMs', 'programBytes', 'timeoutMs', 'entriesVisited', 'observedBytes', 'limitBytes')
+
+
+def valid_guest_detail(detail):
+    if type(detail) is not dict or detail.keys() != {'kind', 'phase', 'reason', 'exception', *COUNTERS}:
+        return False
+    kind, phase, reason, exception = (detail[k] for k in ('kind', 'phase', 'reason', 'exception'))
+    if (kind not in ('execute', 'check', 'verify') or not isinstance(phase, str)
+            or reason not in REASONS.get(phase, ())
+            or exception not in ('other', *(cls.__name__ for cls in EXCEPTIONS))):
+        return False
+    if phase != 'encode' and (phase == 'verify') != (kind == 'verify'):
+        return False
+    if reason == 'spawn.argument-too-long' and exception != 'OSError':
+        return False
+    if reason == 'wait.timeout' and exception != 'TimeoutExpired':
+        return False
+    overflow = reason in ('inventory.file-size', 'inventory.tree-size')
+    present = (True, kind != 'verify', reason == 'wait.timeout', phase == 'inventory', overflow, overflow)
+    for key, required in zip(COUNTERS, present):
+        value = detail[key]
+        if required:
+            if type(value) is not int or not 0 <= value <= 9007199254740991:
+                return False
+        elif value is not None:
+            return False
+    return not overflow or detail['observedBytes'] > detail['limitBytes']
+
+
+def program_bytes(request):
+    return None if request['kind'] == 'verify' else len(request['command'].encode('utf-8'))
+
+
+class Tracker:
+    def __init__(self, request):
+        self.start = time.monotonic_ns()
+        self.request = request
+        self.phase = 'setup'
+        self.reason = None
+        self.entries = 0
+        self.timeout = self.observed = self.limit = None
+        self.first = None
+
+    def failure(self, error):
+        if self.first is None:
+            exception = next((cls.__name__ for cls in EXCEPTIONS if isinstance(error, cls)), 'other')
+            self.first = dict(kind=self.request['kind'], phase=self.phase, reason=self.reason or self.phase + '.failed',
+                              exception=exception, elapsedMs=(time.monotonic_ns() - self.start) // 1000000,
+                              programBytes=program_bytes(self.request), timeoutMs=self.timeout,
+                              entriesVisited=self.entries if self.phase == 'inventory' else None,
+                              observedBytes=self.observed, limitBytes=self.limit)
+        return self.first
+
+    def reject(self, reason, message='unsupported file', observed=None, limit=None):
+        self.reason = 'inventory.' + reason
+        self.observed, self.limit = observed, limit
+        raise ValueError(message)
+
+
+def error_frame(key, request, track, error):
+    try:
+        detail = track.failure(error)
+        if valid_guest_detail(detail):
+            body = json.dumps({'version': 1, 'guest': detail}, separators=(',', ':')).encode('ascii')
+            if len(body) <= ERROR_LIMIT:
+                tag = hmac.digest(key, request + ERROR_DOMAIN + body, 'sha256').hex()
+                return 'WAVE_ERROR:v1:' + tag + ':' + body.decode('ascii')
+    except Exception:
+        pass  # Diagnostics must not prevent coarse rejection or shutdown.
+    return 'WAVE_ERROR:other'
+
+
+def checked_metadata(path, track):
     info = path.lstat()
     mode = 0o755 if stat.S_ISDIR(info.st_mode) else 0o644
     if (info.st_uid != 65534 or info.st_gid != 65534 or stat.S_IMODE(info.st_mode) != mode
             or os.listxattr(path, follow_symlinks=False)):
-        raise ValueError('unexpected workspace metadata')
+        track.reject('metadata', 'unexpected workspace metadata')
     return info
 
 
-def inventory(folder, tree, remaining):
-    checked_metadata(folder)
+def inventory(folder, tree, remaining, track):
+    track.phase = 'inventory'
+    track.entries = len(tree)
+    checked_metadata(folder, track)
     for path in folder.iterdir():
-        info = checked_metadata(path)
+        track.entries += 1
+        info = checked_metadata(path, track)
         name = path.relative_to(ROOT).as_posix()
-        if len(tree) >= 8192 or len(name) > 256:
-            raise ValueError('oversize tree')
+        if len(tree) >= 8192:
+            track.reject('entry-count', 'oversize tree')
+        if len(name) > 256:
+            track.reject('path-length', 'oversize tree')
         if stat.S_ISDIR(info.st_mode):
             tree[name] = None
-            remaining = inventory(path, tree, remaining)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= min(remaining, 4 * 1024 * 1024):
-            remaining -= info.st_size
-            tree[name] = base64.b64encode(path.read_bytes()).decode('ascii')
-        else:
-            raise ValueError('unsupported file')
+            remaining = inventory(path, tree, remaining, track)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            track.reject('file-type')
+        if info.st_nlink != 1:
+            track.reject('link-count')
+        if info.st_size > FILE_LIMIT:
+            track.reject('file-size', observed=info.st_size, limit=FILE_LIMIT)
+        if info.st_size > remaining:
+            track.reject('tree-size', observed=TREE_LIMIT - remaining + info.st_size, limit=TREE_LIMIT)
+        remaining -= info.st_size
+        tree[name] = base64.b64encode(path.read_bytes()).decode('ascii')
     return remaining
 
 
@@ -81,7 +182,7 @@ def install_wheels(inputs, destination):
                 raise ValueError('missing pure wheel metadata')
 
 
-def execute(request):
+def setup(request):
     os.umask(0o022)
     ROOT.mkdir()
     inputs = Path('/inputs')
@@ -104,7 +205,6 @@ def execute(request):
         os.chown(path, 65534, 65534)
     online = request.get('network') is True
     if online:
-        import time
         time.clock_settime(time.CLOCK_REALTIME, request['bootTime'])
         subprocess.run(['/bin/busybox', 'ifconfig', 'eth0', 'up'], check=True, timeout=3)
         subprocess.run(['/bin/busybox', 'udhcpc', '-i', 'eth0', '-n', '-q', '-s', '/dhcp'], check=True, timeout=12)
@@ -113,39 +213,67 @@ def execute(request):
         if request.get('resolver'):
             from ipaddress import IPv4Address
             Path('/etc/resolv.conf').write_text(f"nameserver {IPv4Address(request['resolver'])}\n")
+
+
+def cleanup_children():
+    # Only PID 1 inside the diskless guest reaches this point.
+    while True:
+        children = Path('/proc/1/task/1/children').read_text().split()
+        if not children:
+            break
+        for pid in children:
+            os.kill(int(pid), signal.SIGKILL)
+            os.waitpid(int(pid), 0)
+
+
+def execute(request, track, cleanup):
+    setup(request)
     checking = request['kind'] == 'check'
     debugging = not checking and request.get('diagnostics') is True
     capture = subprocess.PIPE if checking or debugging else subprocess.DEVNULL
-    child = subprocess.Popen([sys.executable, '-B', '-S', '-c', request['command']], cwd=ROOT,
-                             env={'HOME': '/scratch', 'PATH': '/usr/bin:/bin:/opt/wave/bin', 'PYTHONPATH': '/dependencies:/pip.whl',
-                                  'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt', 'PYTHONDONTWRITEBYTECODE': '1'}, user=65534, group=65534, extra_groups=[],
-                             stdin=subprocess.DEVNULL, stdout=capture, stderr=subprocess.STDOUT,
-                             start_new_session=True, close_fds=True)
+    track.phase = 'spawn'
+    try:
+        child = subprocess.Popen([sys.executable, '-B', '-S', '-c', request['command']], cwd=ROOT,
+                                 env={'HOME': '/scratch', 'PATH': '/usr/bin:/bin:/opt/wave/bin', 'PYTHONPATH': '/dependencies:/pip.whl',
+                                      'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt', 'PYTHONDONTWRITEBYTECODE': '1'}, user=65534, group=65534, extra_groups=[],
+                                 stdin=subprocess.DEVNULL, stdout=capture, stderr=subprocess.STDOUT,
+                                 start_new_session=True, close_fds=True)
+    except OSError as error:
+        if error.errno == errno.E2BIG:
+            track.reason = 'spawn.argument-too-long'
+        raise
     output = bytearray()
     if checking or debugging:
         reader = threading.Thread(target=drain, args=(child.stdout, output, 4096 if checking else 65537), daemon=True)
         reader.start()
+    budget = 120 if request.get('network') is True else 20
+    track.phase = 'wait'
     try:
-        status = child.wait(timeout=120 if online else 20)
+        status = child.wait(timeout=budget)
+    except EXCEPTIONS as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            track.reason = 'wait.timeout'
+            track.timeout = budget * 1000
+        try:
+            track.failure(error)
+        except Exception:
+            track.first = {}  # Never substitute a later cleanup failure for a lost snapshot.
+        raise
     finally:
-        # Only PID 1 inside the diskless guest reaches this point.
-        while True:
-            children = Path('/proc/1/task/1/children').read_text().split()
-            if not children:
-                break
-            for pid in children:
-                os.kill(int(pid), signal.SIGKILL)
-                os.waitpid(int(pid), 0)
+        track.phase = 'cleanup'
+        cleanup()
     if status and not (checking or debugging):
+        track.phase = 'wait'
         raise ValueError('child failed')
     tree = {}
     if checking or debugging:
         reader.join()
     try:
-        inventory(ROOT, tree, 20 * 1024 * 1024)
+        inventory(ROOT, tree, TREE_LIMIT, track)
     except (ValueError, OSError):
         if not debugging or not status:
             raise
+        track.reason = track.limit = track.observed = None
         tree = {}
     if debugging:
         return [status, output.decode(errors='replace'), tree]
@@ -165,6 +293,7 @@ def verify(request):
 if __name__ == '__main__':
     if os.getpid() != 1 or not Path('/wave-fixture').is_file():
         raise SystemExit('guest PID 1 only')
+    track = None
     try:
         # The kernel can leave the initramfs root world-writable.
         os.chown('/', 0, 0)
@@ -176,13 +305,20 @@ if __name__ == '__main__':
             raise ValueError('invalid boot key')
         request = Path('/wave-fixture').read_bytes()
         data = json.loads(request)
-        result = verify(data) if data['kind'] == 'verify' else execute(data)
+        track = Tracker(data)
+        if data['kind'] == 'verify':
+            track.phase = 'verify'
+            result = verify(data)
+        else:
+            result = execute(data, track, cleanup_children)
+        track.phase = 'encode'
         frame = json.dumps(result, separators=(',', ':'))
         if len(frame) <= 32 * 1024 * 1024:
             tag = hmac.digest(key, request + b'\0' + frame.encode(), 'sha256').hex()
             print('WAVE_TREE:' + tag + ':' + frame, flush=True)
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
-        print('WAVE_ERROR:' + type(error).__name__, flush=True)
+    except EXCEPTIONS as error:
+        marker = error_frame(key, request, track, error) if track else 'WAVE_ERROR:' + type(error).__name__
+        print(marker, flush=True)
     finally:
         Path('/proc/sysrq-trigger').write_text('o')
         signal.pause()

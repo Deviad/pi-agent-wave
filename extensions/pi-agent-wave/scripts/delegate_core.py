@@ -1915,14 +1915,19 @@ def vm_provider_failure(resource: dict[str, Any]) -> str | None:
     return message if isinstance(message, str) and TERMINAL_FAILURE.fullmatch(message) else None
 
 
+def vm_failure_matches_attempt(resource: dict[str, Any]) -> bool:
+    try:
+        path = Path(resource['vm_request'])
+        attempt = resource['acpx_attempt_key']
+        return (isinstance(attempt, str) and bool(attempt) and path == Path(resource['attempt_dir']) / 'vm.json'
+                and not path.is_symlink() and json.loads(path.read_bytes())['attempt'] == attempt)
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return False
+
+
 def vm_failure_category(resource: dict[str, Any], error: Exception, code: str, cause: str | None) -> str | None:
     """Display metadata only. Never change the error used by retry classification."""
-    path = Path(resource['vm_request'])
-    try:
-        if (path.parent != Path(resource['attempt_dir']) or path.is_symlink() or
-                json.loads(path.read_bytes())['attempt'] != resource['acpx_attempt_key']):
-            return None
-    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+    if not vm_failure_matches_attempt(resource):
         return None
     if code.startswith('inventory.'):
         return code
@@ -1930,7 +1935,7 @@ def vm_failure_category(resource: dict[str, Any], error: Exception, code: str, c
         return 'verification.timeout'
     # Only vm_provider_failure's anchored terminal allowlist reaches here, never a draft or earlier correction.
     if not cause:
-        return None
+        return code if code == 'verification.guest-rejected' else None
     if cause.startswith('VM execution failed: '):
         return cause.removeprefix('VM execution failed: ')
     if cause == 'VM proposal deadline exceeded':
@@ -2143,6 +2148,48 @@ def sync_evidence_directory(path: Path) -> None:
         os.close(fd)
 
 
+def retain_proposal_metrics(resource: dict[str, Any], *, aborted: bool) -> None:
+    """Independent of immutable settlement; a missing final snapshot is not zero calls."""
+    if not resource.get('vm_request'):
+        return
+    try:
+        from vm_evidence import load
+        from vm_proposal_facts import valid
+        run_id, operation = resource['run_id'], resource['operation_id']
+        if not all(re.fullmatch(r'[A-Za-z0-9_-]{1,256}', key) for key in (run_id, operation)):
+            return
+        key = resource['acpx_attempt_key']
+        if not key:
+            return
+        binding = hashlib.sha256(key.encode()).hexdigest()
+        debug = {}
+        if vm_failure_matches_attempt(resource):
+            try:
+                debug = load(Path(resource['vm_request']), key) or {}
+            except (OSError, ValueError, TypeError, RecursionError):
+                pass
+        facts = debug.get('proposalDiagnostic')
+        if not valid(facts, binding):
+            facts = None
+        complete = not aborted and facts and debug.get('proposalFinal') is True
+        record = dict(version=1, runId=run_id, operationId=operation, binding=binding,
+                      coverage='complete' if complete else 'partial', diagnostic=facts)
+        parent = graph_db_path().parent
+        for component in ('evidence', run_id):
+            parent /= component
+            parent.mkdir(mode=0o700, exist_ok=True)
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                return
+        with tempfile.NamedTemporaryFile(dir=parent, mode='w', encoding='utf-8') as out:
+            json.dump(record, out, separators=(',', ':'))
+            out.flush()
+            os.fsync(out.fileno())
+            os.link(out.name, parent / f'proposal-{binding}.json')
+    except Exception:
+        # Diagnostic failure, including an already published attempt, never blocks cleanup.
+        return
+
+
 def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | None:
     """Retain a bounded private diagnostic bundle before the attempt directory is removed."""
     attempt_dir = Path(str(resource.get("attempt_dir", "")))
@@ -2151,6 +2198,8 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
         return None
     vm = bool(resource.get('vm_request'))
     debug = None
+    proposal = None
+    guest = None
     sanitize: Callable[[Any], Any] = redact_failure_text
     if vm:
         from vm_evidence import load, safe_sanitizer
@@ -2158,8 +2207,25 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
         try:
             debug = load(attempt_dir / 'vm.json', str(resource.get('acpx_attempt_key', '')),
                          resource.pop('vm_settlement_trace', None))
-        except (OSError, ValueError, RecursionError):
+            if debug:
+                guest = debug.pop('brokerGuest', None)
+                facts = debug.pop('proposalDiagnostic', None)
+                debug.pop('proposalFinal', None)
+                from vm_proposal_facts import valid
+                if valid(facts, debug['binding']) and vm_failure_matches_attempt(resource):
+                    proposal = facts
+        except (OSError, ValueError, RecursionError, TypeError, ImportError):
             pass
+        # A settlement rejection belongs to the verifier, never to an earlier broker probe.
+        if 'vm_verifier_guest' in resource:
+            guest = None
+            detail = resource.pop('vm_verifier_guest')
+            try:
+                from vm.guest import valid_guest_detail
+                if valid_guest_detail(detail) and detail['kind'] == 'verify':
+                    guest = detail
+            except (ImportError, TypeError, ValueError):
+                pass
     result: object = {}
     result_path = attempt_dir / "worker-result.json"
     if result_path.exists():
@@ -2229,6 +2295,17 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
     if vm:
         if resource.get('vm_failure_category'):
             bundle['vmFailure'] = resource['vm_failure_category']
+        secondary = resource.get('vm_failure_secondary')
+        if secondary != 'journal.ambiguous-launch':
+            secondary = None
+        # A failed probe precedes the execution claim; it cannot explain a claimed launch.
+        if guest and (bundle.get('vmFailure') != 'verification.guest-rejected' or
+                      (secondary and guest['kind'] != 'execute')):
+            guest = None
+        if (guest or secondary) and vm_failure_matches_attempt(resource):
+            bundle['vmDiagnostic'] = dict(version=1, guest=guest, secondary=secondary)
+        if proposal:
+            bundle['proposalDiagnostic'] = proposal
         if debug:
             bundle['untrustedDebugEvidence'] = debug
         for key in ('reason', 'workerResult', 'stderrTail', 'closeStderrTail', 'recentEvents', 'untrustedDebugEvidence'):
@@ -2301,6 +2378,7 @@ def remove_owned_directories(run_dir: Path, resource: dict[str, Any], remove_tre
 
 def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: Any = run_structured_cancel, provider_verifier: Any = verify_provider_links, command_runner: Any = run, tab_closer: Any = close_created_tab, remove_tree: Any = None) -> list[str]:
     failures: list[str] = []
+    retain_proposal_metrics(resource, aborted=True)
     write_failure_diagnostics(resource, "attempt aborted before cleanup")
     failures.extend(stop_host_services(resource))
     launcher = Path(str(resource.get("acpx_cancel_script", "")))
@@ -2563,6 +2641,9 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
                                      error.filename == str(Path(resource['vm_request']).with_suffix('.execution')))
                 cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
                 resource['vm_failure_category'] = vm_failure_category(resource, error, code, cause)
+                if code == 'verification.guest-rejected' and resource['vm_failure_category'] == code:
+                    resource['vm_verifier_guest'] = getattr(error, 'vm_guest_detail', None)
+                resource['vm_failure_secondary'] = code if code == 'journal.ambiguous-launch' else None
                 from vm_evidence import settlement_trace
                 resource['vm_settlement_trace'] = settlement_trace(error, code)
                 raise DelegateError(cause or f'VM settlement refused: {code}') from None
@@ -2618,6 +2699,7 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
         post_settlement_failures.append(without_target_paths(str(error)))
     cleanup_failures = abort_acpx_attempt(run_dir, resource) if post_settlement_failures else []
     if not post_settlement_failures:
+        retain_proposal_metrics(resource, aborted=False)
         cleanup_failures.extend(stop_host_services(resource))
         cleanup_failures.extend(remove_owned_directories(run_dir, resource)[1])
     # A settled Herdr worker keeps its tab until something closes it, and the absence audit below refuses

@@ -14,8 +14,9 @@ from pathlib import Path, PurePosixPath
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / 'scripts'))
 sys.path.insert(0, str(HERE.parent))
-from stopped_tree import POLICY, derive_delta, valid
+from stopped_tree import MAX_VM_FIXTURE, POLICY, derive_delta, valid
 from vm.bootcache import compiled_boot
+from vm.guest import ERROR_DOMAIN, ERROR_LIMIT, program_bytes, valid_guest_detail
 
 KERNEL = 'ce78832564a2705c98d474fe487f11dbd6823eb0c5f5c162ebf1e760089b504f'
 ROOTFS = 'b68ef0444ca56ce4f00ae7e8ccfb0c553ffbc92e4a1b14ed7dd8aa18c6d68652'
@@ -154,13 +155,44 @@ def boot(root, *, prepared_base=False, **request):
         (root / 'ram.cpio').unlink(missing_ok=True)
 
 
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate guest field')
+    return obj
+
+
+def verified_error(line, key, encoded, request):
+    prefix = b'WAVE_ERROR:v1:'
+    if not line.startswith(prefix) or len(line) > len(prefix) + 65 + ERROR_LIMIT:
+        return None
+    tag, separator, body = line[len(prefix):].partition(b':')
+    if not separator or len(tag) != 64 or not body.isascii():
+        return None
+    expected = hmac.digest(key, encoded + ERROR_DOMAIN + body, 'sha256').hex().encode()
+    if not hmac.compare_digest(tag, expected):
+        return None
+    try:
+        record = json.loads(body.decode('ascii'), object_pairs_hook=unique_object)
+        if (type(record) is not dict or record.keys() != {'version', 'guest'}
+                or type(record['version']) is not int or record['version'] != 1):
+            return None
+        detail = record['guest']
+        if (valid_guest_detail(detail) and detail['kind'] == request['kind']
+                and detail['programBytes'] == program_bytes(request)):
+            return detail
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
+
+
 def launch(root, key, request, *, prepared_base=False):
     ram = root / 'ram'
     if request.get('network') is True and request.get('kind') in ('execute', 'check'):
         import time
         request = dict(request, bootTime=int(time.time()))
     encoded = json.dumps(request).encode()
-    if len(encoded) > 18 * 1024 * 1024:
+    if len(encoded) > MAX_VM_FIXTURE:
         raise ValueError('oversize fixture')
     fixture = ram / 'wave-fixture'
     fixture.write_bytes(encoded)
@@ -175,8 +207,14 @@ def launch(root, key, request, *, prepared_base=False):
         inherited = () if lease is None else (lease,)
         result = subprocess.run([root / 'boot', *(['--nat'] if online else [])], cwd=root,
                                 capture_output=True, timeout=160 if online else 40, check=True, pass_fds=inherited)
-    if any(line.startswith(b'WAVE_ERROR:') for line in result.stderr.splitlines()):
-        raise ValueError('guest supervisor rejected execution')
+    markers = [line for line in result.stderr.splitlines() if line.startswith((b'WAVE_ERROR:', b'WAVE_TREE:'))]
+    if any(line.startswith(b'WAVE_ERROR:') for line in markers):
+        error = ValueError('guest supervisor rejected execution')
+        if len(markers) == 1 and result.stdout == b'VZ_STOPPED true\n':
+            detail = verified_error(markers[0], key, encoded, request)
+            if detail is not None:
+                setattr(error, 'vm_guest_detail', detail)
+        raise error
     return decode(result.stdout, result.stderr, key, encoded)
 
 

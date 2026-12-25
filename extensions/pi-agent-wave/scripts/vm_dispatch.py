@@ -14,8 +14,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from stopped_tree import POLICY, check_paths, derive_delta, parents, source_bytes
-from vm_snapshot import MAX_SOURCE, projected_create_only, snapshot
+from stopped_tree import MAX_DISPATCH_SPEC, POLICY, check_paths, derive_delta, parents, source_bytes
+from vm_snapshot import projected_create_only, snapshot
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS.parent / 'lib'))
@@ -257,7 +257,7 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
         spec['node'] = NODE
     if 'vm_command' in resource:
         spec['operation'] = operation_program(resource['vm_command'], repo, spec)
-    if len(json.dumps(spec)) > MAX_SOURCE + 1024 * 1024:
+    if len(json.dumps(spec)) > MAX_DISPATCH_SPEC:
         raise ValueError('VM request exceeds transport budget')
     request = root / 'vm.json'
     request.write_text(json.dumps(spec))

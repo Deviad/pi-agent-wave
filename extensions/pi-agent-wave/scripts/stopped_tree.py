@@ -4,19 +4,25 @@ The caller authenticates the inventory, enforces metadata and size limits and
 supplies the frozen baseline. Never open a path from the tree on this host.
 """
 import base64
-import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from hashlib import sha256
 from pathlib import PurePosixPath
 
 POLICY = 'stopped-tree-v1'
+# Binary blobs expand in JSON. Bound each envelope independently of raw files.
+MAX_SERIALIZED_SOURCE = 24 * 1024 * 1024
+MAX_DISPATCH_SPEC = MAX_SERIALIZED_SOURCE + 1024 * 1024
+MAX_VM_FIXTURE = MAX_DISPATCH_SPEC + 1024 * 1024
 Verifier = Callable[[str, str, str, str], object]
 
 
 def valid(name: str) -> bool:
-    return (isinstance(name, str) and len(name) <= 256 and all(
-        re.fullmatch(r'[A-Za-z0-9_.-]+', part) and part.lower() not in ('.', '..', '.git')
-        for part in name.split('/')))
+    return (isinstance(name, str) and len(name) <= 256 and unicodedata.is_normalized('NFC', name)
+            and all(c.isalpha() or c.isdecimal() or c in '_./-' for c in name)
+            and len(name.encode()) <= 256 and all(
+                part.lower() not in ('', '.', '..', '.git') and len(part.encode()) <= 255
+                for part in name.split('/')))
 
 
 def parents(names: set[str]) -> set[str]:
@@ -38,7 +44,7 @@ def source_bytes(value: str) -> bytes:
 
 
 def check_paths(names: set[str]) -> None:
-    if not all(valid(name) for name in names) or len({name.lower() for name in names}) != len(names):
+    if not all(valid(name) for name in names) or len({name.casefold() for name in names}) != len(names):
         raise ValueError('unsafe or ambiguous path')
 
 

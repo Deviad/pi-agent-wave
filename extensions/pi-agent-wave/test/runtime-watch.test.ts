@@ -1,4 +1,6 @@
 import { afterEach, test } from "node:test";
+import { mixedProposal } from './support/proposal-display.ts';
+import { convertToLlm } from '@earendil-works/pi-coding-agent';
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -297,6 +299,44 @@ for (const result of ["candidate", "failure"]) {
 			assert.notEqual(store.getOperation(operationId).status, "running");
 			await check('awaiting_user', 'Failed', false, `pending | worker exit code 1 | cause unknown; inspect the retained outcome | attempt=${attemptKey}`);
 		}
+	});
+}
+
+for (const op of ['status', 'watch', 'collect']) {
+	test(`FR8 ${op} converted tool result preserves the pre-diagnostic input`, async t => {
+		const dir = mkdtempSync(join(tmpdir(), 'diagnostic-tool-')); dirs.push(dir);
+		const originalEnv = { ...process.env };
+		t.after(() => { process.env = originalEnv; });
+		const tool = await harness(dir);
+		const store = new GraphStore({ dbPath: join(dir, 'graph.db') });
+		t.after(() => store.close());
+		const { runId, operationId } = newRun(store, `diagnostic-${op}`);
+		const { attemptKey } = registerWorker(store, dir, runId, operationId, 'worker-test');
+		store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'failed', exitCode: 1, error: 'fixture failure' } });
+		const input = async () => {
+			const result = await tool.execute(op, { op, runId, ...(op === 'collect' ? { operationId } : {}) }, undefined, () => {}, fakeTui().ctx);
+			return convertToLlm([{ role: 'toolResult', toolCallId: op, toolName: 'delegate_graph', isError: false, timestamp: 1,
+				content: result.content, details: result.details }]);
+		};
+		const identity = { runId, operationId, attemptKey };
+		const name = `failure-${operationId}.json`;
+		store.retainRunEvidence(runId, name, JSON.stringify(identity));
+		const baseline = await input();
+		assert.match(JSON.stringify(baseline), /cause unknown; inspect the retained outcome; private evidence:/);
+		writeFileSync(join(dir, 'evidence', runId, name), JSON.stringify({ ...identity, vmFailure: 'verification.guest-rejected',
+			vmDiagnostic: { version: 1, guest: null, secondary: 'journal.ambiguous-launch' } }));
+		assert.match(renderStatus(store, runId), /secondary: recovery refused/);
+		assert.deepEqual(await input(), baseline);
+		writeFileSync(join(dir, 'evidence', runId, name), JSON.stringify({ ...identity, vmFailure: 'verification.guest-rejected', proposalDiagnostic: mixedProposal(attemptKey) }));
+		assert.match(renderStatus(store, runId), /Earlier history/);
+		assert.deepEqual(await input(), baseline);
+		const invalid = { ...identity, vmFailure: 'proposal.invalid' };
+		const path = join(dir, 'evidence', runId, name);
+		writeFileSync(path, JSON.stringify(invalid));
+		const coarse = JSON.stringify(await input());
+		writeFileSync(path, JSON.stringify({ ...invalid, proposalDiagnostic: mixedProposal(attemptKey) }));
+		assert.match(renderStatus(store, runId), /Invalid provider proposal[\s\S]*Call 4/);
+		assert.equal(JSON.stringify(await input()), coarse);
 	});
 }
 

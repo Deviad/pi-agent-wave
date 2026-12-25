@@ -87,7 +87,7 @@ export function freezeBranchTree(db: string, run: string, source: string, branch
 		// Refuse a tracked path the guest cannot represent before any branch exists (US-011). The
 		// worktree is materialized lazily, so this refusal leaves no branch and no checkout behind.
 		for (const path of git(source, 'ls-tree', '-r', '--name-only', '-z', tree).split('\0').filter(Boolean)) {
-			if (!guestPathSupported(path)) throw new Error(`unsupported guest path ${JSON.stringify(path)}: the guest grammar accepts only [A-Za-z0-9_.-] path segments, so this tracked file cannot be adopted into a branch baseline; rename it or use the projection workspace model`);
+			if (!guestPathSupported(path)) throw new Error(`unsupported guest path ${JSON.stringify(path)}: expected safe NFC segments using letters, decimal digits, underscore, dot or hyphen within the guest path limits`);
 		}
 		assertRunBranchAvailable(source, branch);
 		const commit = gitEnv(source, env, staging, 'commit-tree', tree, '-p', frozen.revision, '-m', `Wave baseline for run ${run}`, '-m', `Wave-Run: ${run}`);

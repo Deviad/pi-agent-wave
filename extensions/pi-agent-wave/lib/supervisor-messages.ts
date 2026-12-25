@@ -18,7 +18,7 @@ export const SUPERVISOR_DROP_RETRY_MS = 5000;
 
 export type SupervisorMessageKind = "parked-summary" | "worker-result" | "worker-result-failed" | "supervisor-contract" | "resource-preparation" | "resume";
 
-/** Identifiers only: never a credential and never a host path. */
+/** Identifiers and safe display metadata: never a credential or host path. */
 export interface SupervisorMessageDetails {
 	readonly kind: SupervisorMessageKind;
 	/** Matches a `message_start` to its submission; a wake-up's attempt key, otherwise a fresh id. */
@@ -31,6 +31,9 @@ export interface SupervisorMessageDetails {
 	readonly candidateId?: string | null;
 	readonly candidateKind?: string | null;
 	readonly answerBytes?: number;
+	/** Retained failure presentation only; Pi converts message.content into the model prompt. */
+	readonly displayContent?: string;
+	readonly displaySummary?: string;
 }
 
 export interface SupervisorMessage {
@@ -62,16 +65,21 @@ function shortRun(runId: string | undefined): string {
 	return `run ${runId.replace(/^run_/, "").slice(0, 8)}`;
 }
 
-function failureReason(content: string): string {
+function failureReason(content: string, retained: boolean): string {
 	const line = content.split("\n").find((entry) => entry.startsWith("reason: "));
 	const reason = line ? line.slice("reason: ".length) : "";
+	if (retained) return reason.split('; private evidence:')[0].slice(0, 160);
 	return reason.length > 80 ? `${reason.slice(0, 79)}…` : reason;
 }
 
+function retainedFailure(content: string, details: SupervisorMessageDetails): boolean {
+	return details.kind === 'worker-result-failed' && details.deliveryKey === details.attemptKey && content.startsWith('[delegate-graph] worker failure retained:');
+}
+
 /** The one-line summary a collapsed message shows. */
-export function summaryLine(content: string, details: SupervisorMessageDetails): string {
-	const label = details.kind === 'worker-result-failed' && details.deliveryKey === details.attemptKey && content.startsWith('[delegate-graph] worker failure retained:')
-		? 'worker failure retained' : LABELS[details.kind];
+export function summaryLine(content: string, details: SupervisorMessageDetails, expanded = false): string {
+	const retained = retainedFailure(content, details);
+	const label = retained ? 'worker failure retained' : LABELS[details.kind];
 	const parts = [`[delegate-graph] ${label}`, shortRun(details.runId)];
 	if (details.kind === "parked-summary") {
 		parts.push(details.operationId ?? "unknown", details.candidateId ?? "failed");
@@ -80,8 +88,9 @@ export function summaryLine(content: string, details: SupervisorMessageDetails):
 		if (typeof details.answerBytes === "number") parts.push(`${details.answerBytes} bytes`);
 	} else if (details.kind === "worker-result-failed") {
 		parts.push(details.node ?? "unknown");
-		const reason = failureReason(content);
-		if (reason) parts.push(reason);
+		const reason = failureReason(retained ? details.displayContent ?? content : content, retained);
+		if (retained && !expanded && reason) parts.unshift(reason);
+		else if (!retained && reason) parts.push(reason);
 	} else if (details.graph) {
 		parts.push(details.graph);
 	}
@@ -105,6 +114,7 @@ export function supervisorDetails(value: unknown): SupervisorMessageDetails | nu
 		kind, deliveryKey, runId: text("runId"), graph: text("graph"), operationId: text("operationId"), node: text("node"),
 		attemptKey: text("attemptKey"), candidateId: text("candidateId") ?? null, candidateKind: text("candidateKind") ?? null,
 		answerBytes: typeof bytes === "number" ? bytes : undefined,
+		displayContent: text('displayContent'), displaySummary: text('displaySummary'),
 	};
 }
 
@@ -117,13 +127,18 @@ function contentText(content: string | readonly { type: string; text?: string }[
 export class SupervisorMessageComponent implements Component {
 	private readonly summary: string;
 	private readonly body: string;
+	private readonly retainedReason?: string;
 	private readonly expanded: boolean;
 	private readonly hint: string;
 	private readonly theme: Pick<Theme, "fg">;
 
 	constructor(content: string, details: SupervisorMessageDetails, options: Pick<MessageRenderOptions, "expanded" | "keyHint">, theme: Pick<Theme, "fg">) {
-		this.summary = summaryLine(content, details);
-		this.body = sanitizeForDisplay(content);
+		const retained = retainedFailure(content, details);
+		const display = retained || details.kind === 'parked-summary';
+		const compact = display && !options.expanded && details.displaySummary;
+		this.summary = compact ? sanitizeForDisplay(compact).replace(/\s+/g, ' ') : summaryLine(content, details, options.expanded);
+		this.body = sanitizeForDisplay(display ? details.displayContent ?? content : content);
+		if (!options.expanded && retained && !compact) this.retainedReason = sanitizeForDisplay(failureReason(this.body, true));
 		this.expanded = options.expanded;
 		this.hint = options.keyHint("app.tools.expand", options.expanded ? "to collapse" : "to expand");
 		this.theme = theme;
@@ -132,6 +147,14 @@ export class SupervisorMessageComponent implements Component {
 	render(width: number): readonly string[] {
 		const columns = Math.max(1, width);
 		const lines = [truncateToWidth(this.theme.fg("customMessageLabel", this.summary), columns)];
+		// Use spare space on the hint row before clipping a retained diagnosis.
+		if (this.retainedReason) {
+			const wrapped = wrapTextWithAnsi(this.retainedReason, columns);
+			if (wrapped.length === 2) {
+				const tail = `${wrapped[1]} · ${this.hint}`;
+				if (truncateToWidth(tail, columns) === tail) return [this.theme.fg('customMessageLabel', wrapped[0]), tail];
+			}
+		}
 		if (!this.expanded) return [...lines, truncateToWidth(this.hint, columns)];
 		for (const line of this.body.split("\n")) lines.push(...(line ? wrapTextWithAnsi(line.replace(/\t/g, "   "), columns) : [""]));
 		lines.push(truncateToWidth(this.hint, columns));

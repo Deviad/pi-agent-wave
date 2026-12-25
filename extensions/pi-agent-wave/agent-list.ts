@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, matchesKey, parseKey } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, parseKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { draftLines } from './lib/vm-draft.ts';
 import { activeProgress, renderProgress } from './lib/vm-progress.ts';
 import { LIVE_VIEW_PENDING, liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
@@ -37,6 +37,7 @@ export interface AgentListRow {
 	readonly state: string;
 	readonly model: string;
 	readonly activity: string;
+	readonly compact?: string;
 	readonly running: boolean;
 	readonly visible: boolean;
 	readonly refresh: boolean;
@@ -59,6 +60,7 @@ export interface AgentDetail {
 	/** Rendered recent lines of the retained worker stream; empty when no stream exists or nothing renderable arrived. */
 	readonly liveOutput: readonly string[];
 	readonly liveOutputNote: string | null;
+	readonly transcriptWidth?: number;
 	/** The retained answer after settlement, bounded; null when none is retained. */
 	readonly answer: string | null;
 	readonly answerNote: string | null;
@@ -200,9 +202,10 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry, snapshot
 	const agent = attempt.agentId ? store.agents(entry.runId).find((row) => row.id === attempt.agentId) : undefined;
 	const live = liveViewForAgent(agent, entry.attemptKey, LIVE_OUTPUT_LINES);
 	const milestone = lifecycle.timer ? activeProgress(agent, attempt) : null;
-	const draft = milestone && agent?.run_directory ? draftLines(agent.run_directory, agent.name, entry.attemptKey, milestone, process.stdout.columns || 80) : [];
-	const liveOutput = draft.length ? [draft[0], ...draft.slice(1).slice(-LIVE_OUTPUT_LINES)] : live.lines;
-	const liveOutputNote = milestone ? renderProgress(milestone) : live.note;
+	const width = Math.max(1, (process.stdout.columns || 80) - 2);
+	const draft = milestone && agent?.run_directory ? draftLines(agent.run_directory, agent.name, entry.attemptKey, milestone, width) : [];
+	const liveOutput = draft.length ? [milestone?.phase === 'failed' ? draft[0] : `LIVE · ${draft[0]}`, ...draft.slice(1).slice(-LIVE_OUTPUT_LINES)] : live.lines;
+	const liveOutputNote = milestone ? renderProgress(milestone, Date.now(), 'detail') : live.note;
 	let answer: string | null = null;
 	let answerNote: string | null = null;
 	const retained = attempt.candidate?.answer ?? null;
@@ -232,6 +235,7 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry, snapshot
 		task: truncate(operation.task, TASK_LIMIT),
 		liveOutput,
 		liveOutputNote,
+		...(draft.length ? { transcriptWidth: width } : {}),
 		answer,
 		answerNote,
 	};
@@ -254,7 +258,7 @@ export function listRows(store: GraphStore): AgentListRow[] {
 			}
 			return {
 				number: entry.number, agentName: agent?.name ?? entry.operationId, node: store.getOperation(entry.operationId).node,
-				state: lifecycle.label, model: shortModel(agent?.selected_model ?? null), activity,
+				state: lifecycle.label, model: shortModel(agent?.selected_model ?? null), activity, compact: lifecycle.compact,
 				running: lifecycle.timer, visible: lifecycle.visible, refresh: lifecycle.refresh,
 			};
 		} catch (error) {
@@ -290,28 +294,36 @@ export function runningWorkerNames(store: GraphStore, runId: string): string[] {
 	return store.operations(runId, true).filter((operation) => operation.status === "running").map((operation) => agents.find((agent) => agent.id === operation.agent_id)?.name ?? operation.id);
 }
 
-export function renderAgentList(rows: readonly AgentListRow[], pending: string, confirmation: CancelConfirmation | null = null, showSettled = false, cursor: CursorItem | null = null, cancelling = false): string[] {
+export function renderAgentList(rows: readonly AgentListRow[], pending: string, confirmation: CancelConfirmation | null = null, showSettled = false, cursor: CursorItem | null = null, cancelling = false, width = process.stdout.columns || 80): string[] {
 	const lines = [`agents (${rows.length}) | ${cursor ? FOCUSED_KEYS : LIST_KEYS}`];
 	const mark = (item: CursorItem) => (cursor ? (sameItem(cursor, item) ? "\u203a " : "  ") : "");
-	for (const row of rows) if (row.visible || showSettled) lines.push(`${mark({ kind: "row", number: row.number })}${row.number}. ${row.agentName} | ${row.node} | ${row.state} | ${row.model} | ${row.activity}`);
+	for (const row of rows) if (row.visible || showSettled) {
+		const prefix = `${mark({ kind: 'row', number: row.number })}${row.number}. `;
+		const identity = `${row.agentName} | ${row.node} | ${row.state} | ${row.model}`;
+		lines.push(row.compact ? truncateToWidth(`${prefix}${row.compact} | ${identity}`, width) : `${prefix}${identity} | ${row.activity}`);
+	}
 	if (!showSettled) { const summary = renderSettledSummary(rows); if (summary) lines.push(`${mark({ kind: "summary" })}${summary}`); }
 	if (pending) lines.push(`selecting: ${pending}_ (Enter opens, Esc clears)`);
 	if (confirmation) lines.push(...renderCancelConfirmation(confirmation, cancelling));
 	return lines;
 }
 
-export function renderAgentDetail(detail: AgentDetail, confirmation: CancelConfirmation | null = null, cancelling = false): string[] {
+export function renderAgentDetail(detail: AgentDetail, confirmation: CancelConfirmation | null = null, cancelling = false, width = process.stdout.columns || 80): string[] {
 	const lines = [
 		`agent ${detail.number}: ${detail.agentName} | ${DETAIL_KEYS}`,
 		`run ${detail.runId} (${detail.runStatus}) | operation ${detail.operationId}`,
 		`node ${detail.node} | role ${detail.role} | transport ${detail.transport} | model ${detail.model}`,
 		`process ${detail.processState} | acceptance ${detail.acceptance}`,
-		detail.lifecycleDetail,
+		...(detail.lifecycleDetail.includes('\n') ? wrapTextWithAnsi(detail.lifecycleDetail, width) : [detail.lifecycleDetail]),
 		`task: ${detail.task}`,
 		"live output:",
 	];
-	if (detail.liveOutputNote) lines.push(`  ${detail.liveOutputNote}`);
-	if (detail.liveOutput.length) for (const line of detail.liveOutput) lines.push(`  ${line}`);
+	const append = (line: string) => {
+		const parts = detail.transcriptWidth ? wrapTextWithAnsi(line, detail.transcriptWidth) : [line];
+		for (const part of parts) lines.push(`  ${part}`);
+	};
+	if (detail.liveOutputNote) append(detail.liveOutputNote);
+	for (const line of detail.liveOutput) append(line);
 	lines.push("retained answer:");
 	if (detail.answer !== null) for (const line of detail.answer.split("\n")) lines.push(`  ${line}`);
 	if (detail.answerNote) lines.push(`  ${detail.answerNote}`);

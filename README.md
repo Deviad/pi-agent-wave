@@ -1,10 +1,18 @@
 # pi-agent-wave
 
+`Invalid proposal: text + toolCall; correction rejected` is a synthetic example. Expand the notice to see the calls. A correction is the single opportunity within an attempt, not a graph retry. `Earlier history` does not explain a later timeout. Missing detail cannot establish what the provider returned.
+
+Private proposal facts live under `evidence/<runId>/` until graph prune. Measurements keep separate `proposal-diagnostics/<runId>/` records until you remove the owning evidence. [Failure details and limits](extensions/pi-agent-wave/README.md#provider-proposal-failures) are for operators only. Each live trial requires explicit approval; offline checks do not authorize rollout. For rollback, disable experimental guidance first, then revert readers and producers together without deleting evidence.
+
+Projection and branch builds accept tracked names such as `Cáceres.json`. Use NFC Unicode letters and decimal digits, dots, underscores or hyphens; Wave preserves the Git spelling rather than renaming files.
+
 Named inputs are guest files, not repository snapshot keys. Ask workers to inspect them with `run_check` at `/inputs/<name>`. Malformed provider proposals and expired proposal deadlines can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
 
 Failed VM work can leave [private debugging evidence](extensions/pi-agent-wave/README.md#failed-vm-debugging-evidence) for the supervisor. Inspect the retained failure bundle before retrying. Never run its contents on the host or apply them as a candidate.
 
-During a VM run, `/graph status`, `/graph watch`, `/graph agents` and dedicated worker tabs report the last confirmed broker step. A waiting phase describes the last request, not proof of a stalled worker. No separate monitor is needed. Worker tabs and inline agent detail also show a separate untrusted **live transcript** of the current call — the request, reasoning, public text, tool calls with their arguments and the proposal envelope, streamed as the provider produces them, with credentials and host paths redacted and the whole transcript byte-bounded. It is display-only, never a result. In a tab, use ↑/↓ to scroll and G to resume following.
+During a VM run, `/graph status`, `/graph watch`, `/graph agents` and dedicated worker tabs report the last confirmed broker step. A waiting phase describes the last request, not proof of a stalled worker. No separate monitor is needed. Worker tabs and inline agent detail also show a separate untrusted **live transcript** of the current call — the request, reasoning, public text, tool calls with their arguments and the proposal envelope, with credentials and host paths redacted. It is display-only, never a result. The newest safe output replaces older content as limits are reached. `stream`, `live text` and `milestone` track the last provider event, visible body change and confirmed step independently. Events can arrive without new text.
+
+In a worker tab, ↑/k or ↓/j pauses a snapshot for scrolling; g goes to its oldest retained row. The live buffer keeps updating. G or End jumps to its latest tail, not to lost history. A new call resets the view. See [limits, missing text and rollback](extensions/pi-agent-wave/README.md#live-transcript).
 
 VM workers use typed proposals for snapshot reads, checks, service requests and final results. Claude Code, Codex and configured OpenAI Chat Completions models (including Alibaba) receive native tools; the Pi CLI uses the same schemas through JSON. Neither path gives a model host shell access.
 
@@ -42,7 +50,7 @@ New ordinary runs freeze role instructions by version, approved skill text and m
 
 A **supervisor** (Pi running the `delegate_graph` tool) coordinates a run without doing the work itself. It reads the next pending operation from a shared **GraphStore**, dispatches one **worker** for it, and advances the graph only when that worker's evidence satisfies the operation's gate. Workers never talk to each other; every hand-off flows through the supervisor and the GraphStore event ledger. The supervisor does not poll for a worker: its extension collects the attempt by itself the moment the worker finishes and wakes it with a message carrying the recorded outcome and the `op=decide` template, so a supervisor that has moved on to other work, or is idle in another window, still advances the run. When something changes mid-run, the supervisor can brief a node: `op=brief` queues guidance that rides, as labelled data beside the frozen task, on the operation's next attempt — first dispatch, retry or fix iteration — without touching a running worker, the route, or ownership.
 
-Each worker is one ACPX agent, chosen by the run's frozen model policy for its role: `openai-codex/*` models run on Codex, `claude-code/*` models run on Claude, and every other model runs on Pi. Claude and Codex routes use tool-free provider streams rather than coding CLIs; live compatibility is unverified. Home and operations workers use empty workspaces with explicit inputs and owned outputs. Registered services can supply fixed snapshots or answer bounded interactive broker requests. Supply pure Python wheels as inputs for offline installation. Read-only build successors can inspect the run’s accepted integration outputs before commit if the checkout still matches. For repositories up to 16 MiB serialized (owned non-executable binary files are editable), larger snapshots use bounded reads from the frozen source, which can add provider turns. The host broker handles inference; worker code runs in a VM without host mounts.
+Each worker is one ACPX agent, chosen by the run's frozen model policy for its role: `openai-codex/*` models run on Codex, `claude-code/*` models run on Claude, and every other model runs on Pi. Claude and Codex routes use tool-free provider streams rather than coding CLIs; live compatibility is unverified. Home and operations workers use empty workspaces with explicit inputs and owned outputs. Registered services can supply fixed snapshots or answer bounded interactive broker requests. Supply pure Python wheels as inputs for offline installation. Read-only build successors can inspect the run’s accepted integration outputs before commit if the checkout still matches. For repositories up to 16 MiB raw and 24 MiB serialized (owned non-executable binary files are editable), larger snapshots use bounded reads from the frozen source, which can add provider turns. The host broker handles inference; worker code runs in a VM without host mounts.
 
 ```mermaid
 flowchart TB
@@ -202,6 +210,12 @@ Retention comes first, so nothing after it can cost the work: the answer and the
 
 `DELEGATE_GRAPH_DB` moves the database and everything beside it; `PI_CODING_AGENT_DIR`, `PI_MODEL_ROUTING` and `PI_MODEL_CATALOG` relocate the Pi-side configuration the package reads. Every attempt's private directory and every retained file is created mode 600 under an owned directory, and a run that reaches a terminal state is the unit `/graph prune` reclaims.
 
+### Reading a VM failure
+
+Status, watch, the worker tab and the failure notification show the primary reason first. `verification.guest-rejected` means the guest supervisor rejected execution. `detail unavailable` means Wave cannot verify a more specific reason, not that the child timed out. A secondary refusal to recover an ambiguous launch explains why Wave did not run it again, not why it failed. Older evidence cannot reconstruct that missing detail.
+
+Use a fresh compatible VM generation for new runs; do not repin active runs. To roll back, restore the previous guest, host and detail reader together, keeping the legacy label. See [failure recovery](extensions/pi-agent-wave/README.md#failure-recovery).
+
 ### Result contract
 
 Every run uses one result contract, frozen at creation.
@@ -344,6 +358,8 @@ Each worker owns one tab named after the story and role. The tab shows the worke
 
 ## Worker execution and cleanup
 
+A native VM tool call may include one accompanying text block. Wave ignores that text for execution and validates the call as usual. Parallel calls are still rejected.
+
 Worker execution is **ACPX-only** through one transport-neutral lifecycle:
 
 - Every new attempt gets a unique ACPX session and VM journal, keyed by run, operation, model attempt, and transient attempt. A retry or fallback mints a new identity; it never reuses a closed session.
@@ -352,7 +368,7 @@ Worker execution is **ACPX-only** through one transport-neutral lifecycle:
 - Headless and Herdr adapters share planning, launch, audit, cancellation, settlement, and cleanup. Cleanup is audited resource by resource, and any remaining resource is a failure.
 - A retry-exhausted run parks with an in-session notification only. No modal dialog or sound is raised.
 
-Release verification includes a **paid VM matrix**. Set `PI_WAVE_MATRIX_PI`, `PI_WAVE_MATRIX_CODEX` and `PI_WAVE_MATRIX_CLAUDE` to exact provider/model IDs. From `extensions/pi-agent-wave`, run `npm run test:acpx -- --dry-run` for the plan or `npm run test:acpx -- --preflight` for local checks. Only with explicit authorization, run `node --experimental-strip-types extensions/pi-agent-wave/scripts/production-audit.ts --execute` from the repository root. It runs the matrix and binds its reports to the production sources. An evidence-only reviewer can inspect the resulting bundle with `--no-terminal` without repeating the live calls.
+Release verification includes a **paid VM matrix**. Set `PI_WAVE_MATRIX_PI=alibaba/deepseek-v4.1-flash-1214`, `PI_WAVE_MATRIX_QWEN=alibaba/qwen4-max` and exact `PI_WAVE_MATRIX_CODEX` and `PI_WAVE_MATRIX_CLAUDE` IDs. The production audit requires all four authorized routes. Append `--release` to the following matrix actions for the four-route plan instead of the three-adapter smoke check. From `extensions/pi-agent-wave`, run `npm run test:acpx -- --dry-run` for the plan or `npm run test:acpx -- --preflight` for local checks. Only with explicit authorization, run `node --experimental-strip-types extensions/pi-agent-wave/scripts/production-audit.ts --execute` from the repository root. It runs the matrix and binds its reports to the production sources. An evidence-only reviewer can inspect the resulting bundle with `--no-terminal` without repeating the live calls.
 
 ## Uninstall
 

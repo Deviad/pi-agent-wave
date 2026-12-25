@@ -1,6 +1,6 @@
-import { draftLines } from '../lib/vm-draft.ts';
-import { failureDiagnostic } from '../lib/failure-diagnostic.ts';
-import { truncateToWidth } from '@earendil-works/pi-tui';
+import { draftControls, draftHeading, draftViewport, readDraft, updateDraftView, type DraftView } from '../lib/vm-draft.ts';
+import { presentFailure } from '../lib/proposal-diagnostic.ts';
+import { truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { readProgress, renderProgress } from '../lib/vm-progress.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
@@ -10,8 +10,8 @@ import { terminalText, viewerExitDecision, viewerSidebar, viewerState, viewerTim
 
 async function display(path: string, key: string): Promise<void> {
 	const db = new DatabaseSync(path, { readOnly: true });
-	let top: number | undefined, tail = 0, lastCall = 0;
-	let previous: string[] = [];
+	let view: DraftView | undefined;
+	let layout: { width: number; height: number } | undefined;
 	let dismissRequested = false;
 	let phaseKey = '';
 	let phaseStartedAt = Date.now();
@@ -19,10 +19,7 @@ async function display(path: string, key: string): Promise<void> {
 	const sidebar = viewerSidebar();
 	const input = (data: Buffer) => {
 		const key = data.toString();
-		if (key === 'g') top = 0;
-		if (key === 'G' || key === '\x1b[F') top = undefined;
-		if (key === '\x1b[A' || key === 'k') top = Math.max(0, (top ?? tail) - 1);
-		if (key === '\x1b[B' || key === 'j') top = Math.min(tail, (top ?? tail) + 1);
+		if (view && layout) view = draftViewport(view, layout.width, layout.height).navigate(key);
 		if (key === '\x03' || key === '\r' || key === '\n' || key === 'q') dismissRequested = true;
 	};
 	try {
@@ -47,10 +44,10 @@ async function display(path: string, key: string): Promise<void> {
 			const row = query.get(key);
 			if (!row) return; // Pruned; no longer anything to follow.
 			const now = Date.now();
-			const diagnosis = row.kind === 'failed' ? failureDiagnostic(path, {
+			const diagnosis = row.kind === 'failed' ? presentFailure(path, {
 				runId: String(row.run_id), operationId: String(row.operation_id), attemptKey: key,
 			}, String(row.failure)) : undefined;
-			const state = viewerState(row, diagnosis && `${diagnosis} | attempt=${key}`);
+			const state = viewerState(row, diagnosis && !diagnosis.compact ? `${diagnosis.display} | attempt=${key}` : undefined);
 			const currentPhase = `${state.label}|${state.viewer}`;
 			if (currentPhase !== phaseKey) { phaseKey = currentPhase; phaseStartedAt = now; }
 			const decision = viewerExitDecision({ label: state.label, viewer: state.viewer }, { elapsedInPhaseMs: now - phaseStartedAt, ...timings });
@@ -61,20 +58,29 @@ async function display(path: string, key: string): Promise<void> {
 			const header = `${state.label}${state.timer ? ` · ${seconds}s` : ''} · ${row.role} · ${row.selected_model}\n${state.detail}`;
 			const progress = state.timer && typeof row.run_directory === 'string'
 				? readProgress(row.run_directory, String(row.name), key) : undefined;
-			const width = process.stdout.columns || 100;
-			const height = Math.max(1, (process.stdout.rows || 30) - 9);
-			if (progress && progress.calls !== lastCall) { top = undefined; lastCall = progress.calls; }
-			const draft = !state.timer || typeof row.run_directory !== 'string' ? previous : draftLines(String(row.run_directory), String(row.name), key, progress, width);
-			previous = draft;
-			tail = Math.max(0, draft.length - 1 - height);
-			const start = 1 + Math.min(top ?? tail, tail);
-			const activity = [progress && renderProgress(progress), draft.length
-				? [draft[0], state.viewer === 'dismiss' ? 'Draft incomplete' : `↑/↓ scroll · g start · G tail${top === undefined ? '' : ' (paused)'}`, ...draft.slice(start, start + height)].join('\n')
-				: live?.lines.length ? live.lines.join('\n') : live?.note].filter(Boolean).join('\n');
+			const width = process.stdout.columns || 160;
+			const incomplete = state.viewer === 'dismiss' || progress?.phase === 'failed';
+			const draft = state.timer && typeof row.run_directory === 'string'
+				? readDraft(row.run_directory, String(row.name), key, progress) : incomplete ? view?.live : undefined;
+			view = draft ? updateDraftView(view, draft, incomplete) : undefined;
+			layout = undefined;
 			const task = truncateToWidth(terminalText(String(row.current_task)).replaceAll('\n', ' '), width);
 			const countdown = decision.reason === 'dismiss-grace'
-				? `\nClosing in ${Math.ceil((timings.dismissGraceMs - (now - phaseStartedAt)) / 1000)}s · press Enter or q to close now` : '';
-			process.stdout.write('\x1b[2J\x1b[H' + terminalText(`${header}\n${stripVTControlCharacters(task)}\n\n${activity}\n`) + countdown);
+				? `Closing in ${Math.ceil((timings.dismissGraceMs - (now - phaseStartedAt)) / 1000)}s · press Enter or q to close now` : '';
+			const wrap = (text: string) => wrapTextWithAnsi(terminalText(text), width);
+			const rows = diagnosis?.compact && state.label === 'Failed'
+				? [...wrap(`${diagnosis.display}\n${header}`), stripVTControlCharacters(truncateToWidth(terminalText(`attempt=${key}`), width)), stripVTControlCharacters(task)]
+				: wrap(`${header}\n${stripVTControlCharacters(task)}`);
+			const footer = countdown ? wrap(countdown) : [];
+			if (progress) rows.push(...wrap(renderProgress(progress, now, 'detail')));
+			if (view) {
+				rows.push(...wrap(draftHeading(view.live, incomplete, now)), ...wrap(incomplete ? 'Draft incomplete' : draftControls(view)));
+				// Reserve the final newline so a full frame doesn't scroll the identity off screen.
+				const height = Math.max(1, (process.stdout.rows || 30) - rows.length - footer.length - 1);
+				if (!incomplete) layout = { width, height };
+				rows.push(...draftViewport(view, width, height).lines);
+			} else if (live) rows.push(...wrap(live.lines.length ? live.lines.join('\n') : live.note ?? ''));
+			process.stdout.write('\x1b[2J\x1b[H' + [...rows, ...footer].join('\n') + '\n');
 			await sidebar(state);
 			await sleep(Math.min(decision.delayMs, 250));
 		}

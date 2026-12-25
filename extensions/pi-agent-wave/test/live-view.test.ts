@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { renderStatus } from '../commands.ts';
 import { watchRun } from '../index.ts';
 import { readProgress, renderProgress } from '../lib/vm-progress.ts';
-import { draftLines } from '../lib/vm-draft.ts';
+import { draftControls, draftLines, draftViewport, updateDraftView } from '../lib/vm-draft.ts';
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { resolveFixtureModel } from "./support/isolated-routing.ts";
-import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { readdirSync, readFileSync, renameSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { attemptDetail, refreshAgentListLiveViews } from "../agent-list.ts";
@@ -182,6 +182,11 @@ describe("headless live view", () => {
 				});
 				assert.match(first, /running check .*8\/8 reads used, 1 repeated/);
 				assert.match(first, /Live transcript .*call 2[\s\S]*First line 🌊/);
+				for (const surface of [first, `${detail.liveOutputNote}\n${show()}`]) {
+					assert.match(surface, /stream n\/a.*milestone/);
+					assert.match(surface, /untrusted · call 2 · live text unknown[\s\S]*First line 🌊/);
+					assert.match(surface, /LIVE ·/);
+				}
 				assert.doesNotMatch(first, /Second line/);
 				const second = new Promise<string>((resolve, reject) => {
 					viewer.stdout.once('data', chunk => resolve(String(chunk)));
@@ -282,6 +287,145 @@ describe("headless live view", () => {
 		} finally { store.close(); }
 	});
 
+	test('T7: resize anchors to the same logical text; navigation never queues old drafts', () => {
+		const live = { attempt: 'a', call: 1, sequence: 1, truncated: false, entries: [{ kind: 'text', text: 'first\n0123456789abcdefghij\nlast' }] };
+		const start = updateDraftView(undefined, live);
+		const paused = draftViewport(start, 7, 2).navigate('k');
+		assert.deepEqual(draftViewport(paused, 7, 2).lines, ['│ abcde', '│ fghij']);
+		assert.deepEqual(draftViewport(paused, 10, 2).lines, ['│ 89abcdef', '│ ghij']);
+		const identical = updateDraftView(paused, { ...live, sequence: 2, visibleAt: 123, rolled: true, entries: [{ ...live.entries[0] }] });
+		assert.equal(draftControls(identical), 'PAUSED · G latest');
+		const latest = { ...live, sequence: 3, entries: [{ kind: 'tool', text: 'newest' }] };
+		const moved = draftViewport(updateDraftView(identical, latest), 7, 2).navigate('\x1b[B');
+		assert.equal(moved.frozen, live);
+		assert.match(draftControls(moved), /advancing/);
+		for (const key of ['G', '\x1b[F']) {
+			const resumed = draftViewport(moved, 7, 2).navigate(key);
+			assert.equal(resumed.frozen, undefined);
+			assert.deepEqual(draftViewport(resumed, 16, 1).lines, ['│ newest']);
+		}
+		for (const change of [{ call: 2 }, { attempt: 'b' }]) assert.equal(updateDraftView(moved, { ...latest, ...change }).frozen, undefined);
+		assert.equal(updateDraftView(moved, latest, true).frozen, undefined);
+		const empty = updateDraftView(undefined, { ...live, entries: [] });
+		assert.equal(draftViewport(empty, 7, 1).navigate('g'), empty);
+	});
+
+	test('T5/T7/T8: disposable terminal rehearsal with controlled Python publications', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'rolling-pty-')); dirs.push(dir);
+		const database = join(dir, 'graph.db');
+		const store = new GraphStore({ dbPath: database });
+		try {
+			const run = newRun(store, 'terminal');
+			const root = join(dir, 'runs', 'delegate-graph-herdr-terminal');
+			const folder = join(root, 'acpx', 'dg-liveview-thinker'); mkdirSync(folder, { recursive: true });
+			const attemptKey = registerFor(store, dir, run.runId, run.operationId, join(folder, 'cancel-acpx.sh'), 'terminal', root);
+			const capture = execFileSync('python3', ['-I', '-B', join(packageRoot, 'test/support/rolling-view.py'), process.execPath, database, attemptKey, folder], { timeout: 30000, encoding: 'utf8' });
+			assert.match(capture, /provider only[\s\S]*idle G[\s\S]*idle End[\s\S]*terminal failure/);
+			assert.doesNotMatch(attemptDetail(store, { ...run, number: 1, attemptKey }).liveOutput.join(' '), /NEXT-CALL|LATE/);
+			if (process.env.WAVE_TEST_ROLLING_CAPTURE) writeFileSync(process.env.WAVE_TEST_ROLLING_CAPTURE, capture, { flag: 'wx', mode: 0o600 });
+		} finally { store.close(); }
+	});
+
+	test('T5: independent stream, live text and milestone clocks in detail only', t => {
+		const dir = mkdtempSync(join(tmpdir(), 'clock-')); dirs.push(dir);
+		const store = new GraphStore({ dbPath: join(dir, 'graph.db') });
+		try {
+			const run = newRun(store, 'clocks');
+			const root = join(dir, 'runs', 'delegate-graph-herdr-clocks');
+			const folder = join(root, 'acpx', 'dg-liveview-thinker'); mkdirSync(folder, { recursive: true });
+			const attemptKey = registerFor(store, dir, run.runId, run.operationId, join(folder, 'cancel-acpx.sh'), 'clock', root);
+			const attempt = createHash('sha256').update(attemptKey).digest('hex');
+			const write = (file: string, data: object) => writeFileSync(join(folder, `vm-${file}.json`), JSON.stringify({ attempt, ...data }), { mode: 0o600 });
+			const milestone = (sequence: number, at: number, phase = 'provider') => write('progress', { sequence, at, phase, calls: 1, snapshot: 'inline', reads: 0, repeats: 0, correction: false, reason: null });
+			const draft = (sequence: number, visibleAt: number | null, text = '') => write('draft', { sequence, call: 1, visibleAt, entries: text ? [{ kind: 'text', text }] : [], truncated: false });
+			const show = () => {
+				const detail = attemptDetail(store, { ...run, number: 1, attemptKey });
+				return [detail.liveOutputNote, ...detail.liveOutput].join(' ');
+			};
+			t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+			milestone(1, 1000); draft(1, null);
+			assert.match(show(), /stream activity unknown.*milestone 9s ago.*no live text yet/);
+			draft(2, null); write('activity', { call: 1, lastEventAt: 9000 });
+			assert.match(show(), /stream event 1s ago.*milestone 9s ago.*no live text yet/);
+			draft(3, 10000, 'safe-clock');
+			assert.match(show(), /stream event 1s ago.*milestone 9s ago.*live text 0s ago.*safe-clock/);
+			t.mock.timers.tick(2000); draft(4, 10000, 'safe-clock');
+			write('activity', { call: 1, lastEventAt: 12000 });
+			assert.match(show(), /stream event 0s ago.*milestone 11s ago.*live text 2s ago/);
+			milestone(2, 11000);
+			assert.match(show(), /stream event 0s ago.*milestone 1s ago.*live text 2s ago/);
+			milestone(3, 12000, 'returned');
+			assert.match(show(), /stream n\/a.*milestone 0s ago.*live text 2s ago/);
+			assert.doesNotMatch(JSON.stringify([watchRun(store, run.runId), renderStatus(store, run.runId)]), /safe-clock|visibleAt|live text/);
+		} finally { store.close(); }
+	});
+
+	test('T6: invalid private draft metadata, files and ordering never revive another call', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'private-')); dirs.push(dir);
+		const folder = join(dir, 'acpx', 'test'); mkdirSync(folder, { recursive: true });
+		const target = join(folder, 'vm-draft.json');
+		const key = 'private-test';
+		const attempt = createHash('sha256').update(key).digest('hex');
+		const progress = { sequence: 1, phase: 'provider', at: 1, calls: 1, snapshot: 'inline', reads: 0, repeats: 0, correction: false, reason: null };
+		const show = (calls = 1) => draftLines(dir, 'test', key, { ...progress, calls }, 100).join(' ');
+		let sequence = 0;
+		const write = (changes: object, text = 'SAFE') => writeFileSync(target, JSON.stringify({ attempt, call: 1, sequence: ++sequence, truncated: false, entries: [{ kind: 'text', text }], ...changes }), { mode: 0o600 });
+		assert.match(show(), /live text unknown.*No activity yet/);
+		for (const visibleAt of [undefined, -1, 0, 1.2, 'BAD', Date.now() + 60000, Number.MAX_SAFE_INTEGER + 1]) {
+			write({ visibleAt, rolled: 'BAD', omitted: 1 });
+			assert.match(show(), /live text unknown.*SAFE/);
+			assert.doesNotMatch(show(), /BAD|omitted/);
+		}
+		write({ rolled: true, omitted: true, truncated: true });
+		assert.match(show(), /older output omitted.*some content omitted/);
+		for (const changes of [{ attempt: 'wrong' }, { call: 2 }, { sequence: 1 }]) {
+			write(changes, 'BAD'); assert.match(show(), /SAFE/);
+		}
+		write({}, 'BAD'); chmodSync(target, 0o644); assert.match(show(), /SAFE/);
+		chmodSync(target, 0o600); renameSync(target, target + '.copy'); symlinkSync(target + '.copy', target);
+		assert.match(show(), /SAFE/); rmSync(target);
+		for (const invalid of ['{', ' '.repeat(104001)]) {
+			writeFileSync(target, invalid, { mode: 0o600 }); assert.match(show(), /SAFE/);
+		}
+		assert.match(show(2), /live text unknown.*No activity yet/);
+		write({}, 'BAD'); assert.doesNotMatch(show(), /SAFE|BAD/);
+	});
+
+	test('T3/T4: every Python publication is readable and safe in the terminal', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'rolling-')); dirs.push(dir);
+		const name = 'dg-rolling';
+		const folder = join(dir, 'acpx', name); mkdirSync(folder, { recursive: true });
+		const key = 'rolling-key';
+		const attempt = createHash('sha256').update(key).digest('hex');
+		writeFileSync(join(folder, 'vm-progress.json'), JSON.stringify({ attempt, sequence: 1, phase: 'provider', at: 1, calls: 1, snapshot: 'indexed', reads: 0, repeats: 0, correction: false, reason: null }), { mode: 0o600 });
+		const progress = readProgress(dir, name, key);
+		assert.ok(progress);
+		execFileSync('python3', ['-I', '-B', join(packageRoot, 'test/support/vm/test_dispatch.py'), '--transcript', folder, attempt]);
+		const target = join(folder, 'vm-draft.json');
+		const files = readdirSync(folder).filter(file => /^\d+$/.test(file)).sort((a, b) => Number(a) - Number(b));
+		assert.ok(files.length > 256);
+		let output = '';
+		for (const file of files) {
+			// No cached predecessor may hide a rejected snapshot.
+			draftLines(dir, name, key, { ...progress, phase: 'finished' }, 100);
+			renameSync(join(folder, file), target);
+			const raw = readFileSync(target);
+			assert.ok(raw.length <= 104000);
+			const { entries } = JSON.parse(raw.toString());
+			assert.ok(entries.length <= 256);
+			const lines = draftLines(dir, name, key, progress, 100);
+			assert.equal(lines.filter(line => /^[→←·]/.test(line)).length, entries.length);
+			output = lines.join('\n');
+			assert.ok(!/CANARY|\x1b|\u202e|[\ud800-\udfff]/u.test(output));
+		}
+		assert.ok(output.includes('final-marker') && output.includes('safe-end'));
+		for (const entries of [[{ kind: 'text', text: '\ud800' }], Array(257).fill({ kind: 'text', text: 'bad' })]) {
+			draftLines(dir, name, key, { ...progress, phase: 'finished' }, 100);
+			writeFileSync(target, JSON.stringify({ attempt, sequence: 1, call: 1, entries, truncated: false }));
+			assert.ok(draftLines(dir, name, key, progress, 100).includes('No activity yet'));
+		}
+	});
+
 	test('the transcript renders every frame kind and labels truncation', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'live-transcript-')); dirs.push(dir);
 		const name = 'dg-transcript';
@@ -310,5 +454,17 @@ describe("headless live view", () => {
 		assert.match(show(), /No activity yet/);
 		write([{ kind: 'text', text: 'x\n' }], true, 3);
 		assert.match(show(), /truncated/);
+	});
+
+	test('T8: broker failure keeps the last incomplete draft, never later publications', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'failed-')); dirs.push(dir);
+		const folder = join(dir, 'acpx', 'test'); mkdirSync(folder, { recursive: true });
+		const key = 'failed-preview';
+		const attempt = createHash('sha256').update(key).digest('hex');
+		const progress = { sequence: 1, phase: 'failed', at: 1, calls: 1, snapshot: 'inline', reads: 0, repeats: 0, correction: false, reason: null };
+		const write = (sequence: number, text: string) => writeFileSync(join(folder, 'vm-draft.json'), JSON.stringify({ attempt, sequence, call: 1, truncated: false, entries: [{ kind: 'text', text }] }), { mode: 0o600 });
+		const show = () => draftLines(dir, 'test', key, progress, 80).join(' ');
+		write(1, 'last-safe'); assert.match(show(), /incomplete.*last-safe/);
+		write(2, 'late'); assert.match(show(), /incomplete.*last-safe/);
 	});
 });

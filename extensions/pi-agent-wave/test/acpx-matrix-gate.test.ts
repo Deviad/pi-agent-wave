@@ -28,6 +28,13 @@ test('requires exact routes on the specified adapters before probing', () => {
 		assert.throws(() => matrixRoutes({ ...env, PI_WAVE_MATRIX_PI: model }), /PI_WAVE_MATRIX_PI/);
 	}
 });
+test('release requires the two pinned Pi models; smoke never adds a paid route', () => {
+	const release = { ...env, PI_WAVE_MATRIX_PI: 'alibaba/deepseek-v4.1-flash-1214', PI_WAVE_MATRIX_QWEN: 'alibaba/qwen4-max' };
+	assert.equal(matrixRoutes(release).length, 3);
+	assert.deepEqual(matrixRoutes(release, true).map(r => r.adapter), ['pi', 'pi', 'codex', 'claude']);
+	assert.throws(() => matrixRoutes({ ...release, PI_WAVE_MATRIX_QWEN: 'alibaba/qwen3.8-flash' }, true));
+	assert.throws(() => matrixRoutes({ ...release, PI_WAVE_MATRIX_PI: release.PI_WAVE_MATRIX_QWEN }, true));
+});
 test('a blocked preflight starts no workers; a failed execution stops the matrix', () => {
 	const calls: string[] = [];
 	assert.throws(() => runRoutes(routes, true, (route, mode) => {
