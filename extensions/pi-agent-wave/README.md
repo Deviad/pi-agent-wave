@@ -602,7 +602,7 @@ Execution is ACPX-only. Headless runs without Herdr. `auto` selects Herdr only w
 
 Before launch, the credential store of the agent that will execute the model is preflighted:
 
-- `openai-codex/*` checks `CODEX_HOME/auth.json` for `OPENAI_API_KEY` or `tokens.access_token`; the printed remedy is `codex logout && codex login`.
+- `openai-codex/*` needs `tokens.access_token` in `CODEX_HOME/auth.json` (default `~/.codex/auth.json`), not Pi OAuth or an API key. Doctor and preflight are offline: a JWT expiring within 60 seconds needs a refresh token. Opaque tokens have no local expiry check. Dispatch alone locks `auth.lock`, rereads the store, and if needed renews once via the standard OpenAI Codex OAuth endpoint. This requires a private, owner-writable regular file and a writable Codex home. Wave atomically saves the rotated credentials with mode 0600 and stages only the access token. On failure, check the file permissions and run `codex login` in that same home. Renewal does not replay a failed request or update already-running workers.
 - `claude-code/*` needs a private `claude-code` OAuth entry in `$PI_CODING_AGENT_DIR/auth.json` (default `~/.pi/agent/auth.json`).
 - Every other model runs on Pi and is checked with `pi auth check --provider <p> --json --no-refresh` under the supervisor's real home.
 

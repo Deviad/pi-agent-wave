@@ -2,6 +2,10 @@
 
 Native proposal compatibility (US-005): Qwen's mixed replies may contain a valid call. After excluding thinking, `vm_proposal.decode` accepts exactly one string-valued text block alongside exactly one native tool call in either order, on any native route. Ignore that text for execution, never parse it or fall back to it. Do not mutate the message. Apply all ordinary stream, raw argument, schema and authorization gates unchanged. Keep single-block handling, JSON-only transport, prompts, rejection history and correction budgets unchanged. T10 requires repeated valid pairs to pass without correction and invalid calls to fail identically to standalone calls; no other new shape may pass. Live improvement still requires matched evidence.
 
+## Codex file-store renewal
+
+Use `CODEX_HOME/auth.json` (default `~/.codex/auth.json`). Read JWT exp only for scheduling; it proves no authenticity. Keep opaque legacy access tokens compatible; reject malformed JWT expiry. At 60 seconds remaining or less, read-only preflight requires a refresh token. At dispatch acquire bounded `auth.lock`, reread, refresh once if still needed via the fixed Codex OAuth endpoint and public CLI client, validate fresh expiry and account continuity, preserve unrelated fields and any rotated tokens, and atomically replace an unchanged owner-only store with mode 0600. No automatic replay, redirect, CLI login, external override or API-key fallback. Fail closed with sanitized login guidance. Stage only the access token. Test offline using temporary homes, stub HTTP, racing writers and actual worker preparation. No live login or refresh as part of tests.
+
 ## Provider proposal evidence v1
 
 Adopt [FR-1–FR-9, designs A–E and gates T1–T11](tasks/prd-provider-proposal-reliability.md) in order. Only matching terminal `vmFailure` establishes `proposal.invalid`; preserve guest detail, secondary settlement events and exact legacy rejection keys. No migration. Diagnostics are observational, never model input or authority for validation, deadlines, corrections, retries, launch, integration, recovery or decisions.

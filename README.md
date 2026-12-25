@@ -255,6 +255,8 @@ Ordinary repository workers can run up to three interactive checks in fresh VMs 
 
 AgentFS is not required for new runs. See the [VM configuration and disclosure limits](extensions/pi-agent-wave/README.md#restricted-vm-dispatch) before dispatch.
 
+Codex VM workers use the Codex CLI file store, not Pi’s login. Dispatch automatically renews expiring OAuth tokens under a lock. If renewal fails, run `codex login` in the same `CODEX_HOME`. See [credentials and configuration](extensions/pi-agent-wave/README.md#credentials-and-configuration).
+
 Claude VM workers use Pi’s `claude-code` OAuth subscription. If needed, sign in with `/login claude-code` in Pi. Dispatch renews expired credentials through Pi on the host. No separate setup file or API-key fallback is used.
 
 ## 2. Install pi-agent-wave

@@ -14,6 +14,24 @@ import { requireRuntime } from "../require-runtime.ts";
 const ROUTE_MODELS = ["openai-codex/gpt-6-astra", "claude-code/claude-opus-5", "alibaba/qwen3.8-flash", "z.ai-sub/glm-5.2", "lmstudio/qwen3.6-27b-mlx"];
 
 describe("doctor ACPX and VM readiness", () => {
+	test('Codex expiry check distinguishes refreshable and unusable without renewing', (t) => {
+		const home = mkdtempSync(join(tmpdir(), 'codex-store-'));
+		const original = process.env.CODEX_HOME;
+		t.after(() => {
+			if (original === undefined) delete process.env.CODEX_HOME;
+			else process.env.CODEX_HOME = original;
+			rmSync(home, { recursive: true, force: true });
+		});
+		process.env.CODEX_HOME = home;
+		function inspect(exp: number, refresh?: string) {
+			const access = `fixture.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.fixture`;
+			writeFileSync(join(home, 'auth.json'), JSON.stringify({ tokens: { access_token: access, refresh_token: refresh } }), { mode: 0o600 });
+			return inspectRouteCredential('codex', ROUTE_MODELS[0], home);
+		}
+		assert.equal(inspect(1).usable, false);
+		assert.deepEqual(inspect(1, 'fixture'), { usable: true, kind: 'oauth-refresh-required' });
+		assert.equal(inspect(Math.floor(Date.now() / 1000) + 3600).kind, 'chatgpt');
+	});
 	test("Claude requires Pi OAuth, not an API key, and reports pending refresh offline", () => {
 		const root = mkdtempSync(join(tmpdir(), "claude-doctor-"));
 		try {

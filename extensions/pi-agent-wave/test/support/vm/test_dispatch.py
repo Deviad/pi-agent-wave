@@ -1596,6 +1596,8 @@ class MandatoryVM(unittest.TestCase):
                 path.write_text(json.dumps(event))
                 self.assertIsNone(core.vm_provider_failure(resource))
 
+
+class ProviderPreparation(unittest.TestCase):
     def test_vm_credentials_match_stream_requirements(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             root = Path(tmp)
@@ -1708,6 +1710,88 @@ class MandatoryVM(unittest.TestCase):
             os.environ['PI_CLAUDE_OAUTH_TOKEN_FILE'] = str(store)
             with self.assertRaises(core.DelegateError):
                 core.preflight_agent_credentials('claude', 'claude-code', model, root)
+
+    def test_codex_expiry_and_rotation(self):
+        import base64
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        def jwt(exp, account='acct'):
+            claims = {'exp': exp, 'https://api.openai.com/auth': {'chatgpt_account_id': account}}
+            return 'test.' + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + '.test'
+
+        with tempfile.TemporaryDirectory() as tmp, patch('http.client.HTTPSConnection') as http:
+            root = Path(tmp)
+            home = root / '.codex'
+            home.mkdir()
+            source = home / 'auth.json'
+            expired = {'tokens': {'access_token': jwt(1), 'account_id': 'acct'}, 'other': 'keep'}
+            source.write_text(json.dumps(expired))
+            source.chmod(0o600)
+            model = 'openai-codex/gpt-5.6-luna'
+            with patch.dict(os.environ, {'CODEX_HOME': str(home)}):
+                def check():
+                    return core.preflight_agent_credentials('codex', 'openai-codex', model, root)
+
+                with self.assertRaisesRegex(core.DelegateError, 'codex login'):
+                    check()
+                expired['tokens']['refresh_token'] = 'SYNTHETIC_OLD'
+                expired['tokens']['oauth_provenance'] = {'issuer': 'https://auth.openai.com', 'client_id': 'app_EMoamEEZ73f0CkXaXp7hrann'}
+                before = json.dumps(expired)
+                source.write_text(before)
+                self.assertEqual(check(), 'oauth-refresh-required')
+                http.assert_not_called()
+                self.assertEqual(source.read_text(), before)
+                response = http.return_value.getresponse.return_value
+                response.status = 401
+                with self.assertRaisesRegex(core.DelegateError, 'codex login') as failure:
+                    core.copy_codex_token(source, root / 'not-staged')
+                self.assertNotIn('SYNTHETIC', str(failure.exception))
+                self.assertFalse((root / 'not-staged').exists())
+                self.assertEqual(source.read_text(), before)
+                response.status = 200
+                fresh = jwt(int(time.time()) + 3600)
+                for invalid in [jwt(1), jwt(int(time.time()) + 3600, 'different'), 'bad', 'bad.jwt.token']:
+                    response.read.return_value = json.dumps({'access_token': invalid}).encode()
+                    with self.assertRaises(core.DelegateError):
+                        core.copy_codex_token(source, root / 'not-staged')
+                    self.assertEqual(source.read_text(), before)
+                response.read.return_value = json.dumps({'access_token': fresh, 'refresh_token': 'SYNTHETIC_NEW', 'id_token': 'new-id'}).encode()
+                # A writer not cooperating with auth.lock must not lose a newer login.
+                replacement = json.dumps({'tokens': {'access_token': fresh}})
+                def replace_during_request(*args):
+                    source.write_text(replacement)
+                    return response.read.return_value
+
+                response.read.side_effect = replace_during_request
+                with self.assertRaises(core.DelegateError):
+                    core.copy_codex_token(source, root / 'not-staged')
+                self.assertEqual(source.read_text(), replacement)
+                self.assertFalse((root / 'not-staged').exists())
+                source.write_text(before)
+                response.read.side_effect = None
+                http.reset_mock()
+
+                def prepare(i):
+                    env, _ = core.provider_runtime_environment(root / f'attempt{i}', root / f'home{i}', root, model)
+                    return json.loads((Path(env['CODEX_HOME']) / 'auth.json').read_bytes())
+
+                with ThreadPoolExecutor(2) as pool:
+                    staged = list(pool.map(prepare, range(2)))
+                self.assertEqual(staged, [{'tokens': {'access_token': fresh}}] * 2)
+                http.assert_called_once()
+                self.assertEqual(http.call_args.args[0], 'auth.openai.com')
+                self.assertEqual(http.return_value.request.call_args.args[:2], ('POST', '/oauth/token'))
+                from urllib.parse import parse_qs
+                self.assertEqual(parse_qs(http.return_value.request.call_args.args[2]), {
+                    'grant_type': ['refresh_token'], 'refresh_token': ['SYNTHETIC_OLD'],
+                    'client_id': ['app_EMoamEEZ73f0CkXaXp7hrann']})
+                saved = json.loads(source.read_text())
+                self.assertEqual(saved['tokens']['refresh_token'], 'SYNTHETIC_NEW')
+                self.assertEqual(saved['tokens']['id_token'], 'new-id')
+                self.assertEqual(saved['other'], 'keep')
+                self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(check(), 'chatgpt')
 
     def test_codex_minimal_credentials(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):

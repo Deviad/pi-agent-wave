@@ -30,6 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from cleanup_tree import remove_run_tree
+import codex_oauth
 from stream_endpoint import probe_stream_endpoint
 
 RESOLVER = SCRIPT_DIR / "resolve-model.mjs"
@@ -741,6 +742,11 @@ def preflight_agent_credentials(agent: str, provider: str, model: str, real_home
             raise DelegateError(f'worker preflight: codex agent credential is not an object for {model} ({auth}); run: {remedy}')
         tokens = payload.get("tokens")
         if isinstance(tokens, dict) and isinstance(tokens.get('access_token'), str) and tokens['access_token'].strip():
+            try:
+                if codex_oauth.refresh_required(tokens):
+                    return 'oauth-refresh-required'
+            except (ValueError, TypeError, RecursionError):
+                raise DelegateError('worker preflight: Codex OAuth expired or invalid; run codex login') from None
             return str(payload.get("auth_mode") or "chatgpt")
         raise DelegateError(f'worker preflight: codex agent credential for {model} requires tokens.access_token ({auth}); run: {remedy}')
     if agent == "claude":
@@ -830,11 +836,10 @@ def snapshot_codex_model(real_home: Path, destination: Path, model: str) -> dict
 
 def copy_codex_token(source: Path, destination: Path) -> dict[str, str]:
     try:
-        token = json.loads(source.read_bytes())['tokens']['access_token']
-    except (ValueError, KeyError, TypeError, OSError) as error:
-        raise DelegateError('Codex credential unavailable after preflight') from error
-    if not isinstance(token, str) or not token.strip():
-        raise DelegateError('invalid Codex access token')
+        token = codex_oauth.access_for_dispatch(source)
+    except Exception:
+        # Never propagate OAuth response bodies, token values or network diagnostics.
+        raise DelegateError('worker preflight: Codex OAuth renewal failed; run codex login') from None
     return materialize_credential_file(destination, json.dumps({'tokens': {'access_token': token}}))
 
 

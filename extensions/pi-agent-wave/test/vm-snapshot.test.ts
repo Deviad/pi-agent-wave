@@ -174,11 +174,12 @@ assert derive_delta(s,['note','image'],t,None,protected=protected)['owned']['ima
 
 for (const [file, ...checks] of [
 	["test_replay.py", "Recovery"],
-	["test_dispatch.py", "MandatoryVM", "StoppedCollection"],
+	["test_dispatch.py", "MandatoryVM"],
+	["test_dispatch.py", "ProviderPreparation", "StoppedCollection"],
 	["test_failure.py", "FailureCause"],
 	["test_transfer.py", "Transport.test_refuse_ambiguous_frames", "Transport.test_authenticate_before_parsing"],
 ]) {
-	test(`VM recovery: ${file} without provider or boot`, () => {
+	test(`VM recovery: ${file} without provider or boot (${checks.join(', ')})`, () => {
 		execFileSync("python3", ["-I", "-B", join(import.meta.dirname, "support/vm", file), ...checks], { stdio: "pipe", timeout: 30_000 });
 	});
 }

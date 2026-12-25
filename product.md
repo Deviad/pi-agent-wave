@@ -2,6 +2,10 @@
 
 Native VM replies can pair one tool call with one text block. Only the validated call can act; commentary is never a second proposal. Parallel calls remain invalid. JSON-only replies still require one text envelope.
 
+## Codex worker OAuth
+
+Wave checks Codex CLI token expiry before worker launch. Doctor never refreshes. Dispatch renews expiring credentials in the selected Codex file store and blocks with a login remedy on failure, without starting inference or falling back to Pi credentials.
+
 ## Provider proposal reliability (phased contract)
 
 [Provider proposal reliability](tasks/prd-provider-proposal-reliability.md) FR-1–FR-9 governs this rollout. Operators should see the verified terminal cause first, separately from earlier rejected replies, correction progress and graph retries. Preserve guest and secondary settlement diagnostics. Show ordered block shapes, counts or overflow and actual correction outcomes only when known, bound to the exact attempt and frozen route. A corrected reply passing validation is not task success. The historical failure shape is unknown.

@@ -76,8 +76,24 @@ export function inspectRouteCredential(agent, model, agentDir) {
 		if (!existsSync(auth)) return { usable: false, reason: `no credential at ${auth}; run codex logout && codex login` };
 		let payload;
 		try { payload = JSON.parse(readFileSync(auth, "utf8")); } catch { return { usable: false, reason: `credential at ${auth} is not parseable JSON; run codex logout && codex login` }; }
-		if (typeof payload?.tokens?.access_token === "string" && payload.tokens.access_token.trim()) return { usable: true, kind: String(payload.auth_mode || "chatgpt") };
-		return { usable: false, reason: `credential at ${auth} requires tokens.access_token; run codex logout && codex login` };
+		const access = payload?.tokens?.access_token;
+		const invalid = { usable: false, reason: `credential at ${auth} requires tokens.access_token with valid expiry or renewal; run codex login` };
+		if (typeof access !== 'string' || !/^[!-~]+$/.test(access)) return invalid;
+		if (access.includes('.')) {
+			const parts = access.split('.');
+			if (parts.length !== 3 || !/^[\w-]+$/.test(parts[1])) return invalid;
+			try {
+				const { exp } = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+				if (!Number.isSafeInteger(exp) || exp <= 0) return invalid;
+				if (exp <= Date.now() / 1000 + 60) {
+					const provenance = payload.tokens.oauth_provenance;
+					if (provenance != null && (provenance.issuer !== 'https://auth.openai.com' || provenance.client_id !== 'app_EMoamEEZ73f0CkXaXp7hrann')) return invalid;
+					const refresh = payload.tokens.refresh_token;
+					return typeof refresh === 'string' && /^[!-~]+$/.test(refresh) ? { usable: true, kind: 'oauth-refresh-required' } : invalid;
+				}
+			} catch { return invalid; }
+		}
+		return { usable: true, kind: String(payload.auth_mode || 'chatgpt') };
 	}
 	const missing = { usable: false, reason: "Pi claude-code OAuth required; sign in to claude-code in Pi" };
 	try {
