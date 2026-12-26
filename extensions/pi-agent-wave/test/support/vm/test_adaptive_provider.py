@@ -19,7 +19,9 @@ class Provider(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'pid'
             argv = [sys.executable, '-I', '-B', '-c',
-                    'import sys,os,time,signal\nopen(sys.argv[1],"w").write(str(os.getpid()))\n' + code, str(path)]
+                    'import sys,os,time,signal\n'
+                    'with open(sys.argv[1]+".tmp","w") as f: f.write(str(os.getpid()))\n'
+                    'os.replace(sys.argv[1]+".tmp",sys.argv[1])\n' + code, str(path)]
             events = []
             result = ProviderRunner().run(argv, 'fixture', {}, (), controller,
                                           lambda: cancel and path.exists(), events.extend)
