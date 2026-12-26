@@ -33,8 +33,7 @@ function fixture(t: TestContext, sources: { key: string; mode?: string; minNavig
 		overrideTransport?: TransportPort) {
 		const transport: TransportPort = async ({ url, beforeSend, signal }) => {
 			beforeSend();
-			if (url.pathname === '/robots.txt') return { status: 200, contentType: 'text/plain',
-				body: Buffer.from('User-agent: *\nAllow: /\n') };
+			assert.equal(url.pathname, '/items');
 			return { status: 200, contentType: 'application/json', body: Buffer.from(await body(url.hostname, signal)) };
 		};
 		const deliveries: string[] = [];
@@ -51,11 +50,18 @@ function fixture(t: TestContext, sources: { key: string; mode?: string; minNavig
 const pair = [{ key: 'first' }, { key: 'second' }];
 const item = '[{"id":"one"}]';
 
-test('impossible navigation waits spend no DNS and do not starve a shorter empty source', async t => {
+test('a long navigation interval does not delay a first read or starve a second empty source', async t => {
 	const { snapshot, hosts } = fixture(t, [{ key: 'slow', minNavigationIntervalMs: 30000 }, { key: 'fast' }]);
 	const reply = await snapshot(() => '[]');
-	assert.deepEqual(hosts, ['fast.example', 'fast.example']);
-	assert.deepEqual(reply, { status: 'partial', records: [], gaps: ['timeout'], nextPage: null });
+	assert.deepEqual(hosts, ['slow.example', 'fast.example']);
+	assert.deepEqual(reply, { status: 'complete', records: [], gaps: [], nextPage: null });
+});
+
+test('an unavailable reader spends no DNS and does not starve a later empty source', async t => {
+	const { snapshot, hosts } = fixture(t, [{ key: 'browser', mode: 'rendered' }, { key: 'fast' }]);
+	const reply = await snapshot(() => '[]');
+	assert.deepEqual(hosts, ['fast.example']);
+	assert.deepEqual(reply, { status: 'partial', records: [], gaps: ['reader_unavailable'], nextPage: null });
 });
 
 test('expired or invalid deadlines block before DNS; a missing approval fails closed', async t => {

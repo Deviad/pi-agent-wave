@@ -1,5 +1,7 @@
 # pi-agent-wave — Product Description
 
+Approved public website reads skip robots.txt entirely. This preference does not grant access to new domains or override site access controls.
+
 ### Staged Pi integration
 
 The operator can rehearse the public gateway locally with `/wave-web rehearse` without enabling web access or changing policy. The fixture proves local wiring, not live access or permission to submit.

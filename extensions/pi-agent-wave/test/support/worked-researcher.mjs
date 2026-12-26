@@ -14,7 +14,6 @@ const hook = registerHooks({ load(url, context, next) {
 const { WebPolicyWriter, readWebPolicy } = await import(lib + 'web-policy.ts');
 const { PublicGateway } = await import(lib + 'public-gateway.ts');
 const { sourceProfile } = await import(lib + 'collection-profile.ts');
-const { permitsPublicRead } = await import(lib + 'collection-robots.ts');
 const { discoveryLink } = await import(lib + 'discovery-link.ts');
 const { ActionCoordinator } = await import(lib + 'action-coordinator.ts');
 const { ActionStore } = await import(lib + 'action-store.ts');
@@ -51,22 +50,14 @@ function reader(open) {
 			connections.push(url.href);
 			beforeSend();
 			assert.equal(address, '8.8.8.8');
-			if (url.pathname === '/robots.txt') return { status: 200, contentType: 'text/plain',
-				body: Buffer.from('User-agent: *\nAllow: /\n') };
 			const key = sourceOf(url.href);
 			reads.push(key);
 			if (key === 'redirect') return { status: 302, location: 'https://127.0.0.1/', body: Buffer.alloc(0) };
 			return { status: 200, contentType: 'application/json', body: Buffer.from(JSON.stringify(fixtures[key])) };
 		} };
-	const permitted = new Set();
-	const robots = new PublicGateway({ ...options, authorize: (_, url) => allowed(url) });
-	const pages = new PublicGateway({ ...options, authorize: (key, url) => permitted.has(key) && allowed(url) });
+	const pages = new PublicGateway({ ...options, authorize: (_, url) => allowed(url) });
 	async function fetchPage(url) {
 		const source = sourceOf(url);
-		time += 1000;
-		const rules = await robots.robots(source);
-		assert.ok(permitsPublicRead(Buffer.from(rules.body).toString()));
-		permitted.add(source);
 		time += 1000;
 		return JSON.parse(Buffer.from((await pages.read({ source, page: 1 })).body).toString());
 	}
@@ -112,10 +103,11 @@ async function research(open) {
 		citations.push(citation);
 	}
 	assert.deepEqual(citations.map(c => c.excerpt), open ? ['Alpha', 'Beta'] : ['Alpha']);
+	assert.deepEqual(connections, open ? [urls.search, urls.docs, urls.related] : [urls.search, urls.docs]);
 	if (open) {
 		const before = connections.length;
 		await assert.rejects(fetchPage(urls.redirect), { code: 'redirect_denied' });
-		assert.deepEqual(connections.slice(before), ['https://docs.example.org/robots.txt', urls.redirect]);
+		assert.deepEqual(connections.slice(before), [urls.redirect]);
 		return 'redirect_denied';
 	}
 	const [first] = citations;

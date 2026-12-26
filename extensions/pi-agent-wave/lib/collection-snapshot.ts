@@ -57,8 +57,7 @@ export async function readCollectionSnapshot(options: Snapshot, deliver: (json: 
 		for (const profile of approval.profiles) {
 			if (signal.aborted) break;
 			if (profile.mode === 'rendered') { gaps.add('reader_unavailable'); continue; }
-			const remaining = Math.min(profile.timeoutMs, deadline - Date.now());
-			if (timeout.signal.aborted || remaining <= profile.minNavigationIntervalMs) {
+			if (timeout.signal.aborted || Date.now() >= deadline) {
 				gaps.add('timeout');
 				continue;
 			}

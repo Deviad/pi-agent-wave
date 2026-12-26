@@ -8,6 +8,8 @@ Browser, actions, pinned MCP tools and sharing have no user-facing enable switch
 
 ## Local web policy
 
+Approved public reads skip robots.txt entirely. The reader requests only the approved content route. Domain approvals, source grants, TLS checks, navigation intervals, request limits and site access controls still apply.
+
 In the interactive Pi terminal use `/wave-web status`, `enable`, `disable`, `mode ask_once`, `mode allow_all`, `list`, `add HOST`, `remove HOST` or `pending` (each with the `/wave-web` prefix). The initial state is disabled. `ask_once` approves only exact hosts across projects and future runs, until removed. `allow_all` requires confirmation and bypasses individual host prompts; removing a host does not override it. Use `disable` to stop access without losing approvals. Pending prompts expire after five minutes or when their originating process exits. Opening a second terminal does not revoke a live prompt. Review stale responses again.
 
 The private `wave-capabilities.sqlite` lives in the resolved Pi agent directory. Unsafe permissions, symlinks or invalid storage block use. Verify ownership and owner-only permissions; don't delete a damaged store to regain access. This command stores preferences only: no reader profile, external action or guest networking is granted by this command.

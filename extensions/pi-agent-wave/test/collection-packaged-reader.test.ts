@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 
 const lib = name => pathToFileURL(join(process.argv[2], 'lib', name + '.ts')).href;
 const modules = new Set(['collection-session', 'collection-grant', 'collection-profile', 'collection-page',
-	'collection-reader', 'collection-policy', 'collection-usage', 'collection-robots', 'public-gateway', 'public-address',
+	'collection-reader', 'collection-policy', 'collection-usage', 'public-gateway', 'public-address',
 	'web-policy', 'web-policy-store'].map(lib));
 const hook = registerHooks({ load(url, context, next) {
 	if (!modules.has(url)) return next(url, context);
@@ -60,8 +60,6 @@ async function read(name) {
 		assert.equal(address, '8.8.8.8');
 		beforeSend();
 		gets.push(url.href);
-		if (url.pathname === '/robots.txt') return { status: 200, contentType: 'text/plain',
-			body: Buffer.from('User-agent: *\nAllow: /\n') };
 		return { status: 200, contentType: mode === 'html' ? 'text/html' : 'application/json', body: Buffer.from(body) };
 	};
 	const now = Date.now;
@@ -81,8 +79,8 @@ async function read(name) {
 		return reply;
 	}
 	const url = origin + '/items' + (name === 'partial' ? '?p=1' : '');
-	assert.ok(hosts.length && hosts.every(value => value === host));
-	assert.deepEqual(gets, [origin + '/robots.txt', url], name);
+	assert.deepEqual(hosts, [host], name);
+	assert.deepEqual(gets, [url], name);
 	if (name === 'empty') {
 		assert.deepEqual(reply, { status: 'complete', records: [], gaps: [], nextPage: null });
 		return reply;
@@ -102,6 +100,8 @@ async function read(name) {
 		await new Promise(resolve => setTimeout(resolve, 1010));
 		const repeated = await readCollectionPage({ agent, digest, runId, graph: run.graph,
 			request: { source: 'catalog', page: 2 }, resolve, transport, signal: new AbortController().signal });
+		assert.deepEqual(hosts, [host, host], name);
+		assert.deepEqual(gets, [url, origin + '/items?p=2'], name);
 		assert.deepEqual(repeated.gaps, ['repeated_page']);
 		assert.deepEqual(repeated.records, []);
 		assert.equal(repeated.nextPage, null);

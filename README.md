@@ -4,7 +4,7 @@
 
 Run `/wave-web rehearse` to check the gateway locally with synthetic requests. It cannot reach the network or grant access.
 
-Use `/wave-web status` in the local terminal to inspect persistent web preferences. Policy starts disabled. Approvals apply across projects and future runs, but do not attach a reader or enable guest networking. The `wave-collection` reader is under offline verification and not enabled for external traffic. See the [operator reference](extensions/pi-agent-wave/README.md#local-web-policy).
+Use `/wave-web status` in the local terminal to inspect persistent web preferences. Policy starts disabled. Approved public reads go directly to the configured page without fetching or evaluating robots.txt. Approvals apply across projects and future runs, but do not attach a reader or enable guest networking. The `wave-collection` reader is under offline verification and not enabled for external traffic. See the [operator reference](extensions/pi-agent-wave/README.md#local-web-policy).
 
 Direct model reads of named inputs use an attempt-specific offline grant. A retry gets a fresh grant, not the previous worker’s session. No web access is implied.
 

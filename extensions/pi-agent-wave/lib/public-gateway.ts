@@ -14,7 +14,7 @@ export interface GatewayOptions {
 	profiles: readonly SourceProfile[];
 	resolve: ResolverPort;
 	transport: TransportPort;
-	/** Synchronously check current attachment, robots and policy. Only literal true permits use. */
+	/** Synchronously check current attachment and policy. Only literal true permits use. */
 	authorize: (source: string, href: string, stage: Stage) => boolean;
 	deadline: number;
 	now?: () => number;
@@ -52,10 +52,10 @@ function exactRedirect(location: string | undefined, target: URL) {
 	return raw === target.href || raw === target.pathname + target.search;
 }
 
-function validateResult(response: Awaited<ReturnType<TransportPort>>, profile: SourceProfile, robots: boolean) {
+function validateResult(response: Awaited<ReturnType<TransportPort>>, profile: SourceProfile) {
 	if (response.status === 429) throw failure('rate_limited');
 	if (response.status !== 200) throw failure('http_error');
-	const mime = robots ? 'text/plain' : profile.mode === 'json' ? 'application/json' : 'text/html';
+	const mime = profile.mode === 'json' ? 'application/json' : 'text/html';
 	if (response.contentType.split(';', 1)[0]?.trim().toLowerCase() !== mime) throw failure('unsupported_type');
 	if (!response.body.byteLength) throw failure('empty');
 	return { body: response.body, contentType: mime };
@@ -80,20 +80,11 @@ export class PublicGateway {
 		} catch { throw failure('invalid_profile'); }
 	}
 
-	read(value: unknown, signal?: AbortSignal) {
-		return this.#read(value, false, signal);
-	}
-
-	robots(source: string, signal?: AbortSignal) {
-		return this.#read({ source, page: 1 }, true, signal);
-	}
-
-	async #read(value: unknown, robots: boolean, signal?: AbortSignal) {
+	async read(value: unknown, signal?: AbortSignal) {
 		let query: ReturnType<typeof authorizedQuery>;
 		try { query = authorizedQuery(this.#options.profiles, value); }
 		catch { throw failure('invalid_query'); }
-		const { profile } = query;
-		const url = robots ? new URL('/robots.txt', profile.origin) : query.url;
+		const { profile, url } = query;
 		const start = this.#now();
 		const deadline = Math.min(this.#options.deadline, start + profile.timeoutMs);
 		if (signal?.aborted) throw failure('cancelled');
@@ -132,7 +123,7 @@ export class PublicGateway {
 			}
 		};
 		try {
-			const response = await Promise.race([this.#navigate(profile, url, controller.signal, check, robots), stopped]);
+			const response = await Promise.race([this.#navigate(profile, url, controller.signal, check), stopped]);
 			return { ...response, profile: structuredClone(profile), page: query.page };
 		} finally {
 			clearTimeout(timer);
@@ -141,8 +132,8 @@ export class PublicGateway {
 		}
 	}
 
-	async #navigate(profile: SourceProfile, url: URL, signal: AbortSignal, check: (stage: Stage) => void, robots: boolean) {
-		let remaining = robots ? Math.min(65536, profile.maxDecodedBytes) : profile.maxDecodedBytes;
+	async #navigate(profile: SourceProfile, url: URL, signal: AbortSignal, check: (stage: Stage) => void) {
+		let remaining = profile.maxDecodedBytes;
 		for (let hop = 0; ; hop++) {
 			if (hop >= profile.maxBrowserRequests) throw failure('request_limit');
 			check('dns');
@@ -157,11 +148,11 @@ export class PublicGateway {
 			remaining -= response.body.byteLength;
 			if (remaining < 0) throw failure('overflow');
 			if (![301, 302, 303, 307, 308].includes(response.status)) {
-				const result = validateResult(response, profile, robots);
+				const result = validateResult(response, profile);
 				check('delivery');
 				return result;
 			}
-			if (robots || !exactRedirect(response.location, url)) throw failure('redirect_denied');
+			if (!exactRedirect(response.location, url)) throw failure('redirect_denied');
 			if (hop >= this.#options.maxRedirects) throw failure('redirect_limit');
 			if (!remaining) throw failure('overflow');
 			check('redirect');

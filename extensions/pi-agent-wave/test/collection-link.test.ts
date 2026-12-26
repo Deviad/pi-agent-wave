@@ -31,12 +31,11 @@ function fixture(t: TestContext, paged = false, freshnessMs = 60000) {
 		operation: 'search', attempt: `${runId}:search:1`, epoch: randomUUID().replaceAll('-', ''),
 		service: 'wave-collection', method: 'snapshot', expires: Date.now() + 30000 };
 	const calls: string[] = [];
-	const state: { current: unknown; body: string; robots: string } = { current: { ...binding }, body: paged ? '[{"id":"one"}]' : '[]', robots: 'Allow: /' };
+	const state: { current: unknown; body: string; status: number } = { current: { ...binding }, body: paged ? '[{"id":"one"}]' : '[]', status: 200 };
 	const transport: TransportPort = async ({ url, beforeSend }) => {
 		beforeSend();
 		calls.push(url.pathname);
-		return url.pathname === '/robots.txt' ? { status: 200, contentType: 'text/plain', body: Buffer.from(`User-agent: *\n${state.robots}\n`) }
-			: { status: 200, contentType: 'application/json', body: Buffer.from(state.body) };
+		return { status: state.status, contentType: 'application/json', body: Buffer.from(state.body) };
 	};
 	const controller = new AbortController();
 	const attachment = new AbortController();
@@ -74,7 +73,7 @@ test('real partial snapshot is cached only under current attachment and unchange
 	writer.change(2, { kind: 'disable' });
 	writer.change(3, { kind: 'enable', confirmed: true });
 	assert.deepEqual((await read(link)).gaps, ['source_denied']);
-	assert.deepEqual(calls, ['DNS', '/robots.txt', 'DNS', '/items']);
+	assert.deepEqual(calls, ['DNS', '/items']);
 });
 
 test('cache replay rechecks current epoch, cancellation, expiry and freshness without new I/O', async t => {
@@ -87,7 +86,7 @@ test('cache replay rechecks current epoch, cancellation, expiry and freshness wi
 	assert.deepEqual((await read(links[3])).gaps, ['source_denied']);
 	t.mock.method(Date, 'now', () => fixtures[2].host.binding.expires);
 	assert.deepEqual((await read(links[2])).gaps, ['source_denied']);
-	for (const { calls } of fixtures) assert.deepEqual(calls, ['DNS', '/robots.txt', 'DNS', '/items']);
+	for (const { calls } of fixtures) assert.deepEqual(calls, ['DNS', '/items']);
 });
 
 test('complete empty is distinct from a revoked cached approval', async t => {
@@ -114,8 +113,8 @@ for (const mode of ['host notification', 'identity change']) {
 		t.after(() => controller.abort());
 		const started = Promise.withResolvers<AbortSignal>();
 		const link = collectionLink({ ...host, transport: async request => {
-			if (request.url.pathname === '/robots.txt') return host.transport(request);
 			request.beforeSend();
+			assert.equal(request.url.pathname, '/items');
 			started.resolve(request.signal);
 			return new Promise<never>((_, reject) => {
 				request.signal.addEventListener('abort', () => reject(new Error('detached')), { once: true });
@@ -136,26 +135,27 @@ for (const mode of ['host notification', 'identity change']) {
 }
 
 test('revocation during content read suppresses fresh evidence', async t => {
-	const { host, state } = fixture(t, true);
+	const { host, state, calls } = fixture(t, true);
 	const link = collectionLink({ ...host, transport: async request => {
 		const response = await host.transport(request);
-		if (request.url.pathname === '/items') state.current = undefined;
+		state.current = undefined;
 		return response;
 	} });
 	assert.deepEqual(await read(link), { status: 'blocked', records: [], gaps: ['source_denied'], nextPage: null });
+	assert.deepEqual(calls, ['DNS', '/items']);
 });
 
-test('robots refusal spends last durable run page before DNS; a replacement cannot reset it', async t => {
+test('content refusal spends last durable run page before DNS; a replacement cannot reset it', async t => {
 	const { host, calls, state, receipt } = fixture(t, true);
 	for (let i = 0; i < 19; i++) assert.ok(chargePage(receipt, `other-${i}`, 1));
-	state.robots = 'Disallow: /';
+	state.status = 403;
 	const link = collectionLink({ ...host, resolve: async () => {
 		assert.equal(chargePage(receipt, 'sibling', 1), false);
 		return host.resolve();
 	} });
-	assert.deepEqual((await read(link)).gaps, ['robots_denied']);
+	assert.deepEqual(await read(link), { status: 'blocked', records: [], gaps: ['http_error'], nextPage: null });
 	const binding = { ...host.binding, attempt: `${host.binding.runId}:search:2`, epoch: randomUUID().replaceAll('-', '') };
 	state.current = binding;
 	assert.deepEqual((await read(collectionLink({ ...host, binding }))).gaps, ['budget_exhausted']);
-	assert.deepEqual(calls, ['DNS', '/robots.txt']);
+	assert.deepEqual(calls, ['DNS', '/items']);
 });

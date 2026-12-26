@@ -14,7 +14,7 @@ Apply US-011–013 and Actions and form submissions in tasks/prd-agent-capabilit
 
 ### Phase 4: public reads
 
-Adopt the network and research pipeline of tasks/prd-agent-capability-platform.md US-008–010. Introduce a private gateway with injected resolution and pinned TLS transport ports. Only exact approved HTTPS routes; authorize before DNS, connect, send, redirects and delivery. Enforce all budgets, default to unavailable when robots, policy or grant cannot be established. Extract only bounded configured fields. Use deterministic offline fixtures only; no external service activation.
+Adopt the network and research pipeline of tasks/prd-agent-capability-platform.md US-008–010. Introduce a private gateway with injected resolution and pinned TLS transport ports. Only exact approved HTTPS routes; authorize before DNS, connect, send, redirects and delivery. Skip robots.txt entirely for approved public reads: no preflight request, parser, or decision. Enforce all budgets, including pacing between actual navigations, and default to unavailable when policy or grant cannot be established. Extract only bounded configured fields. Use deterministic offline fixtures only; no external service activation.
 
 ### Offline capability links
 
@@ -28,7 +28,7 @@ Explicit `workspaceTools: true` at manual dispatch may extend the readable-input
 
 ### Capability integration: separate phase increments
 
-Phase 2: bind workspace recovery only through the existing registered replacement check. Reserve capability usage atomically in private run storage before I/O, retaining charges across retries. Phase 4: keep authenticated wave-collection v1 envelopes and attachment checks. Only fetch exact approved HTML or JSON pages with current read-only web policy, an affirmative robots decision for the same origin and current approval checked on each gateway stage. No policy writer in the child. Stop in-flight reads on revocation. Keep unsupported readers and absent policy as explicit gaps. Test packaged composition offline using injected ports only; no fixture switches in production.
+Phase 2: bind workspace recovery only through the existing registered replacement check. Reserve capability usage atomically in private run storage before I/O, retaining charges across retries. Phase 4: keep authenticated wave-collection v1 envelopes and attachment checks. Only fetch exact approved HTML or JSON pages with current read-only web policy and current approval checked on each gateway stage. No policy writer in the child. Stop in-flight reads on revocation. Keep unsupported readers and absent policy as explicit gaps. Test packaged composition offline using injected ports only; no fixture switches in production.
 
 ### Web policy: phase 3
 

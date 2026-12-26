@@ -1,10 +1,8 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { approvedSources } from './collection-grant.ts';
 import { authorizedQuery } from './collection-profile.ts';
 import { collectionGuard } from './collection-policy.ts';
 import { collectionPage } from './collection-page.ts';
 import { gatewayGap, type CollectionReply } from './collection-reader.ts';
-import { permitsPublicRead } from './collection-robots.ts';
 import { chargeNavigation, chargePage, indexReply } from './collection-usage.ts';
 import { PublicGateway, type ResolverPort, type TransportPort } from './public-gateway.ts';
 
@@ -31,22 +29,15 @@ export async function readCollectionPage(options: Session): Promise<CollectionRe
 		const deadline = Math.min(approval.deadline, Date.now() + profile.timeoutMs, options.deadline ?? Infinity);
 		const signal = AbortSignal.any([options.signal, active.signal, AbortSignal.timeout(profile.timeoutMs)]);
 		signal.throwIfAborted();
-		if (profile.maxBrowserRequests < 2 || !chargePage(approval.receipt, profile.key, profile.maxPages)) {
+		if (!chargePage(approval.receipt, profile.key, profile.maxPages)) {
 			return blockedPage('budget_exhausted');
 		}
-		const gateway = (expected: string, remaining: number, requests: number) => new PublicGateway({
-			profiles: [{ ...profile, maxDecodedBytes: remaining, maxBrowserRequests: requests }],
+		const reader = new PublicGateway({
+			profiles: [profile],
 			resolve, transport, deadline, maxRedirects: 0,
-			authorize: (key, href, stage) => key === profile.key && href === expected && active.check(href) &&
+			authorize: (key, href, stage) => key === profile.key && href === url.href && active.check(href) &&
 				(stage !== 'send' || chargeNavigation(approval.receipt, profile.origin, profile.minNavigationIntervalMs)),
 		});
-		const robots = await gateway(profile.origin + '/robots.txt', profile.maxDecodedBytes, 1).robots(profile.key, signal);
-		const text = new TextDecoder('utf-8', { fatal: true }).decode(robots.body);
-		if (!permitsPublicRead(text)) return blockedPage('robots_denied');
-		const remaining = profile.maxDecodedBytes - robots.body.byteLength;
-		if (remaining < 1) return blockedPage('budget_exhausted');
-		await sleep(profile.minNavigationIntervalMs, undefined, { signal });
-		const reader = gateway(url.href, remaining, profile.maxBrowserRequests - 1);
 		const reply = await collectionPage(reader, { source: profile.key, page }, signal);
 		if (signal.aborted || Date.now() >= deadline || !active.check(url.href)) return blockedPage('source_denied');
 		const indexed = indexReply(approval.receipt, profile.key, reply);
