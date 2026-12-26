@@ -79,8 +79,9 @@ import vm_dispatch as vm
 root = Path(sys.argv[1])
 inputs, readable = vm.load_inputs(root / 'vm-inputs.json')
 resource = dict(attempt_dir=str(root), base_dir=str(root), owned_paths=[], read_only=True,
-                base_revision='vm-create-only', acpx_attempt_key='test', worker_config=str(root/'config'), worker_launcher=str(root/'launcher'))
-config = dict(noTerminal=False, selectedModel='test', node='search', agent='pi', acpxExecutable='stub')
+                base_revision='vm-create-only', run_id='run', operation_id='op', acpx_attempt_key='test', worker_config=str(root/'config'), worker_launcher=str(root/'launcher'))
+config = dict(noTerminal=False, selectedModel='test', node='search', agent='pi', acpxExecutable='stub',
+              workflow=dict(version=1, graph='research', inputBudget=50000))
 (root/'cancel-config.json').write_text('{}')
 with patch.object(vm, 'checked'), patch.object(vm.shutil, 'which', return_value='pi'):
     def run(data=inputs, approved=readable, **extra):

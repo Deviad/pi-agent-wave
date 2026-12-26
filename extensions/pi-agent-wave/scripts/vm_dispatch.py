@@ -309,7 +309,11 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     work = root / 'broker'
     work.mkdir(mode=0o700)
     proxy = root / 'acpx-vm'
-    broker = shlex.join([sys.executable, '-I', '-B', str(SCRIPTS / 'vm_broker.py'), str(request)])
+    broker_args = [sys.executable, '-I', '-B', str(SCRIPTS / 'vm_broker.py'), str(request)]
+    if 'readableInputs' in spec:
+        from capabilities.attempt_binding import issue
+        broker_args.extend(['--binding', issue(request, resource)])
+    broker = shlex.join(broker_args)
     args = [sys.executable, '-I', '-B', str(SCRIPTS / 'vm_acpx.py'), config['acpxExecutable'], broker, config['agent']]
     proxy.write_text('#!/bin/sh\nexec ' + shlex.join(args) + ' "$@"\n')
     proxy.chmod(0o700)

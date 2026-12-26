@@ -1963,6 +1963,41 @@ export class GraphStore {
 		return { state: this.getState(runId), operations, policy };
 	}
 
+	/** Eligibility only: the immediate retry edge identifies evidence, never a workspace grant. */
+	workspaceRecoverySource(runId: string, operationId: string, replacementAttemptKey: string): string | null {
+		// Use event order, not timestamps: a launch-only retry advances the route without registering an attempt.
+		const source = this.db.query<{ attempt_key: string }, [string, string, string]>(`
+			SELECT p.attempt_key FROM runtime_attempts a
+			JOIN runs r ON r.id=a.run_id
+			JOIN operations o ON o.id=a.operation_id AND o.run_id=r.id
+			JOIN state s ON s.run_id=r.id AND s.current_node=o.node AND s.round=o.round AND s.fix_iteration=o.fix_iteration
+			JOIN graphs g ON g.run_id=r.id
+			JOIN events e ON e.run_id=r.id AND e.operation_id=o.id AND e.id=(
+				SELECT MAX(id) FROM events WHERE operation_id=o.id AND type IN ('retry','model_fallback','resume'))
+			JOIN runtime_attempts p ON p.run_id=r.id AND p.operation_id=o.id AND p.attempt_key=CASE e.type
+				WHEN 'resume' THEN json_extract(e.payload_json,'$.previousAttempt.attemptKey')
+				ELSE json_extract(e.payload_json,'$.previousAttemptKey') END
+			WHERE r.id=? AND o.id=? AND a.attempt_key=? AND r.status='active' AND s.status='active'
+			AND r.graph_name='build' AND r.workspace_root IS NULL AND r.dispatch_workspace_root IS NOT NULL
+			AND json_extract(g.definition_json,'$.workspaceModel')='projection'
+			AND json_type(g.definition_json,'$.adaptiveBuild') IS NULL AND json_type(g.definition_json,'$.review') IS NULL
+			AND o.node='implement' AND o.status='running' AND o.read_only=0 AND o.command_json IS NULL
+			AND a.superseded_at IS NULL AND a.outcome_json IS NULL AND a.finished_at IS NULL
+			AND json_extract(a.identity_json,'$.identity.modelAttempt')=o.model_attempt
+			AND json_extract(a.identity_json,'$.identity.transientAttempt')=o.transient_attempts
+			AND p.superseded_at IS NOT NULL AND json_extract(p.outcome_json,'$.kind')='interrupted'
+			AND p.candidate_id IS NULL AND p.candidate_json IS NULL
+			AND ((e.type IN ('retry','resume') AND json_extract(p.identity_json,'$.identity.modelAttempt')=o.model_attempt
+				AND json_extract(p.identity_json,'$.identity.transientAttempt')+1=o.transient_attempts)
+				OR (e.type='model_fallback' AND json_extract(p.identity_json,'$.identity.modelAttempt')+1=o.model_attempt AND o.transient_attempts=0))
+			AND NOT EXISTS (SELECT 1 FROM events WHERE operation_id=o.id AND type='dispatch_claimed'
+				AND json_array_length(payload_json,'$.services') IS NOT 0)
+		`).get(runId, operationId, replacementAttemptKey);
+		if (!source) return null;
+		const tree = this.buildTree(runId);
+		return tree && tree.branch === undefined ? source.attempt_key : null;
+	}
+
 	private launchEvent(operationId: string, type: string) {
 		return this.db.query<EventRow, [string,string]>("SELECT * FROM events WHERE operation_id=? AND type=? ORDER BY id DESC LIMIT 1").get(operationId, type);
 	}

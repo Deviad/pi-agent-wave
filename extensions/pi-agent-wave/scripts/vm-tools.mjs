@@ -32,6 +32,19 @@ export function toolsFor(policy) {
 	if (policy.readOutput === true) tools.push(tool('read_output', 'Page retained check output. Start with a null cursor, then use the returned cursor.', {
 		...request, handle: Type.String(), stream: choices(['stdout', 'stderr']), cursor: Type.Union([Type.String(), Type.Null()]),
 	}));
+	if (policy.workspace === true && policy.inspectionV2 === true && policy.readOnly === false) {
+		tools.push(tool('workspace_read', 'Read a workspace page at a zero-based character offset and get its digest.', {
+			...request, path: text, offset: Type.Integer({ minimum: 0 }),
+		}));
+		tools.push(tool('workspace_edit', 'Replace exact text in an owned file using its digest. To create, use absent and one empty old string.', {
+			...request, path: text, expectedDigest: Type.String({ pattern: '^(absent|[a-f0-9]{64})$' }),
+			replacements: Type.Array(object({ old: Type.String(), new: Type.String() }), { minItems: 1 }),
+		}));
+		if (policy.check === true) tools.push(tool('workspace_run', 'Run argv directly in a disposable workspace copy. Command writes are discarded.', {
+			...request, argv: Type.Array(Type.String(), { minItems: 1, maxItems: 256 }), cwd: text,
+			timeoutMs: Type.Integer({ minimum: 1, maximum: 20000 }),
+		}));
+	}
 	if (policy.reads > 0) {
 		const slice = object({ read: text, offset: Type.Integer({ minimum: 0 }) });
 		tools.push(tool('read_files', 'Read snapshot slices at zero-based character offsets.', {
@@ -87,6 +100,9 @@ export function normalize(tools, call) {
 		case 'load_skill': return { skill: args };
 		case 'read_input': return { readInput: args };
 		case 'read_output': return { readOutput: args };
+		case 'workspace_read': return { workspaceRead: args };
+		case 'workspace_edit': return { workspaceEdit: args };
+		case 'workspace_run': return { workspaceRun: args };
 		case 'read_files': return args.version === 2 ? { readFiles: args } : args.reads;
 		case 'run_check': return args.version === 2 ? { runCheck: args } : args;
 		case 'call_service': case 'submit_changes': return args;

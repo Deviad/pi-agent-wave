@@ -1,5 +1,13 @@
 # pi-agent-wave — Product Description
 
+### Agent capabilities: phase 2 (implementation target)
+
+Workspace tools are opt-in. Preserve verified progress only after clean reconstruction and required checks. A checkpoint cannot advance a graph or authorize a worker.
+
+US-004: An opted-in coding attempt can inspect and edit its own private file layer across checks. Command writes are disposable, even on failure. Until guest execution, sealing and recovery are proven together, keep this internal backend unavailable to providers.
+
+Bind v2 inspection to the current assignment before launch and before each tool call. Replacement attempts receive fresh sessions, not inherited authority. No new external access, independent review tools or publication rights. Private workspace editing and verified checkpoint recovery require separate enablement and proof.
+
 ### Agent capabilities: phase 1 (implementation target)
 
 As specified in `tasks/prd-agent-capability-platform.md` US-001–002, explicit `modelReadable: true` on named UTF-8 inputs opts new ordinary offline attempts into local v2 inspection. Workers can page approved inputs without spending guest checks and inspect retained output without rerunning checks. Unmarked files stay runtime-only. No web, workspace mutation, service or approval authority is added. Legacy attempts retain their limits.

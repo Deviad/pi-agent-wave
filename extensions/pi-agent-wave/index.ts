@@ -1526,7 +1526,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					}
 					const frozenInputs = graphStore.runInputs(runId);
 					const requestedNetwork = process.env.PI_WAVE_VM_NETWORK ?? 'offline';
-					if (frozenInputs.some(input => input.modelReadable) && (requestedNetwork !== 'offline' || params.hostServices?.length ||
+					if (frozenInputs.some(input => input.modelReadable) && (!workflow || requestedNetwork !== 'offline' || params.hostServices?.length ||
 						params.commands?.length || graphStore.adaptiveBuild(runId) || graphStore.review(runId) || graphStore.getRun(runId).graph_name === 'operations')) {
 						throw new Error('[dispatch_precondition] modelReadable requires ordinary offline dispatch without services or commands');
 					}

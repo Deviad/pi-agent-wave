@@ -5,7 +5,9 @@ import time
 
 
 class Inspection:
-    def __init__(self, source, check, deadline, inputs=None, outputs=None):
+    def __init__(self, source, check, deadline, inputs=None, outputs=None, *, workspace=None, retain=None):
+        self.workspace = workspace
+        self.retain = retain
         self.source = source
         self.check = check
         self.deadline = deadline
@@ -21,6 +23,8 @@ class Inspection:
         cached = self.requests.get(args['id'])
         if cached and cached[:2] == (method, args):
             return 0
+        if method == 'workspaceRead':
+            return 1024 + 6 * 8192
         if method == 'readFiles':
             size = 1024
             for item in args['reads']:
@@ -58,6 +62,30 @@ class Inspection:
                 result = self.inputs.invoke(args)
             elif method == 'readOutput':
                 result = self.outputs.invoke(args)
+            elif self.workspace is not None and method in ('workspaceRead', 'workspaceEdit', 'workspaceRun'):
+                if method == 'workspaceRun':
+                    if not self.checks:
+                        result = blocked('budget_exhausted', 'No exploratory checks remain.')
+                    else:
+                        self.checks -= 1
+                        observation = self.workspace.run(args['argv'], args['cwd'], args['timeoutMs'])
+                        result = dict(envelope, kind='ok', data=self.retain(observation))
+                else:
+                    try:
+                        if method == 'workspaceEdit':
+                            digest = self.workspace.edit(args['path'], args['expectedDigest'], args['replacements'])
+                            data = dict(digest=digest)
+                        else:
+                            data = self.workspace.read(args['path'], args['offset'])
+                            count = len(data['text'].encode())
+                            if count > self.repository:
+                                raise BufferError
+                            self.repository -= count
+                        result = dict(envelope, kind='ok', data=data)
+                    except BufferError:
+                        result = blocked('budget_exhausted', 'Repository bytes insufficient.')
+                    except ValueError:
+                        result = blocked('workspace_rejected', 'Check ownership, path and current digest.')
             elif method == 'runCheck':
                 if not self.checks:
                     result = blocked('budget_exhausted', 'No exploratory checks remain. Finish with existing evidence.')

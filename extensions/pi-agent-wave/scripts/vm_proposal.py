@@ -84,6 +84,16 @@ def normalized(call, value):
         return value == {'readInput': args} and set(args) == {'version', 'id', 'key', 'cursor', 'maxBytes'}
     if name == 'read_output':
         return value == {'readOutput': args} and set(args) == {'version', 'id', 'handle', 'stream', 'cursor'}
+    if name == 'workspace_read':
+        return value == {'workspaceRead': args} and set(args) == {'version', 'id', 'path', 'offset'}
+    if name == 'workspace_edit':
+        replacements = args.get('replacements')
+        return (value == {'workspaceEdit': args}
+                and set(args) == {'version', 'id', 'path', 'expectedDigest', 'replacements'}
+                and isinstance(replacements, list) and bool(replacements)
+                and all(isinstance(item, dict) and set(item) == {'old', 'new'} for item in replacements))
+    if name == 'workspace_run':
+        return value == {'workspaceRun': args} and set(args) == {'version', 'id', 'argv', 'cwd', 'timeoutMs'}
     if name == 'run_check' and 'version' in args:
         return value == {'runCheck': args} and set(args) == {'version', 'id', 'check'}
     if name == 'load_skill':
