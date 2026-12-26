@@ -30,6 +30,7 @@ export interface RuntimeSettleConfig {
 	readonly evidencePath: string;
 	readonly dbPath?: string;
 	readonly vmDelta?: unknown;
+	readonly adaptiveAnswer?: string;
 	readonly vmProof?: string;
 	/** Accepted postimages projected into this attempt; staging compares a second write against them. */
 	readonly vmAppliedBase?: readonly { readonly path: string; readonly revision: string; readonly text: string }[];
@@ -79,6 +80,7 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 		checkpointPath: typeof value.checkpointPath === "string" && value.checkpointPath.trim() ? value.checkpointPath : null,
 		snapshotPath: value.snapshotPath === null ? null : resolve(value.snapshotPath), agentFsExecutable: value.vmProof === undefined ? text(value.agentFsExecutable, "agentFsExecutable") : "",
 		vmDelta: value.vmDelta,
+		adaptiveAnswer: value.adaptiveAnswer === undefined ? undefined : text(value.adaptiveAnswer, 'adaptiveAnswer'),
 		evidencePath: resolve(text(value.evidencePath, "evidencePath")), dbPath: value.dbPath === undefined ? undefined : resolve(value.dbPath),
 		ownWholeBase: value.ownWholeBase === true,
 		vmProof: value.vmProof === undefined ? undefined : text(value.vmProof, "vmProof"),
@@ -119,6 +121,9 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit
 	const outcome = parseRuntimeOutcome(output.outcome);
 	const diagnostics = Array.isArray(capture.diagnostics) ? capture.diagnostics.filter((item): item is string => typeof item === "string") : [];
 	const answerBytes = readFileSync(join(result.outputDir, "public-answer.txt"));
+	if (config.adaptiveAnswer !== undefined && (config.kind !== 'coding' || !config.vmProof || !answerBytes.equals(Buffer.from(config.adaptiveAnswer)))) {
+		throw new Error('adaptive answer does not match verified steps');
+	}
 	const answer = answerBytes.length ? content.retain(answerBytes) : null;
 	let manifest: RuntimeContent | null = null;
 	let files: readonly RuntimeContent[] = [];

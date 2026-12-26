@@ -79,23 +79,45 @@ def native_catalog(spec, env, deadline):
     return spec['catalogTransport'] == 'native'
 
 
-def ask(spec, payload, system, deadline, policy=None):
+class AdaptiveStop(Exception):
+    """Host control flow only. Never parsed from model text."""
+
+
+def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=None, events=None):
     provider, model = spec['model'].split('/', 1)
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'PI_CODING_AGENT_DIR') if key in os.environ}
     credential = {'claude-code': 'CLAUDE_CODE_OAUTH_TOKEN', 'openai-codex': 'CODEX_HOME'}.get(provider)
     native = bool(credential) or native_catalog(spec, env, deadline)
     policy = policy or {}
+    instruction = None
+    if budget is not None:
+        if cancelled is None or events is None or spec.get('graphNode') != 'implement' or policy.get('readOnly') is not False:
+            raise ValueError('invalid adaptive invocation')
+        action = budget.observe()
+        events.extend(action['events'])
+        if cancelled() or action['stop']:
+            raise AdaptiveStop('cancelled' if cancelled() else action['stop'])
+        instruction = budget.pending()
+        policy = dict(policy, adaptiveCall=True)
+        if instruction == 'handoff_requested':
+            policy.update(reads=0, check=False, skills=False, services=[])
+        if instruction:
+            system += ' ' + {
+                'warning': 'Finish the current criterion. Do not start another.',
+                'checkpoint_requested': 'Return the smallest complete executable proposal for this step now.',
+                'handoff_requested': 'Return a valid proposal now. No optional exploration.',
+            }[instruction]
     system += ' Choose exactly one offered tool per turn. No Markdown or additional text.'
     if native:
         system += ' Use a native tool call.'
     else:
         system += ' Return exactly {"name":"tool name","arguments":{...}} matching one schema: ' + json.dumps(schema(spec, deadline, policy=policy))
-    budget = spec.get('workflow', {}).get('inputBudget')
-    if budget is not None:
+    input_limit = spec.get('workflow', {}).get('inputBudget')
+    if input_limit is not None:
         sizes = {'request': len(payload.encode()), 'instructions': len(system.encode()),
                  'tools': len(json.dumps(schema(spec, deadline, policy=policy)).encode()) if native else 0}
-        if sum(sizes.values()) > budget:
-            raise ValueError(f'workflow_context_too_large: largest section {max(sizes, key=sizes.get)}, input budget {budget}')
+        if sum(sizes.values()) > input_limit:
+            raise ValueError(f'workflow_context_too_large: largest section {max(sizes, key=sizes.get)}, input budget {input_limit}')
     argv = [spec['pi'], '--provider', provider, '--model', model, '--mode', 'json', '--print',
             '--no-session', '--no-tools', '--no-extensions', '--no-skills', '--no-prompt-templates',
             '--no-context-files', '--no-themes', '--system-prompt', system]
@@ -124,7 +146,16 @@ def ask(spec, payload, system, deadline, policy=None):
         facts = spec.get('_proposal_facts')
         if facts:
             facts.start()
-        result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, **draft)
+        if budget is None:
+            result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, **draft)
+        else:
+            from adaptive.provider_runner import ProviderRunner
+            result = ProviderRunner().run(argv, payload + '\n', env, draft.get('pass_fds', ()), budget,
+                                          cancelled, events.extend, instruction=instruction)
+            if isinstance(result, str):
+                raise AdaptiveStop(result)
+            if native and not result.returncode and result.stdout == '{"adaptiveStop":"length"}\n':
+                raise AdaptiveStop('length')
     if result.returncode and native:
         message = result.stderr.removesuffix('\n')
         raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
@@ -227,6 +258,12 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
         text.append('buildInput identifies the input tree: Git base revision, snapshot hash, and applied overlay paths only (not committed changes). Compare snapshot hashes, not just base revisions. Checks use disposable copies; writable proposals are not the input tree.')
     if not policy['readOnly']:
         text.extend([SYSTEM, 'Example: submit_changes(answer="<evidence and risks>", program="<complete Python source>").'])
+    elif 'adaptive' in policy:
+        text.append('submit_plan: each slice needs id, name, task, ownedPaths and serial steps. '
+                    'Use lowercase slug IDs. Each step needs id, goal, after (earlier siblings), paths, '
+                    'criteria, checks (IDs only), fallback (empty or strictly smaller exhaustive partition). '
+                    'Narrow steps cover one criterion. Keep shared paths in one slice. Limits: '
+                    + json.dumps(policy['adaptive']))
     elif policy['node'] in ('thinker_plan', 'thinker_split'):
         ownership = ',"ownedPaths":["<path>"]' if policy['node'] == 'thinker_plan' else ''
         text.append('Example: submit_plan with {"slices":[{"id":"one","name":"<name>","task":"<task and checks>"' + ownership + '}]}')
@@ -253,13 +290,23 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
         facts.publish(final=True)
 
 
-def _proposal(spec, prompt, check, exchange, evidence_path, facts):
+def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None):
     from vm_skill_reader import SkillReader
-    reader = SkillReader(evidence_path, spec.get('workflow', {}).get('skillsDigest'))
+    reader = control.reader if control else None
+    if reader is None:
+        reader = SkillReader(evidence_path, spec.get('workflow', {}).get('skillsDigest'))
+        if control:
+            control.reader = reader
     # Cache transport only for this proposal loop; settlement compares the original spec exactly.
     spec = dict(spec, _proposal_facts=facts)
     source = {p: text for p, text in spec['source'].items() if not text.startswith('\0')}
     payload = {'task': prompt, 'owned': spec['owned'], 'readOnly': spec['readOnly']}
+    if control:
+        deferred = [key for root in control.plan['steps'] for key in root['criteria']
+                    if key not in control.completed and key not in control.step['criteria']]
+        payload.update(task=[control.step['goal']], parentContext=prompt, deferredCriteria=deferred,
+                       currentStep={k: v for k, v in control.step.items() if k != 'fallback'},
+                       verifiedCriteria=control.completed, remainingCalls=control.plan['maxProviderCalls'] - control.calls)
     if 'buildInput' in spec:
         payload['buildInput'] = spec['buildInput']
     if spec.get('workflow', {}).get('graph') == 'research' and spec.get('revision') not in (None, 'vm-create-only'):
@@ -270,7 +317,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
         payload['binaryAssets'] = sorted(spec['source'].keys() - source.keys())
     if spec.get('protected'):
         payload['protected'] = spec['protected']
-    deadline = time.monotonic() + 3300
+    deadline = control.deadline / 1e9 if control else time.monotonic() + 3300
     digest = spec.get('workflow', {}).get('pagesDigest')
     if digest:
         with open(evidence_path.with_name('workflow-pages.json'), 'rb',
@@ -311,7 +358,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
             check_guide += INPUT_GUIDE
     seen = set()
     mark('indexed' if indexed else 'inline')
-    remaining_reads = 8 if indexed else 0
+    remaining_reads = (8 - (control.reads if control else 0)) if indexed else 0
     repeats = 0
     corrected = None
     calls = 0
@@ -325,6 +372,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
             instructions = system
             if 'workflow' in spec:
                 guide = check_guide.partition('\n')[2]
+                if 'adaptive' in spec['workflow']:
+                    policy['adaptive'] = spec['workflow']['adaptive']
                 instructions = workflow_system(spec, policy, len(checks), len(exchanges), guide)
                 if reader.remaining:
                     policy['skills'] = True
@@ -338,7 +387,16 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
                 if policy['check']:
                     instructions += check_guide
             calls += 1
-            content = ask(spec, request, instructions + hint, deadline, policy)
+            if control:
+                instructions += (' Only the current step is authorized. parentContext supplies constraints, not scope. Do not implement deferredCriteria. '
+                                 'Implement exactly currentStep.goal and currentStep.criteria; leave future work untouched. '
+                                 'Your program must change the supplied source within currentStep.paths and preserve '
+                                 'verifiedCriteria. The broker runs the approved checks on the resulting files.')
+                control.debit('calls')
+                content = ask(spec, request, instructions + hint, deadline, policy, budget=control.budget,
+                              cancelled=control.cancelled, events=control)
+            else:
+                content = ask(spec, request, instructions + hint, deadline, policy)
             facts.finish('accepted')
         except (ProposalDeadline, subprocess.TimeoutExpired):
             raise ProviderFailure('VM proposal deadline exceeded') from None
@@ -351,6 +409,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
             if corrected or not HINTS[reason]:
                 reasons = f'{corrected} then {reason}' if corrected else reason
                 raise ProviderFailure(f'VM provider invalid proposal ({reasons})') from None
+            if control:
+                control.debit('corrections')
             corrected = reason
             facts.schedule(reason)
             mark('correcting')
@@ -365,6 +425,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
         if indexed and isinstance(content, list):
             if not content or len(content) > remaining_reads:
                 raise ValueError('invalid or exhausted VM snapshot read')
+            if control:
+                control.debit('reads', len(content))
             remaining_reads -= len(content)
             pending, keys = slices.copy(), seen.copy()
             try:
@@ -382,6 +444,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts):
                 mark('rejected', reason=reason, reads=8 - remaining_reads, repeats=repeats)
                 if corrected:
                     raise
+                if control:
+                    control.debit('corrections')
                 corrected = reason
                 facts.schedule(reason)
                 mark('correcting')
@@ -439,6 +503,46 @@ def execute(path, spec, prompt):
         return session(path, spec, prompt, Path(tmp))
 
 
+def adaptive_session(path, spec, prompt, run):
+    from adaptive.adaptive_session import AdaptiveSession, LocalStop
+    from adaptive.control import Control
+    from adaptive.step_executor import StepExecutor
+    from vm_dispatch import render_answers
+    from vm_progress import adaptive_progress
+    envelope = spec['adaptive']
+    if spec['graphNode'] != 'implement' or spec['readOnly'] or spec.get('interactive') or spec.get('operation'):
+        raise ValueError('invalid adaptive session')
+    private = path.parent / 'adaptive'
+    private.mkdir(mode=0o700)
+    control = Control(path, envelope, adaptive_progress)
+    facts = ProposalFacts(path, spec['attempt'])
+
+    def guarded_boot(request):
+        control.guard()
+        return run(request)
+
+    def propose(step, base):
+        current = dict(spec, source=base, owned=step['paths'])
+        try:
+            return _proposal(current, prompt, None, None, path, facts, control)
+        except AdaptiveStop as stop:
+            if str(stop) in ('step_time', 'step_tokens', 'length'):
+                return LocalStop(str(stop))
+            raise ValueError('adaptive_provider_stopped') from None
+
+    executor = StepExecutor(spec, envelope['checks'], guarded_boot, lambda *_: False)
+    coordinator = AdaptiveSession(private, spec, envelope['plan'], executor)
+    try:
+        return render_answers(coordinator.run(propose, control.admit, control=control))
+    except Exception:
+        if control.step:
+            control.emit('recovery_blocked')
+        raise
+    finally:
+        facts.finish('interrupted')
+        facts.publish(final=True)
+
+
 def session(path, spec, prompt, root):
     checks = []
     images = Path(spec['images'])
@@ -472,6 +576,9 @@ def session(path, spec, prompt, root):
         mark('guest_return')
         record(path, request, result['tree'], result['status'], result['output'])
         return result
+    if 'adaptive' in spec:
+        return adaptive_session(path, spec, prompt, run)
+
     def probe(program):
         observation = audit_check(spec, run(dict(spec, kind='check', command=program)))
         checks.append(dict(observation, program=program))
@@ -550,6 +657,12 @@ def run_prompt(path, event, inbox):
                 if 'id' in request:
                     send(id=request['id'], error={'code': -32600, 'message': 'prompt in progress'})
         finally:
+            if child.returncode is None and (path.parent / 'adaptive').is_dir():
+                path.with_suffix('.cancel').touch(mode=0o600)
+                try:
+                    child.communicate(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
             if child.returncode is None:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)

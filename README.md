@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+**Adaptive build steps (experimental, off):** leave `adaptiveBuild` unset. The offline timer recovered after an injected stall. A scoped-task live trial passed, but public activation remains blocked pending broader verification and approval. A verified step is not an integrated candidate. Inspect retained evidence; do not copy it into another attempt. Drain or cancel a running build through normal graph controls before rolling back its reader. See [configuration and limits](extensions/pi-agent-wave/README.md) and [the work order](tasks/prd-adaptive-build-steps.md).
+
 `Invalid proposal: text + toolCall; correction rejected` is a synthetic example. Expand the notice to see the calls. A correction is the single opportunity within an attempt, not a graph retry. `Earlier history` does not explain a later timeout. Missing detail cannot establish what the provider returned.
 
 Private proposal facts live under `evidence/<runId>/` until graph prune. Measurements keep separate `proposal-diagnostics/<runId>/` records until you remove the owning evidence. [Failure details and limits](extensions/pi-agent-wave/README.md#provider-proposal-failures) are for operators only. Each live trial requires explicit approval; offline checks do not authorize rollout. For rollback, disable experimental guidance first, then revert readers and producers together without deleting evidence.

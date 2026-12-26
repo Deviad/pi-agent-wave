@@ -6,11 +6,13 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
+import { assertRunDirectory, checkRunRemoval, removeNamedChild, removeRunDirectory, runDirectoryOfAgent, RunDirectoryError } from "./lib/run-directory.ts";
 import { assertCurrentReview, freezeReview, type Review } from "./lib/review-revision.ts";
 import { resolveAgentDir } from './lib/agent-paths.mjs';
 import { renderCapsule, sourceObservation, workflowOwnership, type SourceOutputs, type WorkflowFact } from './lib/workflow-capsule.ts';
 import { freezeWindows } from './lib/workflow-window.ts';
+import { acceptedPlans } from './lib/adaptive/step-plan-validator.ts';
+import { freezeAdaptiveBuild, type AdaptiveBuild } from './lib/adaptive/build-policy-resolver.ts';
 import { freezeSkills } from './lib/workflow-skills.ts';
 import { claimSources } from './lib/collection-grant.ts';
 import { eligible, readWorkflow } from './lib/workflow-eligibility.ts';
@@ -1525,6 +1527,9 @@ export class GraphStore {
 		const resources = eligible(graph, Boolean(options.reviewPaths)) ? {
 			version: 1, windows: freezeWindows(policy.routes.flatMap(route => route.chain)), skills: freezeSkills(resolveAgentDir()),
 		} : undefined;
+		const adaptiveBuild = freezeAdaptiveBuild(options.adaptiveBuild,
+			graph === 'build' && !options.reviewPaths && !root && !!dispatchRoot && existsSync(join(dispatchRoot, '.git')),
+			policy.routes.find(route => route.role === 'implementer')?.chain ?? [], resources?.windows ?? {});
 		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
 		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
 		const review: Review | undefined = options.reviewPaths ? { ...freezeReview(this.dbPath, dispatchRoot!, options.reviewPaths, task, inputs, options.evidenceOnly ?? false), previousRunId: options.previousRunId } : undefined;
@@ -1575,7 +1580,7 @@ export class GraphStore {
 				sourceGrant: claimSources(resolveAgentDir(), options.sourceGrant, runId, { story, graph, task }),
 			};
 			const workflow = resources ? { autonomousWorkflow: { ...resources, ...source } } : {};
-			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace, ...workflow };
+			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
 				graph,
@@ -1598,6 +1603,32 @@ export class GraphStore {
 			}
 			return { runId, graph, currentNode: definition.initialNode, round: 1, fixIteration: 0, status: "active" };
 		});
+	}
+
+	adaptivePlan(runId: string, sliceId: string) {
+		const policy = this.adaptiveBuild(runId);
+		if (!policy) return undefined;
+		const rows = this.db.query<{ payload_json: string }, [string]>(`SELECT d.payload_json FROM runtime_decisions d
+			JOIN runtime_attempts a ON a.attempt_key=d.attempt_key AND a.candidate_id=d.candidate_id
+			JOIN operations o ON o.id=a.operation_id AND o.run_id=a.run_id
+			WHERE o.run_id=? AND o.node='thinker_plan' AND d.decision='accepted'`).all(runId);
+		if (rows.length !== 1) throw new Error('[adaptive_plan] missing or ambiguous decision');
+		const plan = acceptedPlans(JSON.parse(rows[0]!.payload_json), policy, this.runInputs(runId)).find(p => p.slice.id === sliceId);
+		if (!plan) throw new Error('[adaptive_plan] unknown slice');
+		return plan;
+	}
+
+	adaptiveForDispatch(runId: string): AdaptiveBuild | undefined {
+		const policy = this.adaptiveBuild(runId);
+		if (policy) throw new Error('[adaptive_build] Dispatch disabled pending rollout approval');
+		return policy;
+	}
+
+	adaptiveBuild(runId: string): AdaptiveBuild | undefined {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
+		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) throw new Error('Conflicting adaptive graph definition');
+		const definition: { adaptiveBuild?: AdaptiveBuild } = JSON.parse(row.definition_json);
+		return definition.adaptiveBuild;
 	}
 
 	private buildTree(runId: string): BuildTree | null {
@@ -2998,7 +3029,11 @@ export class GraphStore {
 			let slices: SliceSpec[];
 			if (state.currentNode === "thinker_plan" || state.currentNode === "thinker_split") {
 				slices = slicesFromPayload(payload);
-				if (nextNode === "implement") assertDisjointOwnership(slices);
+				if (nextNode === "implement") {
+					assertDisjointOwnership(slices);
+					const adaptive = this.adaptiveBuild(state.runId);
+					if (adaptive) acceptedPlans(payload, adaptive, this.runInputs(state.runId));
+				}
 				if (nextNode === "search") slices = slices.map((slice) => ({ ...slice, readOnly: true, ownedPaths: [] }));
 			} else {
 				slices = this.previousSlices(state.runId, state.round);
@@ -3338,10 +3373,25 @@ export class GraphStore {
 	prune(days: number): number {
 		if (!Number.isFinite(days) || days < 0) throw new Error("days must be non-negative");
 		const cutoff = new Date(this.now().getTime() - days * 86_400_000).toISOString();
+		const directories = new Map<string, Set<string>>();
 		const rows = this.db
 			.query<{ id: string }, [string]>("SELECT id FROM runs WHERE status IN ('terminal','blocked','cancelled') AND updated_at < ?")
 			.all(cutoff).filter(({ id }) => {
 				try {
+				// Check before worktree disposal as well as row and evidence deletion.
+				const paths = new Set<string>();
+				const workers = this.db.query<{ run_directory: string | null; acpx_cancel_script: string | null }, [string]>("SELECT run_directory,acpx_cancel_script FROM agents WHERE run_id=?").all(id);
+				for (const worker of workers) {
+					if (!worker.run_directory && !worker.acpx_cancel_script) continue;
+					try {
+						paths.add(assertRunDirectory(this.dbPath, runDirectoryOfAgent(this.dbPath, worker)));
+					} catch (error) {
+						if (!(error instanceof RunDirectoryError)) throw error;
+						if (this.db.query('SELECT 1 FROM graphs WHERE run_id=?').get(id) && this.adaptiveBuild(id)) return false;
+					}
+				}
+				for (const path of paths) checkRunRemoval(path);
+				directories.set(id, paths);
 				if (!this.db.query('SELECT 1 FROM graphs WHERE run_id=?').get(id)) return true;
 				const tree = this.buildTree(id);
 				if (!tree) return true;
@@ -3363,18 +3413,7 @@ export class GraphStore {
 				return true;
 				} catch { return false; /* an unreadable repository or worktree is uncertain: retain it */ }
 			});
-		const runDirectories = new Set<string>();
-		for (const row of rows) {
-			const workers = this.db.query<{ run_directory: string | null; acpx_cancel_script: string | null }, [string]>("SELECT run_directory,acpx_cancel_script FROM agents WHERE run_id=?").all(row.id);
-			for (const worker of workers) {
-				if (!worker.run_directory && !worker.acpx_cancel_script) continue;
-				try {
-					runDirectories.add(runDirectoryOfAgent(this.dbPath, worker));
-				} catch (error) {
-					if (!(error instanceof RunDirectoryError)) throw error;
-				}
-			}
-		}
+		const runDirectories = new Set(rows.flatMap(row => [...(directories.get(row.id) ?? [])]));
 		this.transaction(() => {
 			for (const row of rows) this.db.query("DELETE FROM runs WHERE id=?").run(row.id);
 		});

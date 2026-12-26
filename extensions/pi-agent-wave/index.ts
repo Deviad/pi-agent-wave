@@ -22,6 +22,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
+import { implementationEnvelope } from './lib/adaptive/step-plan-validator.ts';
 import { fitHistory } from './lib/workflow-window.ts';
 import { resourcePreparationContract, resultAction, workflowInstructions } from "./contract.ts";
 import { BUILD_GRAPH, OPERATIONS_GRAPH, RESEARCH_GRAPH, candidateArgument, verdictGuidance } from "./graph-core.ts";
@@ -223,6 +224,12 @@ const GraphParams = Type.Object({
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Repository checkout. For repository builds use this or default to cwd; omit workspaceRoot.' })),
 	/** Repository build workspace model, frozen at init: 'projection' (default) keeps the detached worktree and journals accepted postimages; 'branch' commits the operator's whole working state as a baseline on a run-owned feature branch and commits each acceptance, so successors start from the tip. */
+	adaptiveBuild: Type.Optional(Type.Object({
+		version: Type.Literal(1), enabled: Type.Boolean(),
+		defaults: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+		byModel: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+		byTask: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+	}, { additionalProperties: false, description: 'Init only: adaptive repository implementation steps. Activation disabled pending rollout approval.' })),
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
@@ -468,13 +475,17 @@ interface RunInitializationRequest {
 	readonly workspaceRoot?: string;
 	readonly dispatchWorkspaceRoot?: string;
 	readonly workspaceModel?: 'projection' | 'branch';
+	readonly adaptiveBuild?: unknown;
 	readonly inputs?: readonly RunInputDeclaration[];
 	readonly supervisorSessionId?: string;
 }
 
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
-	const options = { sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
+	const options = { adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
+	if (request.adaptiveBuild !== undefined && !(request.adaptiveBuild && typeof request.adaptiveBuild === 'object' && 'enabled' in request.adaptiveBuild && request.adaptiveBuild.enabled === false)) {
+		throw new Error('[adaptive_build] Activation disabled pending rollout approval');
+	}
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	if (validated.root) {
 		if (request.dispatchWorkspaceRoot !== undefined) throw new Error('Conflicting roots: for repository tasks omit workspaceRoot and use dispatchWorkspaceRoot; for home mode omit dispatchWorkspaceRoot.');
@@ -1430,7 +1441,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const state = initializePreparedRun(graphStore, {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
 						sourceGrant: params.sourceGrant, reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
-						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, inputs: params.inputs,
+						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, adaptiveBuild: params.adaptiveBuild, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					}, resolved, ctx.cwd ?? process.cwd());
 					rememberOwnedRun(state.runId, ctx?.sessionManager?.getSessionId?.());
@@ -1507,6 +1518,13 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (!selectedModel) throw new Error(`operation ${operationId} has no selected model`);
 					// A parameter error, refused before anything is created: no run directory, record or retry.
 					const workflow = graphStore.autonomousWorkflow(runId);
+					const adaptive = workflow ? graphStore.adaptiveForDispatch(runId) : undefined;
+					const implementation = adaptive && operation.node === 'implement'
+						? implementationEnvelope(graphStore.adaptivePlan(runId, operation.slice_id ?? ''), adaptive, selectedModel, operation.task)
+						: undefined;
+					if (implementation && (params.hostServices?.length || params.commands?.length)) {
+						throw new Error('[dispatch_precondition] Adaptive steps do not support services or commands');
+					}
 					const requestedNetwork = process.env.PI_WAVE_VM_NETWORK ?? 'offline';
 					const hostServices = dispatchServices(resolveAgentDir(), runId, operation.node, workflow?.sourceGrant, params.hostServices, requestedNetwork);
 					const generation = graphStore.vmGeneration(runId);
@@ -1685,7 +1703,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								const bundle = JSON.stringify(skills);
 								const skillsDigest = skills.length ? createHash('sha256').update(bundle).digest('hex') : undefined;
 								if (skillsDigest) writeFileSync(join(privateRunDir, 'workflow-skills.json'), bundle, { mode: 0o600, flag: 'wx' });
-								writeFileSync(join(privateRunDir, 'vm-workflow.json'), JSON.stringify({ version: workflow.version, graph: run.graph_name, skillsDigest, pagesDigest, inputBudget }), { mode: 0o600, flag: 'wx' });
+								writeFileSync(join(privateRunDir, 'vm-workflow.json'), JSON.stringify({ version: workflow.version, graph: run.graph_name, skillsDigest, pagesDigest, inputBudget,
+									implementation, adaptive: adaptive && operation.node === 'thinker_plan' ? { ...adaptive.defaults, byTask: adaptive.byTask } : undefined }), { mode: 0o600, flag: 'wx' });
 							}
 							writeFileSync(taskFile, task, { mode: 0o600 });
 							chmodSync(taskFile, 0o600);

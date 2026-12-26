@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { failureReasons, integerTokens, knownFailure, proposalReasons, readPublishedRecord, rejectionHistory } from './failure-diagnostic.ts';
+import { projectAdaptive } from './vm-progress.ts';
 import type { RuntimeAttempt } from './runtime-results.ts';
 
 type Identity = Pick<RuntimeAttempt, 'runId' | 'operationId' | 'attemptKey'>;
@@ -178,16 +179,33 @@ export function projectProposal(evidence: ProposalEvidence) {
 }
 
 /** Only for settled failures. Keep the model's original suffix separate from operator history. */
+function retainedProgress(dbPath: string, { runId, attemptKey }: Identity) {
+	if (!attemptKey || !/^[\w-]{1,256}$/.test(runId)) return '';
+	const binding = createHash('sha256').update(attemptKey).digest('hex');
+	let dir = dirname(dbPath);
+	try {
+		for (const part of ['evidence', runId, `adaptive-${binding}`]) {
+			dir = join(dir, part);
+			if (!lstatSync(dir).isDirectory()) return '';
+		}
+		const sample = readJson(join(dir, 'vm-progress.json'), 1024);
+		if (!record(sample) || sample.attempt !== binding) return '';
+		const line = projectAdaptive(sample.adaptive, Date.now(), true);
+		return line ? `\nLast sample: ${line}` : '';
+	} catch { return ''; }
+}
+
 export function presentFailure(dbPath: string, identity: Identity, error: string) {
+	const progress = retainedProgress(dbPath, identity);
 	const base = failureReasons(dbPath, identity, error);
 	const evidence = readProposalEvidence(dbPath, identity);
 	const proposal = projectProposal(evidence);
-	if (!proposal.compact) return { model: base.model, display: base.display, compact: undefined };
+	if (!proposal.compact) return { model: base.model, display: base.display + progress, compact: undefined };
 	const invalid = evidence.cause === 'proposal.invalid';
 	const primary = (invalid ? proposal.expanded : base.primary) + base.secondary + base.timeout;
 	return {
 		model: base.model,
 		compact: invalid ? proposal.compact : `${base.primary}; ${proposal.compact}`,
-		display: invalid ? primary : `${primary}\n${proposal.expanded}`,
+		display: (invalid ? primary : `${primary}\n${proposal.expanded}`) + progress,
 	};
 }

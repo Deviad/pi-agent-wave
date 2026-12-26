@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseProposalDiagnostic, projectProposal, readProposalEvidence } from '../lib/proposal-diagnostic.ts';
+import { presentFailure, parseProposalDiagnostic, projectProposal, readProposalEvidence } from '../lib/proposal-diagnostic.ts';
 
 const support = join(import.meta.dirname, 'support/vm');
 const fixture = JSON.parse(readFileSync(join(support, 'proposal-facts.json'), 'utf8'));
@@ -50,6 +50,18 @@ test('bound sidecar, conflict, malformed optional data and old bundles', t => {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const load = (identity = id) => readProposalEvidence(join(root, 'db'), identity);
 	const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value), { mode: 0o600 });
+	const retained = `adaptive-${good.binding}`;
+	mkdirSync(join(dir, retained), { mode: 0o700 });
+	const sample = { step: 'finish', verified: 1, verifiedAt: null, callsLeft: 2, timeLeft: 100, event: 'recovery_blocked', queued: null };
+	const notice = () => presentFailure(join(root, 'db'), id, 'failed');
+	const original = notice();
+	write(`${retained}/vm-progress.json`, { attempt: good.binding, adaptive: sample });
+	assert.match(notice().display, /finish · verified 1.*inspect retained evidence/);
+	assert.equal(notice().model, original.model);
+	write(`${retained}/vm-progress.json`, { attempt: 'other', adaptive: sample });
+	assert.deepEqual(notice(), original);
+	write(`${retained}/vm-progress.json`, { attempt: good.binding, adaptive: {...sample, step: '/secret'} });
+	assert.deepEqual(notice(), original);
 	const failure = (fields: object) => write('failure-op.json', { ...id, vmFailure: 'proposal.invalid', ...fields });
 	failure({ untrustedDebugEvidence: { binding: good.binding, proposalRejections: fixture.legacy } });
 	assert.match(projectProposal(load()).expanded, /at least four/);

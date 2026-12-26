@@ -48,6 +48,18 @@ function assertBystanders(t: Tree): void {
 }
 
 describe("run directory ownership", () => {
+	test('unarchived adaptive journals survive recursive cleanup', () => {
+		const t = tree();
+		const directory = runDirectory(t);
+		const journal = join(directory, 'acpx', 'worker', 'adaptive');
+		mkdirSync(journal, { recursive: true });
+		assert.throws(() => removeRunDirectory(t.dbPath, directory), /adaptive/);
+		assert.ok(existsSync(journal));
+		rmSync(journal, { recursive: true });
+		writeFileSync(`${journal}-retaining`, 'pending sync');
+		assert.throws(() => removeRunDirectory(t.dbPath, directory), /adaptive/);
+	});
+
 	test("a directory the launcher created inside the run root is accepted and removed", () => {
 		const t = tree();
 		const directory = runDirectory(t);
@@ -257,7 +269,15 @@ describe("the store records and uses the run directory (schema v17)", () => {
 			const insertRun = db.query("INSERT INTO runs(id,story,graph_name,task,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)");
 			const insertAgent = db.query("INSERT INTO agents(id,run_id,name,node,role,transport,status,current_task,created_at,last_activity_at,acp_agent,acpx_record_id,acpx_session_id,acpx_state,acpx_attempt_key,agentfs_session_id,agentfs_db_path,herdr_pane_id,acpx_cancel_script,run_directory) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
 			const old = "2020-01-01T00:00:00.000Z";
+			const pending = runDirectory(t, 'run-pending-op-1.abc');
+			const worker = join(pending, 'acpx', 'worker-1');
+			mkdirSync(worker, { recursive: true });
+			const marker = join(worker, 'adaptive-retaining');
+			writeFileSync(marker, 'pending sync');
+			const archive = join(t.graphHome, 'evidence', 'run_pending', 'adaptive-binding', 'adaptive');
+			mkdirSync(archive, { recursive: true });
 			const rows: [string, string, string][] = [
+				['run_pending', join(worker, 'cancel-acpx.sh'), pending],
 				["run_recorded", join(recorded, "acpx", "worker-1", "cancel-acpx.sh"), recorded],
 				["run_disagree", join(elsewhere, "acpx", "worker-1", "cancel-acpx.sh"), disagreeing],
 				// A recorded path that is not a run directory: the home of this scratch tree.
@@ -268,7 +288,12 @@ describe("the store records and uses the run directory (schema v17)", () => {
 				insertAgent.run(`agent_${index}`, runId, `worker_${index}`, "thinker_plan", "thinker", "headless", "running", "task", old, old, "pi", `record-${index}`, `session-${index}`, "settled", `${runId}:op:thinker_plan:0:0:model:pi`, `agentfs-${index}`, join(dirname(script), "delta.db"), null, script, directory);
 			}
 			db.close();
-			assert.equal(store.prune(1), rows.length);
+			assert.equal(store.prune(1), rows.length - 1);
+			assert.equal(store.agents('run_pending').length, 1);
+			assert.ok(existsSync(marker) && existsSync(archive));
+			rmSync(marker);
+			assert.equal(store.prune(1), 1);
+			assert.ok(!existsSync(pending) && !existsSync(archive));
 			assert.equal(existsSync(recorded), false, "the recorded run directory is removed");
 			assert.equal(existsSync(disagreeing), true, "a record its cancel script contradicts removes nothing");
 			assert.equal(existsSync(elsewhere), true);

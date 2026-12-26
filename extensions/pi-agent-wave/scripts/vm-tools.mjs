@@ -2,6 +2,17 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
+import { createRequire } from 'node:module';
+
+// Keep the planner and staging dependency tree out of ordinary per-call validation.
+const load = createRequire(import.meta.url);
+
+const planLimits = new WeakMap();
+function stepList(depth) {
+	const ids = Type.Array(text, { minItems: 1 });
+	return Type.Array(object({ id: text, goal: text, after: Type.Array(text), criteria: ids, paths: ids, checks: ids,
+		fallback: depth > 0 ? stepList(depth - 1) : Type.Array(text, { maxItems: 0 }) }));
+}
 
 const object = fields => Type.Object(fields, { additionalProperties: false });
 const text = Type.String({ pattern: '\\S' });
@@ -26,9 +37,18 @@ export function toolsFor(policy) {
 	} else if (policy.node === 'thinker_plan' || policy.node === 'thinker_split') {
 		const fields = { id: text, name: text, task: text };
 		if (policy.node === 'thinker_plan') fields.ownedPaths = Type.Array(text, { minItems: 1 });
-		tools.push(tool('submit_plan', 'Submit distinct slices with self-contained worker instructions.', {
+		const adaptive = policy.node === 'thinker_plan' && policy.adaptive;
+		if (adaptive) {
+			let depth = adaptive.maxDepth;
+			for (const task of Object.values(adaptive.byTask ?? {})) depth = Math.max(depth, task.maxDepth);
+			if (!Number.isSafeInteger(depth) || depth < 0 || depth > 8) throw new InvalidProposal();
+			fields.steps = stepList(depth);
+		}
+		const plan = tool('submit_plan', 'Submit distinct slices with self-contained worker instructions.', {
 			slices: Type.Array(object(fields), { minItems: 1 }),
-		}));
+		});
+		if (adaptive) planLimits.set(plan, adaptive);
+		tools.push(plan);
 	} else if (policy.verdicts?.length) {
 		tools.push(tool('submit_review', 'Submit findings without a VERDICT line. Wave appends the verdict.', {
 			findings: text, verdict: choices(policy.verdicts),
@@ -59,6 +79,13 @@ export function normalize(tools, call) {
 		case 'run_check': case 'call_service': case 'submit_changes': return args;
 		case 'submit_plan':
 			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new InvalidProposal();
+			if (planLimits.has(selected)) {
+				try {
+					const { validateTree } = load('../lib/adaptive/step-plan-validator.ts');
+					const limits = planLimits.get(selected);
+					for (const slice of args.slices) validateTree(slice, limits.byTask?.[slice.id] ?? limits);
+				} catch { throw new InvalidProposal(); }
+			}
 			return { answer: JSON.stringify(args), program: '' };
 		case 'submit_review':
 			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal();

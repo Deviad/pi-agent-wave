@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -124,6 +124,13 @@ export function runDirectoryOfAgent(dbPath: string, agent: RecordedWorkerLocatio
  */
 export function removeRunDirectory(dbPath: string, candidate: unknown): boolean {
 	const owned = assertRunDirectory(dbPath, candidate);
+	if (!checkRunRemoval(owned)) return false;
+	removeGraphChild(dirname(owned), basename(owned));
+	return true;
+}
+
+/** Preflight a validated run path before deleting any related resources. False means already absent. */
+export function checkRunRemoval(owned: string): boolean {
 	let isDirectory: boolean;
 	try {
 		isDirectory = lstatSync(owned).isDirectory();
@@ -132,7 +139,16 @@ export function removeRunDirectory(dbPath: string, candidate: unknown): boolean 
 		throw error;
 	}
 	if (!isDirectory) throw new RunDirectoryError(`refusing ${owned}: it is not a directory`);
-	removeGraphChild(dirname(owned), basename(owned));
+	// Collection and prune must not erase the only copy after an interrupted archive.
+	const attempts = join(owned, 'acpx');
+	if (lstatSync(attempts, { throwIfNoEntry: false })?.isDirectory()) {
+		for (const entry of readdirSync(attempts, { withFileTypes: true })) {
+			if (entry.isDirectory() && ['adaptive', 'adaptive-retaining'].some(name =>
+				lstatSync(join(attempts, entry.name, name), { throwIfNoEntry: false }))) {
+				throw new RunDirectoryError('refusing cleanup: unarchived adaptive evidence');
+			}
+		}
+	}
 	return true;
 }
 

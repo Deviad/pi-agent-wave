@@ -2153,6 +2153,99 @@ def sync_evidence_directory(path: Path) -> None:
         os.close(fd)
 
 
+def sync_archive_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def retain_adaptive_chain(resource: dict[str, Any]) -> list[str]:
+    """Move only stopped, private checkpoint records; never archive the broker home."""
+    if 'vm_adaptive' not in resource:
+        return []
+    try:
+        from vm_dispatch import adaptive_binding
+        request = Path(resource['vm_request'])
+        source = request.parent / 'adaptive'
+        marker = request.parent / 'adaptive-retaining'
+        moving = os.path.lexists(source)
+        if not moving and not os.path.lexists(marker):
+            return []
+        run_id = resource['run_id']
+        if (not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', run_id)
+                or request.is_symlink() or not request.is_file()):
+            return ['adaptive evidence identity refused']
+        raw = request.read_bytes()
+        if adaptive_binding(json.loads(raw)) != resource['vm_adaptive']:
+            return ['adaptive evidence binding refused']
+        parent = graph_db_path().parent
+        for component in ('evidence', run_id):
+            parent /= component
+            parent.mkdir(mode=0o700, exist_ok=True)
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                return ['adaptive evidence directory refused']
+        binding = hashlib.sha256(resource['acpx_attempt_key'].encode()).hexdigest()
+        target = parent / f'adaptive-{binding}'
+        target.mkdir(mode=0o700, exist_ok=True)
+        info = target.lstat()
+        destination = target / 'adaptive'
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or moving == os.path.lexists(destination):
+            return ['adaptive evidence destination refused']
+        journal = (source if moving else destination).lstat()
+        if not stat.S_ISDIR(journal.st_mode) or journal.st_mode & 0o077:
+            return ['adaptive evidence journal refused']
+        identity = f'{binding}:{journal.st_dev}:{journal.st_ino}:{hashlib.sha256(raw).hexdigest()}'.encode()
+        snapshot = target / 'vm.json'
+        if os.path.lexists(snapshot):
+            info = snapshot.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077
+                    or info.st_size != len(raw) or snapshot.read_bytes() != raw):
+                return ['adaptive evidence request conflict']
+        elif not moving:
+            return ['adaptive evidence request missing']
+        else:
+            fd = os.open(snapshot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        # The marker fences recursive cleanup even after rename removes the source.
+        if os.path.lexists(marker):
+            info = marker.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077
+                    or info.st_size != len(identity) or marker.read_bytes() != identity):
+                return ['adaptive evidence marker conflict']
+        else:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(identity)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if moving:
+            for private_file in (snapshot, marker):
+                with private_file.open('rb') as saved:
+                    os.fsync(saved.fileno())
+            sync_archive_directory(source.parent)
+            sync_archive_directory(target)
+            source.rename(destination)
+        for directory in (target, parent, parent.parent, source.parent):
+            sync_archive_directory(directory)
+        marker.unlink()
+        # Optional display sample only. Absence cannot affect settlement.
+        try:
+            sample = request.with_name('vm-progress.json')
+            info = sample.lstat()
+            if stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_nlink == 1 and info.st_size <= 1024:
+                sample.rename(target / sample.name)
+        except OSError:
+            pass
+        return []
+    except (OSError, KeyError, ValueError, TypeError):
+        return ['adaptive evidence retention failed']
+
+
 def retain_proposal_metrics(resource: dict[str, Any], *, aborted: bool) -> None:
     """Independent of immutable settlement; a missing final snapshot is not zero calls."""
     if not resource.get('vm_request'):
@@ -2425,6 +2518,9 @@ def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: 
             tab_closer(run_dir, str(resource["tab"]))
         except Exception as error:
             failures.append(f"Herdr tab release failed: {error}")
+    retention = retain_adaptive_chain(resource)
+    if retention:
+        return failures + retention
     removed, refusals = remove_owned_directories(run_dir, resource, remove_tree)
     failures.extend(refusals)
     failures.extend(f"owned directory still exists: {owned_directory}" for owned_directory in removed if owned_directory.exists())
@@ -2663,6 +2759,8 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
             config = runtime_settle_config(resource, kind, snapshot, evidence_path)
             if vm_delta is not None:
                 config['vmDelta'] = vm_delta
+                if 'vm_adaptive' in resource:
+                    config['adaptiveAnswer'] = resource['vm_adaptive_answer']
             write_private(settle_config, json.dumps(config, indent=2, sort_keys=True) + "\n")
             settled = run([NODE, "--experimental-strip-types", str(RUNTIME_SETTLE)], env={**os.environ, "PI_RUNTIME_SETTLE_CONFIG": str(settle_config)}, check=False)
             if settled.returncode != 0 or parse_json_action(settled.stdout, "runtime_settled") is None:
@@ -2705,8 +2803,11 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
     cleanup_failures = abort_acpx_attempt(run_dir, resource) if post_settlement_failures else []
     if not post_settlement_failures:
         retain_proposal_metrics(resource, aborted=False)
+        retention = retain_adaptive_chain(resource)
+        cleanup_failures.extend(retention)
         cleanup_failures.extend(stop_host_services(resource))
-        cleanup_failures.extend(remove_owned_directories(run_dir, resource)[1])
+        if not retention:
+            cleanup_failures.extend(remove_owned_directories(run_dir, resource)[1])
     # A settled Herdr worker keeps its tab until something closes it, and the absence audit below refuses
     # to pass while that tab is listed. The close is therefore part of settling rather than a remedy for a
     # failed wait, so it happens here: after the worker settled and its ACPX session closed, before the

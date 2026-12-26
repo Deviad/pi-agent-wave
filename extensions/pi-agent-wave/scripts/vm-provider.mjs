@@ -80,7 +80,7 @@ export function route(selected, catalog) {
 	throw new Error('Unsupported VM provider model');
 }
 
-export async function propose(binding, systemPrompt, content, apiKey, thinking, stream = binding.stream, tools = []) {
+export async function propose(binding, systemPrompt, content, apiKey, thinking, stream = binding.stream, tools = [], adaptive = false, noRetries = false) {
 	if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Missing VM provider credential');
 	// Provider stream functions read the prompt and tools only from a leading system message; a raw
 	// Context reaching them directly would silently drop both.
@@ -88,6 +88,7 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 	let responseStatus;
 	let codexStage = 'no-response';
 	const options = {
+		...(noRetries ? { maxRetries: 0 } : {}),
 		apiKey, reasoning: thinking && thinking !== 'off' ? thinking : undefined,
 		onResponse({ status }) { responseStatus = status; codexStage = 'incomplete'; },
 		onProviderStreamEvent(event) {
@@ -161,6 +162,8 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 		if (!status && binding.model.provider === 'openai-codex') throw new ProviderFailure(`VM provider stream failed: ${codexStage}`);
 		throw new ProviderFailure(status ? `VM provider HTTP ${status}` : 'VM provider stream failed');
 	}
+	if (adaptive && message.role === 'assistant' && message.stopReason === 'length' &&
+		message.provider === binding.model.provider && message.model === binding.model.id) return { adaptiveStop: 'length' };
 	if (message.role !== 'assistant' || !['stop', 'toolUse'].includes(message.stopReason) || message.provider !== binding.model.provider ||
 		message.model !== binding.model.id || (!tools.length && (message.stopReason === 'toolUse' || message.content.some(block => block.type === 'toolCall')))) throw new Error('Invalid VM provider response');
 	// Streaming SDKs can repair partial JSON for display. Never execute that approximation.
@@ -219,6 +222,10 @@ async function runProvider(selected, system, thinking) {
 		const binding = route(selected);
 		const token = attemptToken(binding.model.provider);
 		const policy = JSON.parse(process.argv[5]);
-		const message = await propose(binding, system, readFileSync(0, 'utf8'), token, thinking, binding.stream, toolsFor(policy));
+		const message = await propose(binding, system, readFileSync(0, 'utf8'), token, thinking, binding.stream, toolsFor(policy), policy.adaptiveCall === true, policy.noRetries === true);
+		if (message.adaptiveStop === 'length') {
+			console.log(JSON.stringify({ adaptiveStop: 'length' }));
+			return;
+		}
 		console.log(JSON.stringify({ type: 'message_end', message }));
 }

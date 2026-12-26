@@ -19,6 +19,28 @@ function isRecord(input: unknown): input is Record<string, unknown> {
 	return input !== null && typeof input === 'object' && !Array.isArray(input);
 }
 
+const prompts = new Set(['warning', 'checkpoint_requested', 'handoff_requested']);
+const events = new Set([...prompts, 'step_started', 'instruction_delivered', 'step_verified', 'step_split', 'budget_exhausted', 'recovery_blocked']);
+
+function adaptiveState(data: unknown) {
+	if (!isRecord(data)) return;
+	const { step, event, verified, verifiedAt, queued, callsLeft, timeLeft } = data;
+	if (typeof step !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(step) || typeof event !== 'string' || !events.has(event) ||
+		!numberIn(verified, 0, 3) || !(verifiedAt === null || numberIn(verifiedAt, 1, Number.MAX_SAFE_INTEGER)) ||
+		!(queued === null || typeof queued === 'string' && prompts.has(queued)) || !numberIn(callsLeft, 0, 12) || !numberIn(timeLeft, 0, 3300000)) return;
+	return { step, event, verified, verifiedAt, queued, callsLeft, timeLeft };
+}
+
+export function projectAdaptive(data: unknown, now: number, terminal = false): string {
+	const state = adaptiveState(data);
+	if (!state) return '';
+	const { step, event, verified, verifiedAt, queued, callsLeft, timeLeft } = state;
+	const age = verifiedAt === null || verifiedAt > now ? 'age unknown' : `${Math.floor((now - verifiedAt) / 1000)}s ago`;
+	const label = queued ? `${queued.replaceAll('_', ' ')} queued` : event.replaceAll('_', ' ');
+	const action = terminal || event === 'recovery_blocked' ? 'inspect retained evidence' : 'await capture';
+	return `${step} · verified ${verified} (${age}) · ${label} · ${Math.ceil(timeLeft / 1000)}s at sample · ${callsLeft} calls left · tokens unknown · ${action}${terminal ? '' : ' · '}`;
+}
+
 function parse(input: unknown, digest: string) {
 	if (!isRecord(input)) return;
 	const { attempt, sequence, at, phase, calls, snapshot, reads, repeats, correction, reason } = input;
@@ -27,7 +49,8 @@ function parse(input: unknown, digest: string) {
 		!numberIn(reads, 0, 8) || !numberIn(repeats, 0, reads) || typeof correction !== 'boolean' ||
 		(snapshot !== 'inline' && snapshot !== 'indexed' && snapshot !== 'unknown') || (snapshot !== 'indexed' && reads !== 0) ||
 		(reason !== null && (typeof reason !== 'string' || !reasons.has(reason)))) return;
-	return { sequence, at, phase, calls, snapshot, reads, repeats, correction, reason };
+	const adaptive = adaptiveState(input.adaptive);
+	return { sequence, at, phase, calls, snapshot, reads, repeats, correction, reason, ...(adaptive ? { adaptive } : {}) };
 }
 
 export type VmProgress = NonNullable<ReturnType<typeof parse>> & { readonly lastEventAt?: number | null };
@@ -85,5 +108,5 @@ export function renderProgress(p: VmProgress | undefined, now = Date.now(), surf
 	const detail = surface === 'detail';
 	const stream = p.phase !== 'provider' || (detail && !p.calls) ? (detail ? ' · stream n/a' : '') : p.lastEventAt === undefined ? ' · stream activity unknown' :
 		p.lastEventAt === null ? ' · no stream event yet' : ` · last stream event ${Math.max(0, Math.floor((now - p.lastEventAt) / 1000))}s ago`;
-	return `${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · ${detail ? 'milestone' : 'last progress'} ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
+	return `${projectAdaptive(p.adaptive, now)}${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · ${detail ? 'milestone' : 'last progress'} ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
 }

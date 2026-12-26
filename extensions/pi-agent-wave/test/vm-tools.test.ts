@@ -26,6 +26,17 @@ test('validator CLI returns only fixed rejection tags for the current catalog', 
 	}
 });
 
+test('M5 length stop has a typed outcome only for matching adaptive responses', async () => {
+	const binding = { model: { provider: 'fixture', id: 'model' } };
+	const reply = (model: string, adaptive: boolean) => propose(binding, '', '', 'synthetic', 'off', () => ({
+		result: async () => ({ role: 'assistant', provider: 'fixture', model, stopReason: 'length', content: [] }),
+		async *[Symbol.asyncIterator]() { yield { type: 'text_delta', delta: 'partial' }; },
+	}), [], adaptive);
+	assert.deepEqual(await reply('model', true), { adaptiveStop: 'length' });
+	await assert.rejects(reply('other', true), /Invalid VM provider response/);
+	await assert.rejects(reply('model', false), /Invalid VM provider response/);
+});
+
 async function streamPlan(raw: string) {
 	const tools = toolsFor(plan);
 	const native = { type: 'toolCall', id: 'one', ...call('submit_plan', { slices: [slice] }) };

@@ -196,11 +196,14 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     spec['graphNode'] = config['node']
     if 'workflow' in config:
         workflow = config['workflow']
-        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest'} != {'version', 'graph', 'inputBudget'}
+        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation'} != {'version', 'graph', 'inputBudget'}
                 or type(workflow['inputBudget']) is not int or workflow['inputBudget'] <= 0
                 or type(workflow['version']) is not int or workflow['version'] != 1
                 or workflow['graph'] not in ('build', 'research', 'operations')):
             raise ValueError('invalid VM workflow')
+        if 'adaptive' in workflow and (workflow['graph'] != 'build' or config['node'] != 'thinker_plan'
+                                       or not isinstance(workflow['adaptive'], dict)):
+            raise ValueError('invalid adaptive planner scope')
         if 'pagesDigest' in workflow:
             pages = config.pop('workflowPages')
             if hashlib.sha256(pages).hexdigest() != workflow['pagesDigest']:
@@ -215,6 +218,16 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
             with (root / 'workflow-skills.json').open('xb') as private:
                 os.fchmod(private.fileno(), 0o600)
                 private.write(bundle)
+        if 'implementation' in workflow:
+            import time
+            workflow = dict(workflow)
+            implementation = workflow.pop('implementation')
+            if (workflow['graph'] != 'build' or config['node'] != 'implement' or resource['read_only']
+                    or resource.get('host_services') or resource['base_revision'] == 'vm-create-only'
+                    or implementation['owned'] != owned or not 1 <= config['timeoutSeconds'] <= 3600):
+                raise ValueError('invalid adaptive implementation scope')
+            spec['adaptive'] = dict(implementation, run=resource['run_id'], operation=resource['operation_id'],
+                                    deadline=time.monotonic_ns() + min(config['timeoutSeconds'], 3300) * 10**9)
         spec['workflow'] = workflow
         if workflow['graph'] == 'build' and resource['base_revision'] != 'vm-create-only':
             spec['buildInput'] = build_identity(resource['base_revision'], source, applied)
@@ -259,6 +272,8 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
         spec['operation'] = operation_program(resource['vm_command'], repo, spec)
     if len(json.dumps(spec)) > MAX_DISPATCH_SPEC:
         raise ValueError('VM request exceeds transport budget')
+    if 'adaptive' in spec:
+        resource['vm_adaptive'] = adaptive_binding(spec)
     request = root / 'vm.json'
     request.write_text(json.dumps(spec))
     work = root / 'broker'
@@ -288,9 +303,31 @@ def check_proof(check):
             'outputSha256': hashlib.sha256(check['output'].encode()).hexdigest()}
 
 
+def adaptive_binding(spec):
+    from adaptive.checkpoint_store import digest
+    return digest(spec)
+
+
 def collect(resource):
     path = Path(resource['vm_request'])
     spec = json.loads(path.read_bytes())
+    if 'vm_adaptive' in resource or 'adaptive' in spec:
+        from adaptive.chain_verifier import ChainVerifier
+        from adaptive.step_executor import StepExecutor
+        envelope = spec.get('adaptive')
+        if (not envelope or adaptive_binding(spec) != resource.get('vm_adaptive') or spec['policy'] != POLICY
+                or spec['readOnly'] or resource['read_only'] or spec.get('generation') != resource.get('vm_generation')
+                or spec['attempt'] != resource['acpx_attempt_key'] or spec['revision'] != resource['base_revision']
+                or envelope['run'] != resource['run_id'] or envelope['operation'] != resource['operation_id']
+                or path.with_suffix('.execution').exists() or path.with_suffix('.cancel').exists()):
+            raise ValueError('adaptive_attempt_mismatch')
+        executor = StepExecutor(spec, envelope['checks'], None, lambda *_: False)
+        chain = ChainVerifier(path.parent / 'adaptive', spec, envelope['plan'], executor).collect()
+        resource['vm_checks'] = chain['checks']
+        resource['vm_adaptive_answer'] = render_answers(chain)
+        return collected_delta(resource, spec, chain['delta'])
+    if (path.parent / 'adaptive').exists():
+        raise ValueError('unexpected adaptive records')
     request = json.loads(path.with_suffix('.execution').read_bytes())
     expected_request = dict(spec, kind='execute', command=request['command'])
     if 'vm_command' in resource or 'operation' in spec:
@@ -328,6 +365,17 @@ def collect(resource):
                 raise TimeoutError('VM verification timed out') from error
     result = recover(path.with_suffix('.db'), request, None, verify)
     resource['vm_checks'] = [check_proof(check) for check in request.get('checks', [])]
+    return collected_delta(resource, spec, result)
+
+
+def render_answers(chain):
+    answer = '\n\n'.join(f'[{name}] {text}' for name, text in chain['answers'])
+    if not answer or len(answer.encode()) > 32768:
+        raise ValueError('adaptive_answer_overflow')
+    return answer
+
+
+def collected_delta(resource, spec, result):
     if 'buildInput' in spec:
         resource['vm_snapshot_sha256'] = spec['buildInput']['snapshotSha256']
     delta = None if spec['readOnly'] else {

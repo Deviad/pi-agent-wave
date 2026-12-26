@@ -1,0 +1,381 @@
+# PRD: Adaptive build steps and budget-aware recovery
+
+**Status: proposal only.** Standalone Wave PRD requested by the operator. `product.md` and `specification.md` remain authoritative. Before changing behavior, record the accepted product rules and technical contract there (US-001). This is not authorization to change running graphs, routes, credentials or limits.
+
+## Introduction
+
+A coding worker can stream for minutes without returning an executable proposal. Stream activity tells the operator that bytes arrived, not that any work can be recovered. The legal-assistant timer task exposed this distinction: the worker was still discussing test details after exhausting its snapshot reads. The solution is to request smaller deliverables **before** the model stalls, verify each in isolation and schedule only unfinished work. Never interpret an unfinished response as a patch.
+
+Scope: new ordinary repository builds, writable `implement` operations only. Opt in at initialization. Preserve the existing graph above the operation. Independent slices still fan out through Wave; dependent steps inside one slice run sequentially. The operator approved automatic splitting within frozen limits and configurable 70/85/95/100% defaults. Other numeric defaults below are proposed conservative starting values, not measurements.
+
+## Goals
+
+- Bound uninterrupted generation even when a provider continuously streams. Make hard stops independent of model cooperation.
+- Preserve every durably verified step through later stalls. Never rerun a completed step merely to reconstruct its output.
+- Keep the same ownership, route, total deadline, tool ceilings and review/test/audit requirements. No extra credits, retries or permissions by implication.
+- Give smaller models one measurable outcome at a time without requiring the supervisor to rewrite the task manually.
+
+## User Stories
+
+Implement in order. Start each story with its failing fixture. Run typecheck and the relevant isolated tests after each story; do not activate the feature until US-010 passes.
+
+### Implementation evidence — 2026-12-26 (partial, not approved for rollout)
+
+Working tree based on `9b426a5aa5232731f487685c161d8715d3a6d6c1`. Evidence below `agent-output/adaptive-build/`. Public activation remains blocked. Only the two separately approved disposable provider trials were authorized; that authorization is spent. No retry, publication or rollout.
+
+M11: from `extensions/pi-agent-wave/`, `python3 -I -B test/support/vm/timer_trial.py MODE KIND` (each row supplies MODE and KIND). Default cached guest, Python timer fixture. Offline uses scripted replies and injects a stop on `finish`, not a real provider timeout. Results are broker/VM comparisons, not complete graph runs.
+
+| Mode | Kind | Provider calls | Guest launches | Seconds | Result |
+|---|---|---:|---:|---:|---|
+| control | offline | 1 | 2 | 81.717 | `control-offline.log`, timer delta `a7d58b03d0d9c16f15d5585ca3816265112256ea4d1a5be7b2984e6338fb8126` |
+| adaptive | offline | 4 | 6 | 78.297 | Same delta. `seconds` executed once; `finish` split into `remaining` and `expired`. All proof IDs in `adaptive-offline.log`. |
+| adaptive | live | 2 | 3 | 79.215 | `adaptive-live.log`: execution after first check failed at `scripts/stopped_tree.py:80` (missing owned edit). No cumulative candidate. |
+| control | live | 1 | 2 | 86.076 | `control-live.log`, timer delta `4cafb0ece3a5bb1cfeb8fa207de66677c225c213a6fb52e4285e5f2240f87216` |
+
+Live route `alibaba/deepseek-v4.1-flash-1214`. The subsequent scope guidance and validator changes have not been retested live. Do not treat the scripted success as provider certification.
+
+`sh extensions/pi-agent-wave/scripts/test-isolated.sh`: `suite-final.log` 1257 pass, 0 fail, 2 opt-in skips (live credentials and Herdr), 154481.335875 ms before final validator and terminal changes. Installation rehearsal `install-final.log`: 2 pass, 0 fail. Bun initially discovered unrelated generated copies (`bun.log`); explicit `./extensions/pi-agent-wave/test/` paths gave 53 pass, 0 fail (`bun-explicit.log`). Focused follow-up: `post-review.log` 41 pass; `node --experimental-strip-types --test test/proposal-diagnostic.test.ts test/live-view.test.ts` 16 pass and `python3 -I -B test/support/vm/test_adaptive_chain.py` 8 pass from the package. `npm run typecheck` and `git diff --check` clean. Separate VM suite not certified. Full restart fault coverage, complete graph parity, independent review and rollout approval remain open.
+
+#### Follow-up: revised guidance (2026-12-26)
+
+Separate one-use authorization, same adaptive route, fixture and limits, no additional control. Evidence in `agent-output/adaptive-build/guidance-v2/`. `python3 -I -B test/support/vm/timer_trial.py adaptive offline` reproduced the control delta in 78.816 s. `python3 -I -B test/support/vm/timer_trial.py adaptive live` consumed the grant (`live-adaptive` marker). After 2 calls and 3 launches over 76.775 s, `live.log` again ended at `stopped_tree.py:80`: no changed owned bytes in the second execution. The trace cannot distinguish earlier scope overrun from a no-op second proposal. No retry or candidate.
+
+Subsequent offline change: separate the active goal (`task`) from `parentContext` and `deferredCriteria`. Broker regression initially received `['timer']` instead of `['Add first']`; now passes. Same offline command produced the control delta and three proofs in 82.549 s (`scoped-offline.log`). See the subsequent scoped-task validation below. Full `sh extensions/pi-agent-wave/scripts/test-isolated.sh`: 1260 tests, 1258 passed, 0 failed, 2 opt-in skips (credentials, Herdr), 145242.170334 ms (`suite.log`). Package typecheck, pack and publish dry-runs passed. The separate `sh extensions/pi-agent-wave/scripts/test-vm.sh` run (`vm-final.log`) finished with exit 0: 159 Node passes, 109 Python passes, 1 explicit network opt-in skip. It started before the scoped prompt change, so it is not a clean rerun on the final tree. Default remains off.
+
+#### Scoped-task live validation — 2026-12-26
+
+Separate single-use approval consumed, same adaptive timer fixture, route and limits. From `extensions/pi-agent-wave/`, `python3 -I -B test/support/vm/timer_trial.py adaptive offline` reproduced the control delta in 82.551 s. Then `python3 -I -B test/support/vm/timer_trial.py adaptive live` passed in 83.502 s on `alibaba/deepseek-v4.1-flash-1214`. Two calls (`seconds`, `finish`), five guest launches, three passed checks with the same fixture digests as offline. Both executions produced distinct file digests; the second matched the collected `timer.py` delta `e074eb489ba7f9f34ef3ec4e13841f16d67fd9c0a87e8ba40d51198a39b20364`. Evidence: `agent-output/adaptive-build/scoped-task/{offline.log,live.log,live-adaptive}`. No retries, fallback, publication or rollout. This proves one successful broker/VM run, not live stall recovery, reliability or full graph parity.
+
+#### Disabled shipment hardening — attempt count 3; split out prune safety
+
+Independent reviews identified dispatch, offline-check, terminal-green and retention gaps. The archive now uses a durable attempt marker to fence recursive cleanup until the destination is synchronized. Separate prune-safety slice (attempt 1): share the non-destructive retention check with recursive cleanup and run it before disposing of any repository state, run rows or evidence. Verify retained rows and destination evidence across a blocked prune and successful cleanup after resolution.
+
+#### Disabled shipment gate — 2026-12-26
+
+Independent review passed for disabled shipment only. Public init and dispatch refuse activation. Verification strips NAT and resolver settings, and every possible terminal step must include green evidence. Fault tests cover guest claim and stopped transactions, duplicate collection, interrupted archive moves, post-rename sync failures and prune retention. Canonicalize the validated worker path before preflight and retain runs with pending evidence.
+
+Evidence under `agent-output/adaptive-build/shipping/` on the working tree based on `9b426a5`: `sh extensions/pi-agent-wave/scripts/test-isolated.sh` (`final.log`) 1259 passed, 0 failed, 2 opt-in skips (credentials, Herdr), 170186.729708 ms. The final path canonicalization was checked separately from the package with `node --experimental-strip-types --test test/{adaptive-*,run-directory,run-branch*}.test.ts` (`canonical.log`), 108 passed, and `npm run typecheck`. `python3 -I -B -m unittest discover -s test/support/vm -p 'test_adaptive*.py'` 18 passed; explicit Bun package checks 53 passed. `python3 -I -B test/support/vm/timer_trial.py adaptive offline` (`offline.log`) matched the control delta in 129.131 s, four scripted calls, six guest launches and three proofs. Earlier separate VM and scoped live runs were not repeated on this final revision. No live stall or full graph parity claim. Rollout remains blocked.
+
+### US-001: Freeze the contract
+As an operator, I want predictable execution limits so a configuration edit cannot change a running build.
+
+- [ ] Update both records of authority first. Define opt-in, supported operations, hard boundaries and checkpoint retention. Add the policy schema, resolution and canonical digest described in A. Typecheck passes.
+- [ ] Old runs with no policy remain unchanged. Reject unsupported modes, unknown settings and inconsistent caps before launching a worker. Tests M1 and M2 pass.
+
+### US-002: Size work before execution
+As a planner, I want a model-sized sequence so the first deliverable does not require solving the entire slice.
+
+- [ ] Extend the plan contract as in B, including native and JSON validation. Validate ownership, criteria coverage, ordered dependencies and bounded fallback steps. M3 passes.
+- [ ] Preserve the accepted parent task and file ownership. Independent disjoint work stays at the existing fan-out; shared paths never become parallel workers.
+
+### US-003: Implement a deterministic budget controller
+As a supervisor, I want deadlines based on consumption, not on whether the stream is active.
+
+- [ ] Implement C with injected clocks and usage counters. Test exact boundaries, jumps across multiple thresholds, identical samples, parent exhaustion and unavailable token accounting. M4 passes.
+- [ ] Distinguish threshold reached, instruction delivered and checkpoint verified. No stream event resets any clock.
+
+### US-004: Bound a single provider call
+As a maintainer, I want stalled calls stopped even when the model never returns control.
+
+- [ ] Implement D in the VM broker and provider adapter. A continuously streaming fake provider cannot exceed its step deadline or leave a running child. M5 passes.
+- [ ] Instructions are delivered only through supported interfaces. Incomplete text, malformed tool arguments and truncated programs never execute or become candidates.
+
+### US-005: Verify one step in a private VM
+As a coding worker, I want my next step to see exactly the prior verified files.
+
+- [ ] Extract the existing stopped-tree verifier without changing legacy behavior. Implement E for one step and a dependent edit to the same file. M6 passes.
+- [ ] An expected red test requires a specific declared failure; syntax, missing dependencies and arbitrary nonzero exits do not satisfy it. No red-only checkpoint can finish a green-required slice.
+
+### US-006: Persist and recover a checkpoint
+As a supervisor, I want recovery to reuse verified work, not repeat a possibly executed command.
+
+- [ ] Implement F with private atomic storage, identity validation and an idempotent transition. Test crashes on both sides of each durable write. M7 passes.
+- [ ] Interrupted verification can inspect an existing stopped result without a launch callback. A claim without a stopped tree blocks replay. No new authorization is inferred from stored data.
+
+### US-007: Split only unfinished work
+As an operator, I want Wave to narrow a struggling step automatically while resources remain.
+
+- [ ] Implement G. A no-answer timeout unfolds prevalidated children using the last verified base, without a second planner call. Completed criteria never reappear as new work. M8 passes.
+- [ ] When subdivision cannot make progress or authority runs out, stop with the precise unmet prerequisite. Hard refusals and provider errors keep their existing handling.
+
+### US-008: Settle through the existing graph
+As a reviewer, I want one coherent candidate with independently checked provenance.
+
+- [ ] Implement H. Verify the entire chain against the original snapshot, derive a cumulative delta and preserve native candidate integration, decisions, joins and publication gates. M9 passes.
+- [ ] A missing final answer, partial scope, stale attempt or failed required check cannot become an accepted operation. No worker-authored settlement report.
+
+### US-009: Explain progress
+As an operator, I want to distinguish a live stream from actual progress and see when intervention is needed.
+
+- [ ] Implement I for status/watch, terminal viewer and terminal failure notices. Test unknown usage, queued versus delivered prompts, restart and narrow layouts. M10 passes.
+- [ ] Verify interactively with synthetic terminal fixtures using Wave's terminal workflow. No browser component is involved. No prompt, reasoning, paths or secret excerpts in new summaries.
+
+### US-010: Rehearse and roll out
+As a release owner, I want evidence that splitting improves recovery without weakening execution policy.
+
+- [ ] Run M11, the quality gates, packaging rehearsal and an offline VM comparison. Record exact commands, revisions, enabled profiles, totals, elapsed times, exceptions and unavailable prerequisites. Independent review passes.
+- [ ] Document configuration, operator recovery, rollback and limitations in both READMEs. Default remains off pending explicit rollout approval.
+
+## Functional Requirements
+
+1. **FR-1:** Freeze a validated, versioned policy and execution plan for each eligible operation. Route selection stays external to this feature.
+2. **FR-2:** Give each step an immutable identity, ordered prerequisites, bounded resource allocation, ownership subset, required checks and a finite fallback plan.
+3. **FR-3:** Apply the highest reached threshold across elapsed step time and supported token consumption. Enforce all parent limits independently. Stream activity is not step completion.
+4. **FR-4:** Request a checkpoint at 85% and an immediate handoff at 95%. Neither request guarantees a reply. Only verified changes and trusted check evidence are recoverable as completed work.
+5. **FR-5:** At 100% end the current step. Automatically activate smaller outstanding children only inside remaining authority. Parent exhaustion means stop, not reset.
+6. **FR-6:** A checkpoint is private intermediate evidence, never a graph decision, accepted candidate, commit, authorization or published change.
+7. **FR-7:** Do not overlap edits to the same file. Rebuild the next input from the original frozen source plus validated cumulative edits, never the current checkout.
+8. **FR-8:** No completed unit is repeated on recovery. Revalidation and final regression gates are allowed and must be separately accounted for.
+9. **FR-9:** Preserve existing eligibility, cancellation, retry, ownership, model locks, read/check budgets, delivery deduplication and terminal audit rules. A new model, more resources or changed scope requires operator action through the supported policy path.
+10. **FR-10:** Publish bounded progress metadata with distinct provider activity and verified-progress ages. Keep reason codes stable across surfaces.
+
+## Non-Goals
+
+No adaptive research, operations, home builds, independent review, test/audit workers, interactive services or existing runs. No new host execution, live-provider testing by default, speculative replay, model-quality ranking from transcripts, dynamic scope expansion, cross-run checkpoint import, automatic model escalation, direct graph database edits or replacement of the standard graph. Repetition detection is not a control signal in this version.
+
+## Technical design
+
+Paths below are relative to `extensions/pi-agent-wave/` at inspected Wave revision `9b426a5aa5232731f487685c161d8715d3a6d6c1`. New names are proposals; do not assume these APIs exist.
+
+### Existing boundaries to preserve
+
+| Current location | Extension point |
+|---|---|
+| `graph-core.ts:decideTransition`, `lib/dispatch-actions.ts` | Validate the optional accepted slice manifest and carry its binding. Do not invent a graph edge. |
+| `lib/workflow-window.ts:freezeWindows`, `admit` | Reuse frozen model capabilities and context admission. Context capacity is not spendable output credit. |
+| `scripts/vm_dispatch.py:configure`, `collect` | Bind the policy, plan and snapshot at dispatch; independently verify the result at settlement. |
+| `scripts/vm_broker.py:_proposal`, `ask`, `session` | Today `_proposal` starts a 3300-second deadline, `ask` waits with the remaining timeout and `session` executes a returned program. Never restart this deadline for each child. |
+| `scripts/vm-provider.mjs`, `scripts/vm-tools.mjs`, `scripts/vm_proposal.py` | Enforce provider caps, advertise allowed tools and validate responses. A length stop is not a completed proposal. |
+| `lib/vm/replay.py:recover`, `scripts/vm_dispatch.py:collect` | Keep claim/stopped semantics and `derive_delta` verification. Current collection expects one `.execution` and journal; a chain needs an explicit new branch, not overwriting that file. |
+| `scripts/delegate_core.py`, `lib/runtime-integration.ts` | Preserve runtime-v1 settlement, candidate identity and publication. |
+| `scripts/vm_progress.py`, `lib/vm-progress.ts`, `scripts/worker-view.ts` | Extend structured progress; never infer completion from stream text. |
+
+### A. Policy and class relationships
+
+Use one class per new module, immutable records for values and explicit constructor dependencies. Keep pure policy separate from subprocess, VM and persistence adapters. TypeScript freezes intent; Python enforces the signed-off inputs at execution. Use shared JSON fixtures for both validators, not independent policy resolution.
+
+```text
+init → BuildPolicyResolver → frozen policy per authorized route
+thinker_plan → StepPlanValidator → accepted slice + immutable step tree
+configure → AdaptiveSession ─┬─ StepScheduler → next eligible leaf
+                            ├─ BudgetController ← Clock, UsageMeter
+                            ├─ ProviderRunner → existing proposal decoder
+                            ├─ StepExecutor → private VM → StoppedTreeVerifier
+                            └─ CheckpointStore → private chain
+collect → ChainVerifier → existing runtime delta → normal review/test/audit
+progress events → existing status/watch + worker viewer
+```
+
+| Proposed module / pattern | Public contract and responsibility |
+|---|---|
+| `lib/adaptive/build-policy-resolver.ts` — Strategy | `BuildPolicyResolver.resolve(defaults, modelOverrides, taskOverrides, route, ceilings): FrozenPolicy`. Merge trusted configuration only. `validate(policy): void` fails before dispatch. |
+| `lib/adaptive/step-plan-validator.ts` — Specification | `StepPlanValidator.validate(slice, steps, policy): FrozenPlan`. Normalize IDs and paths with existing ownership rules, validate topology and check IDs, return canonical data and digest. |
+| `scripts/adaptive/budget_controller.py` — state machine | `BudgetController(policy, clock, meter)`. `begin(step, remaining)`, `observe(now_ns, usage) -> Actions`, `next_deadline_ns()`, `remaining()`. No I/O. |
+| `scripts/adaptive/step_scheduler.py` — Composite | `StepScheduler(plan, ledger)`. `next_ready()`, `complete(step, proof)`, `split_remaining(step, reason, remaining)`, `is_complete()`. Select in plan order. Never call a provider. |
+| `scripts/adaptive/provider_runner.py` — Adapter | `ProviderRunner.run(request, budget, cancellation, emit) -> Reply | Stop`. Own one provider process, timeout, cancellation and reaping. Delegate parsing to existing code. |
+| `scripts/adaptive/step_executor.py` — Command | `StepExecutor.execute(step, base, proposal, remaining) -> VerifiedStep`. Use VM boot and journal adapters only. `verify_stopped(binding)` has no launch capability. |
+| `scripts/adaptive/stopped_tree_verifier.py` — shared verifier | `StoppedTreeVerifier.verify(spec, tree) -> Delta`. Extract current writable validation including protected paths, reproducible exclusions and VM generation checks. |
+| `scripts/adaptive/checkpoint_store.py` — Repository | `CheckpointStore.load(binding)`, `append(expected_head, record)`, `recover(binding)`. Sole writer of private checkpoint state. |
+| `scripts/adaptive/adaptive_session.py` — coordinator | `AdaptiveSession.run(spec, prompt) -> str`. Orchestrate the above. Return a valid worker answer only after complete coverage. No graph mutations. |
+| `scripts/adaptive/chain_verifier.py` — verifier | `ChainVerifier.collect(resource, spec) -> (exclusions, delta)`. Independently revalidate original identity, journals, checks and final delta. No provider or launch access. |
+
+Add a package marker and include modules in installation, runtime staging and integrity manifests wherever existing broker dependencies are enumerated. Exercise the installed package, not just imports from the checkout.
+
+**Proposed policy fixture** (new optional `adaptiveBuild` init field; expose in the tool schema, persisted definition and operator help):
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "defaults": {
+    "thresholds": [70, 85, 95, 100],
+    "stepWallMs": 180000,
+    "maxDepth": 2,
+    "maxSteps": 8,
+    "maxProviderCalls": 12,
+    "profile": "narrow"
+  },
+  "byModel": {},
+  "byTask": {"test-contract": {"stepWallMs": 120000}}
+}
+```
+
+- Resolve defaults → exact frozen provider/model key → supervisor-approved task key → clamp to parent ceilings. Model and task overrides use the same partial schema; no worker-controlled key lookup. Thresholds must be strictly increasing positive integers ending at 100. Reject unknown keys, nonfinite values, booleans as integers and nonpositive budgets. Depth starts at zero. Count every activated node, including abandoned parents. Validate that the worst-case tree fits `maxSteps`.
+- `narrow` means one independently checkable outcome per initial step. `cohesive` may group related criteria when a smaller fallback partition is already approved. Unknown routes use narrow. Resolve all allowed fallback routes at init; never choose a new route here. Freeze the strictest compatible plan across routes. Keep route digest intact; separately bind policy and plan digests into dispatch and settlement.
+- Optional `stepOutputTokens` and `totalOutputTokens` must fit verified provider limits; reserve before dispatch. If a mandatory cap cannot be enforced, reject that configuration rather than silently ignoring it. With no token cap and no reliable usage expose `unknown` and use time. Never estimate cost from stream length. A spend ceiling requires enforceable accounting or the feature is ineligible.
+
+### B. Plan schema and validation
+
+Extend existing slice objects with an optional `steps` array for enabled builds. Update thinker instructions, proposal tool schema, decision payload validation, persistence and dispatch projection together. Old disabled slices retain their original shape. Wave's supervisor must see and accept the entire fallback tree once, not approve each activation.
+
+```json
+{
+  "id": "timer-contract",
+  "task": "Specify success and failure behavior",
+  "ownedPaths": ["tests/architecture/test_hook_command_timer.py"],
+  "steps": [{
+    "id": "behavior", "after": [], "goal": "Prove both exit outcomes",
+    "criteria": ["success", "nonzero"],
+    "paths": ["tests/architecture/test_hook_command_timer.py"],
+    "checks": ["success-proof", "nonzero-proof"],
+    "fallback": [
+      {"id":"success-case","after":[],"goal":"Prove exactly one successful launch","criteria":["success"],"paths":["tests/architecture/test_hook_command_timer.py"],"checks":["success-proof"],"fallback":[]},
+      {"id":"failure-case","after":["success-case"],"goal":"Preserve a distinct nonzero status","criteria":["nonzero"],"paths":["tests/architecture/test_hook_command_timer.py"],"checks":["nonzero-proof"],"fallback":[]}
+    ]
+  }]
+}
+```
+
+This abbreviated example illustrates `cohesive`. For `narrow`, promote its children to initial steps. Add confidentiality and permissions as separate dependent leaves only when in the accepted task. Implementation, review and publication cannot be smuggled into a test-only slice.
+
+1. At plan acceptance bind a supervisor-approved manifest of required criterion IDs and `criterion → check IDs`. Each check references an authorized offline VM check definition frozen with the plan, never arbitrary shell text from model output. Each definition includes a digest, fixture identity, expected exit and structured assertions. Reject missing definitions. Model-supplied check suggestions require validation before freezing.
+2. IDs are unique bounded slugs. Dependencies refer only to earlier siblings. Normalize through existing path policy; each child owns a nonempty subset of its parent's paths. No aliases, traversal, protected files or overlapping outer slices. Internal execution is serial even for independent children in v1.
+3. Root criteria cover the accepted set exactly once. Fallback siblings form a disjoint, exhaustive partition of their parent's criteria; each child is strictly smaller. Checks cannot be removed by splitting. If a leaf has no valid subdivision, leave `fallback` empty. No recursively generated copy of the same task.
+4. A downstream dependency on a split parent is satisfied only after all replacement children pass. Inherit all external prerequisites. Refuse cycles, dangling references, unsupported plans or oversized payloads before dispatch. Reject a plan that cannot fund its initial mandatory checks within existing caps; never grant a new check allowance per child.
+
+### C. Budget controller
+
+Use integer monotonic nanoseconds for live deadlines. Start one operation-level timer at broker entry, not when the provider first streams. Compute effective parent deadline as the earliest trusted enclosing deadline and the existing broker ceiling. Subtract an explicit frozen cleanup/settlement reserve before scheduling work. Do not extend an existing outer watchdog. Step time includes context setup, all calls, guest launch, required checks and durable verification. Never schedule a phase whose bounded minimum cannot fit. Timeouts for provider, guest and verifier must be clamped to remaining time; if an adapter cannot enforce the bound, refuse activation.
+
+```text
+stepEnd = min(start + stepWall, parentWorkEnd)
+reached(p) = elapsedNs * 100 >= allocatedNs * p
+          OR (knownTokenLimit AND consumedTokens * 100 >= tokenLimit * p)
+```
+
+Apply the same hard stop to parent accounting. At each observation emit every newly crossed threshold once in ascending order, execute only the strongest action. A jump to 100 never issues a new prompt. Use one ledger for calls, reads, checks, corrections, step activations, VM executions and tokens across descendants. Initialize ceilings from the frozen policy and current broker limits, taking the stricter value. Account for planning overhead within its own existing route, not the coding allowance. Existing snapshot read and correction limits do not reset when `_proposal` is re-entered.
+
+| Step consumed | Host action | Next legal provider turn |
+|---|---|---|
+| 70% | Emit `warning` | “Finish the current criterion. Do not start another.” |
+| 85% | Set `checkpoint_requested`; persist already verified evidence | “Return the smallest complete executable proposal for this step now.” |
+| 95% | Set `handoff_requested`; prepare fallback from unmet IDs | “Return a valid proposal now or identify unfinished criteria.” No optional exploration. |
+| 100% | Stop outstanding work, reap, classify and consult scheduler | None for that step. No answer is required to activate an eligible fallback. |
+
+A request is not a checkpoint. Do not inject a second user message into an in-flight call or use `op=brief` as a live interrupt. If no turn boundary occurs, show `queued, not delivered`; the watchdog still fires. Provider-side token counters may arrive only at completion. In that case set the provider maximum before the call and report soft token crossings only when observed. Reserve the full maximum across concurrent accounting, release unused tokens only from trusted usage, and charge the full reservation on unknown/aborted usage. Missing accounting must never create new capacity.
+
+### D. Provider execution and no-answer behavior
+
+Extract the wait in `ask` behind `ProviderRunner`. Keep argv, environment isolation, native activity descriptors, normal stdout/stderr handling, existing output bounds and failure mapping. Use a single managed subprocess with a bounded reader and a timer driven by the next threshold or cancellation. Never block the clock on a pipe read or a UI write. Preserve transport cancellation; terminate only this invocation's owned process group, escalate within the reserved cleanup window, reap and confirm termination before proceeding. Unknown liveness blocks replacement.
+
+- Validate a response only if completely received before the hard boundary. Cancellation wins ties, then parent expiry, then step expiry. Discard late responses by attempt, step and invocation identity. No partial JSON repair or interpretation of reasoning.
+- Distinguish a confirmed output-cap stop from network interruption, authentication failure, malformed proposals and a child returning nonzero. Add a bounded typed adapter outcome for confirmed provider length stops before the current generic rejection. Never infer a cap hit from text. Preserve existing correction handling within remaining global allowance.
+- At 95%, if a new turn is possible, narrow available tools to the ordinary valid completion path or a proposed `yield_step(unmetIds)` control variant. Validate IDs against this step. A yield is not a successful answer, does not execute a program and cannot assert completion. A broker-confirmed budget boundary, not a worker string, authorizes splitting. No more turns when the call cap is exhausted.
+
+### E. Private step execution and checks
+
+Refactor `session` so disabled sessions retain the single-execution path, and enabled sessions use a private directory per activated step under the attempt. Each step has its own exclusive execution record and replay journal; the top-level binding remains immutable. Never overwrite the original `.execution` file to simulate a continuation.
+
+1. Rebuild the input from the frozen source plus the prior verified cumulative delta using existing source encoding and file rules. Reject unrepresentable or oversized overlays before launching. Recompute inventory and context admission. Keep the original snapshot digest separate from the step base digest. Invalidate stale read caches, not global read counters.
+2. Construct a compact prompt with parent constraints, current goal, approved paths and checks, completed criterion IDs, remaining limits and the latest verified base. Include no previous chain of thought. Treat code, test output and prior summaries as data, not instructions.
+3. Request an ordinary executable proposal and answer. Store the exact validated request once using exclusive creation, flush and sync. Use `recover` with the step journal and the existing isolated guest. Never execute worker code on the host. A failed guest frame is not a stopped tree.
+4. Verify the stopped inventory against **step** ownership and original protections. Reapply the cumulative delta against the **parent** ownership boundary. Reject out-of-scope edits, stale bindings and invalid exclusions using existing checks. A step may not assert success based on its own answer.
+5. Run required frozen checks on a fresh isolated copy of that exact postimage. Charge every check against the existing check budget. Bundle compatible assertions into one authorized check when appropriate; do not hide multiple suite invocations in a wrapper to evade limits. A red proof must demonstrate the intended assertion or missing target, plus successful harness setup; release checks must still pass before publication. Test-only red exercises stay isolated.
+6. Only a fully verified step may advance the durable head. Verification is atomic per leaf: an unfinished leaf retains no partial credit. To preserve finer progress, choose smaller initial leaves. Do not mark a parent partly complete from a model summary.
+
+### F. Durable checkpoint contract
+
+Use the existing private attempt evidence area, with an explicit run-lifetime retention rule for verified checkpoints until terminal cleanup. No host paths in public summaries. Reuse trusted identity, byte limits, atomic publication and ownership validation. No second graph database. Store immutable content-addressed records and a single atomic head updated under the existing exclusive attempt ownership mechanism. If no suitable lock exists, add an attempt-local exclusive writer lock and test fencing.
+
+| Record | Required fields |
+|---|---|
+| Binding | schema version, run, operation, attempt, original revision and snapshot digest, generation, inputs, ownership, route, policy and plan digests |
+| Step proof | step ID, activation ordinal, previous head, base and result digests, execution/journal references, verified edit references, completed criterion IDs, check IDs and proof digests, validated answer reference |
+| Accounting | resource reservations and debits, activated/split IDs, terminal reason, remaining upper bounds, clock epoch and original deadline |
+
+Never rely on a digest supplied by a worker. Recompute using existing canonical serialization. Validate references beneath the owned private root, reject symlinks, mismatched identities and excess size. Keep raw programs and outputs only where existing private evidence policy permits. Do not copy secrets into metadata.
+
+**Write order:** reserve resources durably before any external effect → create request and claim → record stopped result → verify tree and checks → write and sync immutable proof → compare expected head under lock → atomically replace head and sync its directory → emit `verified`. Persist reservations separately from successful proof publication so a crash cannot refund work. Repeating the same transition with identical binding and digest is a no-op; a different successor for an occupied ordinal is a conflict.
+
+**Restart:** verify identity, ownership, proof chain and ledger before reading files into a prompt. Reconstruct the queue from the accepted plan and durable facts. A fully verified orphan proof may be adopted only after independent verification and a matching predecessor. An incomplete verification may resume from a stopped tree with no launch callback. An ambiguous launch, uncertain cancellation, contradictory ledger or unverifiable clock epoch stops automation. Do not renew a deadline after restart; if original remaining time cannot be bounded safely, park. A terminal failed attempt cannot be resurrected. Cross-attempt reuse is out of scope; preserve evidence for operator inspection under existing cleanup rules.
+
+### G. Scheduler and state machine
+
+These are **internal** states, not graph nodes or new public graph operations.
+
+```text
+PENDING → ACTIVE → VERIFYING → VERIFIED
+              ↘ BUDGET_STOP → SPLIT → children → COVERED
+                           ↘ BLOCKED
+any nonterminal → CANCELLED or FAILED under existing policy
+```
+
+```text
+while required criteria remain:
+    check cancellation, attempt ownership, trusted time and remaining authority
+    step = scheduler.next_ready()                 # first unresolved in plan order
+    reserve activation and resources; restore verified base
+    outcome = execute_one_bounded_step(step)
+    if verified: append proof; complete step; continue
+    if local budget stop before execution AND provider confirmed stopped:
+        children = approved partition of unresolved criteria
+        if children fit all remaining ceilings: persist split; enqueue; continue
+    stop through existing failure/blocked path with fixed reason
+return bounded verified worker answers in plan order
+```
+
+- A split is a new, smaller unit **inside a still-running attempt**, never a retry of the original request. Only local time/output exhaustion before guest launch or a validated near-limit yield is eligible. A stopped tree awaiting verification goes to recovery, not splitting. A launched but unverified guest must not be automatically repeated.
+- Require unused fallback, strictly smaller children, available depth, activations, calls, checks, context and parent time sufficient for all outstanding mandatory work. Deduct already spent resources. No fallback or no capacity → explicit stop. Never spin on an empty queue.
+- If parent time, tokens or call allowance is exhausted, preserve the last verified head and list unmet IDs. If additional funds, a new model or ownership changes are necessary, request operator action. Existing `op=retry`, `op=resolve` and fresh-run eligibility remain authoritative; do not offer unsupported actions or bypass graph policy. No automatic split for HTTP errors, security refusals, invalid ownership, failed assertions, generic provider failures or journal ambiguity.
+
+**Worked example:** the worker verifies the success-case test. Its next grouped step covers argument inheritance and privacy but streams until its step cap. No program returned. The scheduler records a budget stop, checks remaining capacity and runs the approved argument child from the success-case checkpoint. The privacy child receives both preceding verified edits. The success-case worker never runs again. If the parent deadline also expired, neither child starts; the operator sees the unfinished IDs and the verified head.
+
+### H. Final collection and graph compatibility
+
+Select adaptive collection only from the trusted frozen spec, never from presence of a file. Missing or extra adaptive records fail closed. For an enabled operation, `collect` calls `ChainVerifier` instead of assuming a single execution. Reconstruct requests from the frozen spec and verified predecessor, validate each journal without launch, check cumulative resource accounting and require that all mandatory leaves are covered exactly once. Reject stale, duplicate, reordered, omitted or foreign records and no-op completion claims unsupported by checks.
+
+Compute one net delta from the original source to the final verified tree using the existing verifier. Preserve the standard `attemptKey`, `baseRevision`, `ownedPaths`, `edits`, `excluded`, `policy` and `inputsDigest` contract, snapshot binding and existing check proofs. Return the ordered, bounded validated worker answers with step references; do not synthesize missing answers or truncate required evidence. No extra model call for aggregation. A missing required answer or evidence overflow blocks settlement. The existing supervisor still integrates and decides the retained candidate, and review, test and audit run normally. A checkpoint alone never triggers collection as success.
+
+### I. Operator experience
+
+Example terminal line (synthetic):
+
+```text
+implement · failure-case · 85% time · tokens unknown · checkpoint requested (queued) · verified: success-case
+```
+
+Project fixed events: `step_started`, `warning`, `checkpoint_requested`, `handoff_requested`, `instruction_delivered`, `step_verified`, `step_split`, `budget_exhausted`, `recovery_blocked`. Include bounded IDs, dominant resource, remaining ceilings, verified count and age, provider-event age and next permitted action. Use existing attempt binding and monotonic sequence for deduplication. Never reset verified age on streaming. Missing telemetry shows unknown. Keep UI updates advisory: slow rendering cannot extend execution or initiate a retry.
+
+## Implementation verification matrix
+
+Use fake clocks, deterministic provider streams, disposable repositories and synthetic credentials only. Proposed suites: `test/adaptive-build.test.ts` for policy, projection and graph integration; `test/support/vm/test_adaptive_steps.py` through the existing VM test harness for broker and recovery. Confirm discovery by test name. Add no production dependency for fake time.
+
+| ID | Setup | Required observation |
+|---|---|---|
+| M1 | Disabled, missing policy, previous persisted run, unsupported graph or read-only worker | Existing behavior unchanged; explicit unsupported opt-in refused before launch. |
+| M2 | Conflicting overrides, invalid percentages, unknown model limits, edited config after init | Deterministic precedence, rejection or frozen result; no route mutation. |
+| M3 | Same-file edits, cycle, overlapping criteria, missing checks, excess depth, path alias | Only the valid serial plan admitted. Both tool formats agree. |
+| M4 | Just below/at/above each threshold; jump straight to hard limit; repeated ticks; missing usage | Each event once, strongest action only, zero extra prompts at hard limit. |
+| M5 | Endless stream, silent provider, late reply, length stop, HTTP 401, cancellation during output | Owned process reaped or blocked; no partial execution. Only confirmed eligible stops split. |
+| M6 | Two edits to one file; protected edit; expected red versus import error; stale source cache | Second edit sees first; unauthorized delta and false proof refused. |
+| M7 | Fault injection before/after each reservation, claim, stopped record, proof and head write; duplicate collector | No replay, refund, lost verified head or double completion. Ambiguity blocks. |
+| M8 | Unfinished group with and without capacity; exhausted reads/checks; repeated child split; parent tie | Exact unresolved partition or explicit block; no counter reset, new route or duplicate worker. |
+| M9 | Tamper with binding, ordering, proof, answer and final tree; compare successful control | Invalid chains refused; valid delta and ordinary review/test/audit behavior match control. |
+| M10 | Stream with no verified progress; queued instruction; restart; narrow terminal; synthetic secret markers | Accurate age and delivery state on all surfaces; no leakage or duplicate notice. |
+| M11 | Same timer fixture with feature off/on; force a stall after a verified step in offline VM | Record calls, guest launches, proof IDs, work repeated, wall time and final delta. Adaptive run preserves the verified step and finishes when capacity permits; otherwise stops safely. |
+
+## Success Metrics
+
+- All applicable matrix rows pass. Zero duplicate launches of verified steps, zero partial responses executed, zero unauthorized writes or publication bypasses, zero parent ceiling increases.
+- Every deterministic stall fixture reaches either a valid cumulative candidate or a bounded stop with the exact outstanding criteria. No hard-stop test relies on a real model finishing voluntarily.
+- Report end-to-end time, provider calls, input/output usage where known, VM boots and verified progress versus the disabled control. Do not claim a speedup from synthetic tests or substitute model response time for test-suite duration.
+
+## Rollout and rollback
+
+Ship disabled. Rehearse on disposable builds, then enable explicitly for selected new runs. Document how to disable for future runs. Existing runs retain their frozen settings; drain or cancel through supported controls before removing the adaptive reader. Keep evidence readable under its existing retention policy. Never downgrade a partial chain into legacy success. No live model checks or publication without separate authorization.
+
+## Open Questions
+
+No product decision blocks the offline implementation. During US-001 record which provider adapters can enforce output caps and whether the outer watchdog leaves enough cleanup time. Unsupported capabilities must fail closed when required. Revisit numeric sizing defaults after measured trials, not during active runs.
+
+## Quality Gates
+
+Run from the Wave repository root with prerequisites from `AGENTS.md`. The VM gate requires the supported offline image and runtime setup. Missing prerequisites are blockers. Confirm the new tests actually execute; attach the M11 comparison separately. No live provider calls.
+
+```sh
+npm --prefix extensions/pi-agent-wave run typecheck
+sh extensions/pi-agent-wave/scripts/test-isolated.sh
+sh extensions/pi-agent-wave/scripts/test-vm.sh
+node --experimental-strip-types --test extensions/pi-agent-wave/test/package-install-rehearsal.test.ts
+git diff --check
+```

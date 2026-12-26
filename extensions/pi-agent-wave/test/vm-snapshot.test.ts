@@ -174,13 +174,25 @@ assert derive_delta(s,['note','image'],t,None,protected=protected)['owned']['ima
 
 for (const [file, ...checks] of [
 	["test_replay.py", "Recovery"],
+	["test_adaptive_steps.py", "Budget"],
+	["test_adaptive_provider.py", "Provider"],
+	["test_adaptive_chain.py", "Chain"],
 	["test_dispatch.py", "MandatoryVM"],
 	["test_dispatch.py", "ProviderPreparation", "StoppedCollection"],
 	["test_failure.py", "FailureCause"],
 	["test_transfer.py", "Transport.test_refuse_ambiguous_frames", "Transport.test_authenticate_before_parsing"],
 ]) {
 	test(`VM recovery: ${file} without provider or boot (${checks.join(', ')})`, () => {
-		execFileSync("python3", ["-I", "-B", join(import.meta.dirname, "support/vm", file), ...checks], { stdio: "pipe", timeout: 30_000 });
+		const script = join(import.meta.dirname, 'support/vm', file);
+		const run = (names: string[]) => execFileSync('python3', ['-I', '-B', script, ...names], { stdio: 'pipe', timeout: 30_000 });
+		if (checks[0] !== 'MandatoryVM') { run(checks); return; }
+		// The full class exceeds the subprocess watchdog. Discover every case and keep the watchdog per batch.
+		const discover = `import runpy, sys, unittest
+suite = runpy.run_path(sys.argv[1])['MandatoryVM']
+for name in unittest.defaultTestLoader.getTestCaseNames(suite): print('MandatoryVM.' + name)`;
+		const names = execFileSync('python3', ['-I', '-B', '-c', discover, script], { encoding: 'utf8', timeout: 30_000 }).trim().split('\n');
+		assert.ok(names.every(name => /^MandatoryVM\.test_\w+$/.test(name)));
+		for (let start = 0; start < names.length; start += 10) run(names.slice(start, start + 10));
 	});
 }
 

@@ -144,6 +144,15 @@ def tracking(path, key):
         pending.put_nowait(None)
 
 
+def adaptive_progress(snapshot):
+    active = _active.get()
+    if active:
+        state, pending, _ = active
+        if state['sequence'] < 96:
+            state.update(adaptive=snapshot, sequence=state['sequence'] + 1, at=time.time_ns() // 1_000_000)
+            pending.put_nowait(state.copy())
+
+
 def provider_call():
     active = _active.get()
     return active[0]['calls'] if active else 0
