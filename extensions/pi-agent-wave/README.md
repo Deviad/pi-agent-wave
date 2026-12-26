@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+Run `/wave-web rehearse` in the interactive Pi terminal to check gateway denial and delivery with a fixed in-memory fixture. It accepts no address, changes no preferences and performs no DNS lookup or HTTP request. A pass does not establish live connectivity or grant permission.
+
 ## Offline capability recovery
 
 Browser, actions, pinned MCP tools and sharing have no user-facing enable switch in this increment. Their host contracts are exercised with offline fixtures only. An absent confined renderer returns `browser_unavailable`; do not fall back to a desktop browser. Public read permission is not submission permission. Deny a mismatched preview and prepare a fresh one. An expired or revoked plan cannot be replayed. Keep the private action database across restarts: for `unknown`, check the recipient's records independently and reconcile manually before any fresh intent. Never clear a claim by deleting state or retrying a graph step. Stop incompatible active work before downgrade; keep receipts and policy separate from temporary workspaces.

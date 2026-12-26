@@ -2,6 +2,8 @@
 
 **Offline capability rehearsal:** Browser rendering, form submissions, selected MCP tools and evidence sharing are internal contracts, not enabled worker tools. Web read approval never authorizes a submission. If a submission outcome is `unknown`, stop and reconcile with the recipient before starting a new intent. See the [package recovery notes](extensions/pi-agent-wave/README.md#offline-capability-recovery).
 
+Run `/wave-web rehearse` to check the gateway locally with synthetic requests. It cannot reach the network or grant access.
+
 Use `/wave-web status` in the local terminal to inspect persistent web preferences. Policy starts disabled. Approvals apply across projects and future runs, but do not attach a reader or enable guest networking. The `wave-collection` reader is under offline verification and not enabled for external traffic. See the [operator reference](extensions/pi-agent-wave/README.md#local-web-policy).
 
 Direct model reads of named inputs use an attempt-specific offline grant. A retry gets a fresh grant, not the previous worker’s session. No web access is implied.

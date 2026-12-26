@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+### Staged Pi integration
+
+The operator can rehearse the public gateway locally with `/wave-web rehearse` without enabling web access or changing policy. The fixture proves local wiring, not live access or permission to submit.
+
 ### Offline integration rehearsal
 
 Only selected pinned integrations can use the existing read and preview paths. Sharing is limited to accepted, released public evidence for named downstream operations. Upgrades confer no consent and disabling a capability must preserve receipts.

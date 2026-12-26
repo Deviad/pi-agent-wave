@@ -27,6 +27,18 @@ function fixture(t: TestContext) {
   } };
 }
 
+test('gateway rehearsal is TUI-only and independent of persistent policy', async t => {
+  const { dir, command, ui, run, messages, prompts } = fixture(t);
+  await command('rehearse', { mode: 'rpc', hasUI: true, ui });
+  assert.match(messages.at(-1)!, /requires the local interactive terminal/);
+  await run('rehearse');
+  assert.equal(messages.at(-1), 'Gateway fixture passed; no network or policy changes.');
+  assert.deepEqual(readdirSync(dir), []);
+  assert.deepEqual(prompts, []);
+  await run('rehearse example.org');
+  assert.match(messages.at(-1)!, /^\/wave-web status/);
+});
+
 test('only interactive local commands open the store; strict grammar, status and exact IDNA list', async t => {
   const { dir, command, ui, run, messages, policy } = fixture(t);
   await command('enable', { mode: 'rpc', hasUI: true, ui });

@@ -5,7 +5,7 @@ import { canonicalWebHost, readWebPolicy, unicodeWebHost, WebPolicyWriter,
 
 type UI = Pick<ExtensionContext['ui'], 'notify' | 'select'>;
 type Context = Pick<ExtensionContext, 'mode' | 'hasUI'> & { ui: UI };
-const usage = '/wave-web status | enable | disable | mode ask_once | mode allow_all | list | add HOST | remove HOST | pending';
+const usage = '/wave-web status | enable | disable | mode ask_once | mode allow_all | list | add HOST | remove HOST | pending | rehearse';
 const approve = 'Approve this domain for all future runs';
 const open = 'Allow all public HTTPS reads';
 
@@ -52,6 +52,11 @@ export function createWebPolicyCommand(directory = resolveAgentDir, start = (dir
     if (mode !== 'tui' || !hasUI) return ui.notify('/wave-web requires the local interactive terminal.', 'error');
     try {
       const args = raw.trim() || 'status';
+      if (args === 'rehearse') {
+        const { rehearseGateway } = await import('./gateway-rehearsal.ts');
+        await rehearseGateway();
+        return ui.notify('Gateway fixture passed; no network or policy changes.');
+      }
       dir ??= directory();
       if (args === 'status' || args === 'list') {
         const policy = readWebPolicy(dir);

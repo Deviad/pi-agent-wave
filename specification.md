@@ -1,5 +1,9 @@
 # pi-agent-wave — Technical Specification
 
+### Local Pi gateway rehearsal
+
+Register `/wave-web rehearse` through the shipping TUI command only. Exercise PublicGateway with a fixed HTTPS fixture, synthetic address and in-memory transport, including an explicit denied request before resolution. No user URL, DNS, HTTP, attachment, grant, persistent change or live fallback. Report fixture success only after verifying delivery and denial. Test the real extension in a disposable offline Pi profile. Public reads and provider trials require separate approvals.
+
 ### Phase 6: offline integration contracts
 
 Apply US-014–016 of tasks/prd-agent-capability-platform.md. Trusted pinned tool adapters may request only a gateway read or prepare an ActionCoordinator preview; never expose a server transport to the caller. Release immutable public evidence only against current graph facts and declared recipients. Persist explicit per-capability switches and active format requirements separately from durable receipts. These are offline host contracts; no automatic enablement or live registration.
