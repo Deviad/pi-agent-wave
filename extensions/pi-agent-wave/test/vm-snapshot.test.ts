@@ -173,6 +173,11 @@ assert derive_delta(s,['note','image'],t,None,protected=protected)['owned']['ima
 });
 
 for (const [file, ...checks] of [
+	["test_inspection.py", "InspectionTest"],
+	["test_output_capture.py", "OutputCapture"],
+	["test_output_reader.py", "OutputReaderTest"],
+	["test_input_broker.py", "InputBroker"],
+	["test_frozen_input_reader.py", "FrozenInputReaderTest"],
 	["test_replay.py", "Recovery"],
 	["test_adaptive_steps.py", "Budget"],
 	["test_adaptive_provider.py", "Provider"],

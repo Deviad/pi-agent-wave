@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+### Agent capabilities: phase 1 (implementation target)
+
+As specified in `tasks/prd-agent-capability-platform.md` US-001–002, explicit `modelReadable: true` on named UTF-8 inputs opts new ordinary offline attempts into local v2 inspection. Workers can page approved inputs without spending guest checks and inspect retained output without rerunning checks. Unmarked files stay runtime-only. No web, workspace mutation, service or approval authority is added. Legacy attempts retain their limits.
+
 ### Adaptive build steps (explicit opt-in; default off)
 
 New offline projection repository builds may opt in at initialization to sequential, independently checked steps inside writable `implement` slices only. No change to historical runs, other workers, independent fan-out or review/test/audit. A live stream is not recoverable progress. Default thresholds are 70% warning, 85% checkpoint request, 95% immediate handoff and 100% hard stop. Only an approved smaller partition of unfinished criteria can activate, within the original time, ownership, model and resource limits. Private verified checkpoints survive stalls until evidence pruning; they grant no authority and cannot be published. Only complete work with a valid final answer can enter ordinary candidate settlement. Apply only to initial implementations. Repairs use ordinary dispatch. Global activation is not approved.

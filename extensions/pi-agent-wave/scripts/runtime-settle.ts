@@ -155,7 +155,8 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit
 	let buildProof;
 	if (proof && typeof proof === 'object' && 'snapshotSha256' in proof) {
 		if (!('revision' in proof) || proof.revision !== config.baseRevision || !('checks' in proof)) throw new Error('invalid build proof revision');
-		buildProof = { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks: proof.checks };
+		buildProof = { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks: proof.checks,
+			...('inspectionV2' in proof && proof.inspectionV2 === true ? { inspectionV2: true } : {}) };
 	}
 	const observation = parseRuntimeObservation({
 		buildProof,

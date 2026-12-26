@@ -28,6 +28,9 @@ test('only bounded check proofs survive observation parsing', () => {
 	const verified = proof('a'.repeat(40), 1);
 	assert.deepEqual(parseRuntimeObservation({ ...observed, buildProof: verified }).buildProof, verified);
 	assert.equal(parseRuntimeObservation(observed).buildProof, undefined);
+	const v2 = { ...verified, inspectionV2: true, checks: Array(5).fill(verified.checks[0]) };
+	assert.deepEqual(parseRuntimeObservation({ ...observed, buildProof: v2 }).buildProof, v2);
+	assert.throws(() => parseRuntimeObservation({ ...observed, buildProof: { ...v2, checks: [...v2.checks, verified.checks[0]] } }), /build proof/);
 	for (const checks of [Array(4).fill(verified.checks[0]), [{ ...verified.checks[0], output: 'private' }], [{ ...verified.checks[0], status: 256 }]]) {
 		assert.throws(() => parseRuntimeObservation({ ...observed, buildProof: { ...verified, checks } }), /build proof/);
 	}

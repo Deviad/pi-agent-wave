@@ -15,7 +15,7 @@ import { paneLines } from "./lib/pane-read.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
 import { RuntimeIntegration } from "./lib/runtime-integration.ts";
 import { projectReview, vmReviewEvidence } from "./lib/review-revision.ts";
-import { captureRunInputs, INPUT_FILE_LIMIT } from "./lib/run-inputs.ts";
+import { captureRunInputs, INPUT_FILE_LIMIT, validateReadableScope, vmInputManifest } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
 import { parseRuntimeStagingManifest, validateVmAppliedBase } from "./lib/runtime-staging.ts";
 import { homedir } from 'node:os';
@@ -219,7 +219,7 @@ const GraphParams = Type.Object({
 	autoDispatch: Type.Optional(Type.Boolean()),
 	graph: Type.Optional(Type.Union([Type.Literal("build"), Type.Literal("research"), Type.Literal("operations")])),
 	task: Type.Optional(Type.String()),
-	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String() }, { additionalProperties: false }))),
+	inputs: Type.Optional(Type.Array(Type.Object({ name: Type.String(), path: Type.String(), modelReadable: Type.Optional(Type.Boolean({ description: 'Explicitly allow direct model reads of this UTF-8 text snapshot on ordinary offline runs without services.' })) }, { additionalProperties: false }))),
 	sourceGrant: Type.Optional(Type.String({ pattern: '^[0-9a-f]{64}$', description: 'Init only: exact operator-approved source digest for research or operations. Explicitly attach wave-collection to each search dispatch.' })),
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Repository checkout. For repository builds use this or default to cwd; omit workspaceRoot.' })),
@@ -464,6 +464,7 @@ export function materializeRuntimeEvidence(graphStore: GraphStore, runId: string
 }
 
 interface RunInitializationRequest {
+	readonly hostServices?: readonly string[];
 	readonly sourceGrant?: string;
 	readonly reviewPaths?: readonly string[];
 	readonly previousRunId?: string;
@@ -483,6 +484,7 @@ interface RunInitializationRequest {
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
 	const options = { adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
+	validateReadableScope(request.inputs ?? [], request.graph, options, request.hostServices);
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	if (validated.root) {
 		if (request.dispatchWorkspaceRoot !== undefined) throw new Error('Conflicting roots: for repository tasks omit workspaceRoot and use dispatchWorkspaceRoot; for home mode omit dispatchWorkspaceRoot.');
@@ -499,7 +501,7 @@ export function initializePreparedRun(graphStore: GraphStore, request: RunInitia
 	if (issues.length) throw new TaskPreparationError(issues);
 	const captured = captureRunInputs(request.inputs ?? []);
 	const content = new RuntimeContentStore(graphStore.dbPath);
-	const inputs = captured.map((input) => ({ name: input.name, sourcePath: input.sourcePath, ...content.retain(input.content) }));
+	const inputs = captured.map(({ content: bytes, ...record }) => ({ ...record, ...content.retain(bytes) }));
 	return graphStore.initRun(request.story, request.graph, request.task, policy, request.commands, { ...options, inputs });
 }
 
@@ -1437,7 +1439,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const resolved = await resolvePolicy(policyInput, executor(pi));
 					const state = initializePreparedRun(graphStore, {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
-						sourceGrant: params.sourceGrant, reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
+						hostServices: params.hostServices, sourceGrant: params.sourceGrant, reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
 						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, adaptiveBuild: params.adaptiveBuild, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					}, resolved, ctx.cwd ?? process.cwd());
@@ -1522,7 +1524,12 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (implementation && (params.hostServices?.length || params.commands?.length)) {
 						throw new Error('[dispatch_precondition] Adaptive steps do not support services or commands');
 					}
+					const frozenInputs = graphStore.runInputs(runId);
 					const requestedNetwork = process.env.PI_WAVE_VM_NETWORK ?? 'offline';
+					if (frozenInputs.some(input => input.modelReadable) && (requestedNetwork !== 'offline' || params.hostServices?.length ||
+						params.commands?.length || graphStore.adaptiveBuild(runId) || graphStore.review(runId) || graphStore.getRun(runId).graph_name === 'operations')) {
+						throw new Error('[dispatch_precondition] modelReadable requires ordinary offline dispatch without services or commands');
+					}
 					const hostServices = dispatchServices(resolveAgentDir(), runId, operation.node, workflow?.sourceGrant, params.hostServices, requestedNetwork);
 					const generation = graphStore.vmGeneration(runId);
 					const vmImages = generation?.images ?? resolveVmImages();
@@ -1627,8 +1634,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						try {
 							evidence = materializeRuntimeEvidence(graphStore, runId, privateRunDir);
 							if (evidence.inputs.length) {
-								if (graphStore.runInputs(runId).reduce((total, input) => total + input.bytes, 0) > 256 * 1024) throw new Error("[dispatch_precondition] VM inputs exceed 256 KiB");
-								const inputs = Object.fromEntries(evidence.inputs.map(({ name, path }) => [name, readFileSync(path, "base64")]));
+								if (frozenInputs.reduce((total, input) => total + input.bytes, 0) > 256 * 1024) throw new Error("[dispatch_precondition] VM inputs exceed 256 KiB");
+								const inputs = vmInputManifest(frozenInputs, evidence.inputs);
 								writeFileSync(join(privateRunDir, "vm-inputs.json"), JSON.stringify(inputs), { mode: 0o600, flag: "wx" });
 							}
 							if (repositoryBuild) {

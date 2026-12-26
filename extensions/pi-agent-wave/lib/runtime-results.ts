@@ -51,6 +51,7 @@ export interface RuntimeAttemptInput {
 
 /** What the exclusive prompt process actually observed; recorded, never inferred. */
 export interface BuildProof {
+	readonly inspectionV2?: true;
 	readonly revision: string;
 	readonly snapshotSha256: string;
 	readonly checks: readonly { status: number; programSha256: string; outputSha256: string }[];
@@ -59,8 +60,9 @@ export interface BuildProof {
 function parseBuildProof(value: unknown): BuildProof {
 	const proof = record(value);
 	const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
-	if (Object.keys(proof).length !== 3 || typeof proof.revision !== 'string' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(proof.revision) ||
-		!hash(proof.snapshotSha256) || !Array.isArray(proof.checks) || proof.checks.length > 3) throw new Error('invalid build proof');
+	const v2 = proof.inspectionV2 === true;
+	if (Object.keys(proof).length !== (v2 ? 4 : 3) || typeof proof.revision !== 'string' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(proof.revision) ||
+		!hash(proof.snapshotSha256) || !Array.isArray(proof.checks) || proof.checks.length > (v2 ? 5 : 3)) throw new Error('invalid build proof');
 	const checks = proof.checks.map((item: unknown) => {
 		const check = record(item);
 		const { status, programSha256, outputSha256 } = check;
@@ -68,7 +70,7 @@ function parseBuildProof(value: unknown): BuildProof {
 			!hash(programSha256) || !hash(outputSha256)) throw new Error('invalid build proof check');
 		return { status, programSha256, outputSha256 };
 	});
-	return { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks };
+	return { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks, ...(v2 ? { inspectionV2: true } : {}) };
 }
 
 export interface RuntimeObservation {

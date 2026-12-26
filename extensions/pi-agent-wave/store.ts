@@ -23,7 +23,7 @@ import { headlessPresentationIdentity, herdrPresentationIdentity, parseWorkerTra
 import { createAcpxAttemptIdentity } from "./lib/acpx-types.ts";
 import { selectAcpAgent } from "./lib/acpx-select.ts";
 import { RuntimeContentStore } from "./lib/runtime-content.ts";
-import { parseRunInputs } from "./lib/run-inputs.ts";
+import { parseRunInputs, validateReadableScope } from "./lib/run-inputs.ts";
 import { RuntimeIntegration, type IntegrationStatus } from "./lib/runtime-integration.ts";
 import { parseRuntimeStagingManifest } from "./lib/runtime-staging.ts";
 import { canonical, candidateContents, type RuntimeLedger, type OperatorRuntimeLedger, parseRuntimeCandidate, parseRuntimeCheckpoint, type RuntimeCheckpoint, parseRuntimeContent, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, runtimeDigest, type ResultContract, type RuntimeAttempt, type RuntimeAttemptInput, type RuntimeContent, type RuntimeDecision, type RuntimeDecisionInput, type RuntimeDecisionKind, type RuntimeRetryInput, type RuntimeRetryResult, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
@@ -1475,7 +1475,7 @@ export class GraphStore {
 		if (options.dispatchWorkspaceRoot !== undefined && !isAbsolute(options.dispatchWorkspaceRoot)) throw new Error("dispatch workspace must be an absolute directory");
 		const dispatchRoot = options.dispatchWorkspaceRoot === undefined ? null : realpathSync(options.dispatchWorkspaceRoot);
 		if (dispatchRoot && !statSync(dispatchRoot).isDirectory()) throw new Error(`dispatch workspace must be an existing directory: ${dispatchRoot}`);
-		parseRunInputs(options.inputs ?? []);
+		validateReadableScope(parseRunInputs(options.inputs ?? []), graph, options);
 		const supervisorSessionId = options.supervisorSessionId ?? null;
 		if (supervisorSessionId !== null && !supervisorSessionId.trim()) throw new Error("supervisor session id is empty");
 		return { root, dispatchRoot, commands, supervisorSessionId };

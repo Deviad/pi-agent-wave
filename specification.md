@@ -1,5 +1,9 @@
 # pi-agent-wave — Technical Specification
 
+### Agent capabilities: local inspection v2 (implementation target)
+
+Adopt `tasks/prd-agent-capability-platform.md` US-001–002, tool protocol and budgets, and M01–04 for new ordinary offline VM attempts only. Freeze per-input `modelReadable` (absent means false); a positive opt-in selects v2. Exclude independent review, adaptive execution and attached services. Verify immutable bytes against frozen identities before exposing a separate inventory. Use strict native/JSON `read_input` proposals, opaque attempt-bound cursors, idempotent request IDs, UTF-8 pages and independent 128 KiB input and repository allowances in place of the legacy read count for v2. Respect tighter provider and deadline limits. Retain bounded head/tail check streams with explicit loss and expiry; reserve verification capacity. Preserve legacy transport, grants, tool correction, settlement and publication. Later phases require separate adoption.
+
 ### Adaptive build v1 (default off; staged verification)
 
 Limit opt-in to offline projection builds. Refuse NAT at initialization and dispatch, including on feedback rounds. Use adaptive planning and implementation only in round 1, fix iteration 0; ordinary feedback repairs use the updated assignment without replaying the initial steps. Admit plans only when every implementation route can fit the primary sequence plus reserves.

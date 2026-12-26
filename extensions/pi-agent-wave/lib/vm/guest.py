@@ -1,5 +1,6 @@
 """Diskless guest init only. The child never inherits a serial or supervisor descriptor."""
 import base64
+import codecs
 import errno
 import hmac
 import json
@@ -148,6 +149,41 @@ def drain(stream, output, limit):
             output.extend(chunk[:limit - len(output)])
 
 
+STREAM_HALF = 32 * 1024
+
+
+def capture_stream(stream, streams, name):
+    head, tail = bytearray(), bytearray()
+    total = 0
+    decoder = codecs.getincrementaldecoder('utf-8')()
+    binary = False
+    with stream:
+        while chunk := stream.read(8192):
+            total += len(chunk)
+            if not binary:
+                try:
+                    binary = b'\0' in chunk
+                    decoder.decode(chunk)
+                except UnicodeDecodeError:
+                    binary = True
+            take = min(STREAM_HALF - len(head), len(chunk))
+            head.extend(chunk[:take])
+            tail.extend(chunk[take:])
+            del tail[:-STREAM_HALF]
+    # A pending prefix at EOF is malformed, not a retention boundary.
+    binary = binary or bool(decoder.getstate()[0])
+    if not binary:
+        _, end = codecs.utf_8_decode(head, 'strict', False)
+        if total == len(head) + len(tail) and total - end <= STREAM_HALF:
+            tail[:0] = head[end:]
+        del head[end:]
+        while tail and tail[0] & 0xc0 == 0x80:
+            del tail[0]
+    streams[name] = dict(head=base64.b64encode(head).decode('ascii'),
+                         tail=base64.b64encode(tail).decode('ascii'),
+                         omitted=total - len(head) - len(tail), binary=binary)
+
+
 def install_wheels(inputs, destination):
     import zipfile
     remaining = 8 * 1024 * 1024
@@ -229,6 +265,7 @@ def cleanup_children():
 def execute(request, track, cleanup):
     setup(request)
     checking = request['kind'] == 'check'
+    separate = checking and bool(request.get('readableInputs'))
     debugging = not checking and request.get('diagnostics') is True
     capture = subprocess.PIPE if checking or debugging else subprocess.DEVNULL
     track.phase = 'spawn'
@@ -236,15 +273,21 @@ def execute(request, track, cleanup):
         child = subprocess.Popen([sys.executable, '-B', '-S', '-c', request['command']], cwd=ROOT,
                                  env={'HOME': '/scratch', 'PATH': '/usr/bin:/bin:/opt/wave/bin', 'PYTHONPATH': '/dependencies:/pip.whl',
                                       'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt', 'PYTHONDONTWRITEBYTECODE': '1'}, user=65534, group=65534, extra_groups=[],
-                                 stdin=subprocess.DEVNULL, stdout=capture, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, stdout=capture, stderr=subprocess.PIPE if separate else subprocess.STDOUT,
                                  start_new_session=True, close_fds=True)
     except OSError as error:
         if error.errno == errno.E2BIG:
             track.reason = 'spawn.argument-too-long'
         raise
     output = bytearray()
-    if checking or debugging:
-        reader = threading.Thread(target=drain, args=(child.stdout, output, 4096 if checking else 65537), daemon=True)
+    readers = []
+    if separate:
+        streams = {}
+        for name in ('stdout', 'stderr'):
+            readers.append(threading.Thread(target=capture_stream, args=(getattr(child, name), streams, name), daemon=True))
+    elif checking or debugging:
+        readers.append(threading.Thread(target=drain, args=(child.stdout, output, 4096 if checking else 65537), daemon=True))
+    for reader in readers:
         reader.start()
     budget = 120 if request.get('network') is True else 20
     track.phase = 'wait'
@@ -266,8 +309,12 @@ def execute(request, track, cleanup):
         track.phase = 'wait'
         raise ValueError('child failed')
     tree = {}
-    if checking or debugging:
+    for reader in readers:
         reader.join()
+    if separate:
+        for name in ('stdout', 'stderr'):
+            if not streams[name]['binary']:
+                output.extend(base64.b64decode(streams[name]['head'])[:4096 - len(output)])
     try:
         inventory(ROOT, tree, TREE_LIMIT, track)
     except (ValueError, OSError):
@@ -278,6 +325,8 @@ def execute(request, track, cleanup):
     if debugging:
         return [status, output.decode(errors='replace'), tree]
     if checking:
+        if separate:
+            return {'tree': tree, 'status': status, 'output': output.decode(errors='ignore'), 'streams': streams}
         return {'tree': tree, 'status': status, 'output': output.decode(errors='replace')}
     return tree
 

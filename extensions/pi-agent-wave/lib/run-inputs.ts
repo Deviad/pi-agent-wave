@@ -1,8 +1,9 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { isUtf8 } from 'node:buffer';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { parseRuntimeContent } from "./runtime-results.ts";
-import type { RunInput, RunInputDeclaration } from "../types.ts";
+import type { GraphKind, RunInitializationOptions, RunInput, RunInputDeclaration } from "../types.ts";
 
 export const INPUT_FILE_LIMIT = 10 * 1024 * 1024;
 export const INPUT_TOTAL_LIMIT = 32 * 1024 * 1024;
@@ -10,6 +11,7 @@ export const INPUT_COUNT_LIMIT = 32;
 const INPUT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export interface CapturedRunInput {
+	readonly modelReadable?: boolean;
 	readonly name: string;
 	readonly sourcePath: string;
 	readonly content: Buffer;
@@ -17,6 +19,29 @@ export interface CapturedRunInput {
 
 function inputName(name: unknown): asserts name is string {
 	if (typeof name !== "string" || !INPUT_NAME.test(name)) throw new Error("invalid input name; use 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit");
+}
+
+function approval(input: object): { modelReadable?: boolean } {
+	if (!Object.hasOwn(input, 'modelReadable')) return {};
+	if (!('modelReadable' in input) || typeof input.modelReadable !== 'boolean') throw new Error('modelReadable must be boolean');
+	return { modelReadable: input.modelReadable };
+}
+
+export function validateReadableScope(inputs: readonly (RunInput | RunInputDeclaration)[], graph: GraphKind, options: RunInitializationOptions, services?: readonly string[]): void {
+	if (!inputs.some(input => approval(input).modelReadable)) return;
+	const adaptive = options.adaptiveBuild;
+	if (graph === 'operations' || options.reviewPaths || options.sourceGrant !== undefined || services?.length ||
+		(adaptive && typeof adaptive === 'object' && 'enabled' in adaptive && adaptive.enabled) ||
+		(process.env.PI_WAVE_VM_NETWORK ?? 'offline') !== 'offline') {
+		throw new Error('[dispatch_precondition] modelReadable requires an ordinary offline run without adaptive execution, commands or services');
+	}
+}
+
+export function vmInputManifest(records: readonly RunInput[], copies: readonly { name: string; path: string }[]) {
+	const inputs = Object.fromEntries(copies.map(({ name, path }) => [name, readFileSync(path, 'base64')]));
+	const approved = records.filter(input => input.modelReadable === true);
+	if (!approved.length) return inputs;
+	return { inputs, readableInputs: Object.fromEntries(approved.map(({ name, bytes, sha256 }) => [name, { bytes, sha256 }])) };
 }
 
 /** Captures a complete bounded set before any content is retained or run created. */
@@ -57,7 +82,9 @@ export function captureRunInputs(declarations: readonly RunInputDeclaration[], h
 			if (offset !== before.size || readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0 ||
 				after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs ||
 				entry.isSymbolicLink() || entry.dev !== before.dev || entry.ino !== before.ino) throw new Error("source changed during capture");
-			captured.push({ name: declaration.name, sourcePath, content });
+			const flag = approval(declaration);
+			if (flag.modelReadable && (!isUtf8(content) || content.includes(0))) throw new Error('modelReadable requires UTF-8 text');
+			captured.push({ name: declaration.name, sourcePath, content, ...flag });
 		} catch (error) {
 			throw new Error(`input ${declaration.name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 		} finally { if (fd !== undefined) closeSync(fd); }
@@ -78,6 +105,6 @@ export function parseRunInputs(value: unknown): RunInput[] {
 		const content = parseRuntimeContent(item);
 		total += content.bytes;
 		if (content.bytes > INPUT_FILE_LIMIT || total > INPUT_TOTAL_LIMIT) throw new Error("run input size limit exceeded");
-		return { name: item.name, sourcePath: item.sourcePath, ...content };
+		return { name: item.name, sourcePath: item.sourcePath, ...content, ...approval(item) };
 	});
 }

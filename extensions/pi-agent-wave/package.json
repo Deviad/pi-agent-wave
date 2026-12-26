@@ -17,6 +17,7 @@
     "scripts/*.mjs",
     "scripts/*.py",
     "scripts/adaptive/*.py",
+    "scripts/capabilities/*.py",
     "scripts/delegate-ledger",
     "README.md",
     "LICENSE"

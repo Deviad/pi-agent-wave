@@ -71,10 +71,21 @@ def normalized(call, value):
     name = call['name']
     args = call['arguments']
     if name == 'read_files':
-        return isinstance(value, list) and bool(value) and value == args.get('reads') and all(
-            isinstance(item, dict) and set(item) == {'read', 'offset'} for item in value)
+        reads = args.get('reads')
+        if not isinstance(reads, list) or not reads or not all(
+                isinstance(item, dict) and set(item) == {'read', 'offset'} for item in reads):
+            return False
+        if 'version' in args:
+            return value == {'readFiles': args} and set(args) == {'version', 'id', 'reads'}
+        return value == reads
     if not isinstance(value, dict):
         return False
+    if name == 'read_input':
+        return value == {'readInput': args} and set(args) == {'version', 'id', 'key', 'cursor', 'maxBytes'}
+    if name == 'read_output':
+        return value == {'readOutput': args} and set(args) == {'version', 'id', 'handle', 'stream', 'cursor'}
+    if name == 'run_check' and 'version' in args:
+        return value == {'runCheck': args} and set(args) == {'version', 'id', 'check'}
     if name == 'load_skill':
         return value == {'skill': args} and set(args) == {'name', 'key'}
     if not all(isinstance(field, str) for field in value.values()):

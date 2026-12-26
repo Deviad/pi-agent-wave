@@ -1,5 +1,7 @@
 # Technical specification appendix: Autonomous workflows
 
+**FR-10–12 scope clarification (agent capabilities phase 1).** Local v2 inspection uses frozen named inputs and retained check output only. It is not a collection protocol, cannot expose service snapshots and does not change source approvals, explicit attachment, web limits or evidence rules below.
+
 This appendix is part of [the technical specification](specification.md#autonomous-workflow--implementation-contract). It preserves the requirements, implementation sequence and acceptance gates for [the product](product.md), based on `547b9f2`. References below to “this PRD” mean the requirements in this appendix. They do not require a separate task file. The examples describe target behavior, not evidence that a phase has shipped.
 
 For Trial A use the unchanged requirements from the preserved pre-US-008 snapshot, never the implementation tree. The snapshot is test material, not the maintained specification.

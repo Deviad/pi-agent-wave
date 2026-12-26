@@ -128,11 +128,13 @@ export interface TransitionDecision {
 
 /** Host file requested for one run; workers receive a retained copy, never this source path. */
 export interface RunInputDeclaration {
+	readonly modelReadable?: boolean;
 	readonly name: string;
 	readonly path: string;
 }
 
 export interface RunInput {
+	readonly modelReadable?: boolean;
 	readonly name: string;
 	readonly sourcePath: string;
 	readonly sha256: string;

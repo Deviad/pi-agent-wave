@@ -23,6 +23,34 @@ from vm.replay import recover
 from vm.transfer import KERNEL, NODE, ROOTFS, boot, checked, prepare
 
 
+def load_inputs(manifest):
+    data = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError('invalid VM input manifest')
+    # Legacy names may include both envelope keys, but their values are base64 strings.
+    if not isinstance(data.get('inputs'), dict):
+        return data, None
+    if set(data) != {'inputs', 'readableInputs'} or not isinstance(data['readableInputs'], dict) or not data['readableInputs']:
+        raise ValueError('invalid readable input manifest')
+    return data['inputs'], data['readableInputs']
+
+
+def validate_readable_inputs(inputs, readable, resource, config):
+    workflow = config.get('workflow', {})
+    if (config['noTerminal'] or resource.get('vm_nat') or resource.get('host_services') or 'vm_command' in resource
+            or 'adaptive' in workflow or 'implementation' in workflow or workflow.get('graph') == 'operations'
+            or not isinstance(readable, dict) or not readable):
+        raise ValueError('unsupported readable VM inputs')
+    for name, identity in readable.items():
+        if name not in inputs or not isinstance(identity, dict) or type(identity.get('bytes')) is not int:
+            raise ValueError('invalid readable VM input')
+        content = base64.b64decode(inputs[name], validate=True)
+        if identity != {'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()} or b'\x00' in content:
+            raise ValueError('invalid readable VM input identity or text')
+        content.decode('utf-8')
+    return readable
+
+
 def validate_inputs(inputs, evidence_only):
     if not isinstance(inputs, dict) or len(inputs) > 32 or (inputs and evidence_only):
         raise ValueError('unsupported VM inputs')
@@ -152,7 +180,7 @@ def build_identity(revision, source, applied):
             'projectedPaths': sorted(item['path'] for item in applied or [] if item['revision'] == revision)}
 
 
-def configure(resource, config, images, thinking, node_executable, *, applied=None, inputs=None):
+def configure(resource, config, images, thinking, node_executable, *, applied=None, inputs=None, readable_inputs=None):
     root = Path(resource['attempt_dir'])
     repo = Path(resource['base_dir'])
     pi = shutil.which('pi')
@@ -251,6 +279,8 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                 checked(package, digest)
             spec[tool] = digest
     spec['inputs'] = validate_inputs({} if inputs is None else inputs, config['noTerminal'])
+    if readable_inputs is not None:
+        spec['readableInputs'] = validate_readable_inputs(spec['inputs'], readable_inputs, resource, config)
     if resource.get('host_services'):
         service_root = root / 'snapshot-services'
         service_root.mkdir(mode=0o700)
@@ -336,7 +366,9 @@ def collect(resource):
             raise ValueError('VM operational argv mismatch')
     if 'checks' in request:
         checks = request['checks']
-        if spec.get('evidenceOnly') or not isinstance(checks, list) or not 1 <= len(checks) <= 3:
+        if spec.get('readableInputs'):
+            resource['vm_inspection_v2'] = True
+        if spec.get('evidenceOnly') or not isinstance(checks, list) or not 1 <= len(checks) <= (5 if spec.get('readableInputs') else 3):
             raise ValueError('invalid VM checks')
         expected_request['checks'] = checks
     if (request != expected_request or spec['policy'] != POLICY or spec.get('generation') != resource.get('vm_generation')

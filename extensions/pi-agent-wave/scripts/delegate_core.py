@@ -1198,17 +1198,14 @@ def prepare_acpx_attempt(
         "transient_attempt": transient_attempt,
         "host_services": services, "host_services_root": None, "service_launcher": None,
     }
-    from vm_dispatch import configure
+    from vm_dispatch import configure, load_inputs
     try:
         build = run_dir / 'vm-build.json'
         if build.exists():
             resource['vm_build'] = json.loads(build.read_bytes())
         projection = run_dir / 'vm-applied.json'
         applied = json.loads(projection.read_bytes()) if projection.exists() else None
-        manifest = run_dir / 'vm-inputs.json'
-        inputs = json.loads(manifest.read_bytes()) if manifest.exists() else {}
-        if not isinstance(inputs, dict):
-            raise ValueError('invalid VM input manifest')
+        inputs, readable = load_inputs(run_dir / 'vm-inputs.json')
         if args.command_json:
             resource['vm_command'] = json.loads(args.command_json)
         if getattr(args, 'vm_generation', None) is not None:
@@ -1225,7 +1222,8 @@ def prepare_acpx_attempt(
                 config['workflowPages'] = (run_dir / 'workflow-pages.json').read_bytes()
             if 'skillsDigest' in config['workflow']:
                 config['workflowSkills'] = (run_dir / 'workflow-skills.json').read_bytes()
-        configure(resource, config, vm_images, thinking, node_executable, applied=applied, inputs=inputs)
+        configure(resource, config, vm_images, thinking, node_executable, applied=applied, inputs=inputs,
+                  readable_inputs=readable)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise DelegateError(f'[dispatch_precondition] VM preparation refused: {error}') from error
     return resource, environment
@@ -2712,6 +2710,8 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
                  'checks': resource['vm_checks'], 'excluded': resource['vm_exclusions']}
         if 'vm_snapshot_sha256' in resource:
             proof['snapshotSha256'] = resource['vm_snapshot_sha256']
+        if resource.get('vm_inspection_v2'):
+            proof['inspectionV2'] = True
         config['vmProof'] = json.dumps(proof, sort_keys=True)
     if resource.get('vm_request'):
         # Settlement compares a second write against the same dispatch-frozen projection the guest was seeded

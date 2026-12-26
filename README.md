@@ -8,7 +8,7 @@ Private proposal facts live under `evidence/<runId>/` until graph prune. Measure
 
 Projection and branch builds accept tracked names such as `Cáceres.json`. Use NFC Unicode letters and decimal digits, dots, underscores or hyphens; Wave preserves the Git spelling rather than renaming files.
 
-Named inputs are guest files, not repository snapshot keys. Ask workers to inspect them with `run_check` at `/inputs/<name>`. Malformed provider proposals and expired proposal deadlines can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
+Named inputs are guest files, not repository snapshot keys. By default ask workers to inspect them with `run_check` at `/inputs/<name>`. For ordinary offline work, mark an approved UTF-8 input `modelReadable: true` at initialization to let workers page the frozen text with `read_input` without spending checks. This exposes the text to the provider and enables `read_output` to page retained check results without rerunning the check. Malformed provider proposals and expired proposal deadlines can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
 
 Failed VM work can leave [private debugging evidence](extensions/pi-agent-wave/README.md#failed-vm-debugging-evidence) for the supervisor. Inspect the retained failure bundle before retrying. Never run its contents on the host or apply them as a candidate.
 

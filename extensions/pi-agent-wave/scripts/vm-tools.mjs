@@ -21,14 +21,24 @@ const tool = (name, description, fields) => ({ name, description, parameters: ob
 
 export function toolsFor(policy) {
 	const tools = [];
+	const request = { version: Type.Literal(2), id: Type.String({ pattern: '^[A-Za-z0-9_-]{1,64}$' }) };
+	const inspection = policy.inspectionV2 === true ? request : {};
 	if (policy.skills === true) tools.push(tool('load_skill', 'Read approved guidance by exact name and key.', { name: Type.String(), key: Type.String() }));
+	if (policy.readInput === true) tools.push(tool('read_input', 'Read an approved input by exact key. Start with a null cursor, then use the returned cursor.', {
+		...request,
+		key: Type.String(), cursor: Type.Union([Type.String(), Type.Null()]),
+		maxBytes: Type.Integer({ minimum: 1, maximum: 8192 }),
+	}));
+	if (policy.readOutput === true) tools.push(tool('read_output', 'Page retained check output. Start with a null cursor, then use the returned cursor.', {
+		...request, handle: Type.String(), stream: choices(['stdout', 'stderr']), cursor: Type.Union([Type.String(), Type.Null()]),
+	}));
 	if (policy.reads > 0) {
-		const request = object({ read: text, offset: Type.Integer({ minimum: 0 }) });
+		const slice = object({ read: text, offset: Type.Integer({ minimum: 0 }) });
 		tools.push(tool('read_files', 'Read snapshot slices at zero-based character offsets.', {
-			reads: Type.Array(request, { minItems: 1, maxItems: policy.reads }),
+			...inspection, reads: Type.Array(slice, { minItems: 1, maxItems: policy.reads }),
 		}));
 	}
-	if (policy.check) tools.push(tool('run_check', 'Run a disposable Python check.', { check: Type.String({ minLength: 1, maxLength: 32768 }) }));
+	if (policy.check) tools.push(tool('run_check', 'Run a disposable Python check.', { ...inspection, check: Type.String({ minLength: 1, maxLength: 32768 }) }));
 	if (policy.services?.length) tools.push(tool('call_service', 'Send a message to an attached service.', {
 		service: choices(policy.services), message: Type.String({ maxLength: 4096 }),
 	}));
@@ -75,8 +85,11 @@ export function normalize(tools, call) {
 	const args = call.arguments;
 	switch (call.name) {
 		case 'load_skill': return { skill: args };
-		case 'read_files': return args.reads;
-		case 'run_check': case 'call_service': case 'submit_changes': return args;
+		case 'read_input': return { readInput: args };
+		case 'read_output': return { readOutput: args };
+		case 'read_files': return args.version === 2 ? { readFiles: args } : args.reads;
+		case 'run_check': return args.version === 2 ? { runCheck: args } : args;
+		case 'call_service': case 'submit_changes': return args;
 		case 'submit_plan':
 			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new InvalidProposal();
 			if (planLimits.has(selected)) {
