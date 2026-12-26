@@ -1,5 +1,7 @@
 # pi-agent-wave development contract
 
+Offline capability rehearsals (tasks/prd-agent-capability-platform.md): keep browser, action, MCP and sharing contracts internal without live registrations. Use isolated temporary state, synthetic destinations and deterministic adapters. Never equate public reads with submission authority. Preserve unresolved receipts independently of workspace cleanup; do not retry an ambiguous submission. Require packaged worked flows and separate approval before rollout.
+
 Keep `/wave-web` a local interactive command only. Test with private temporary agent directories. Preference changes never grant network, service or action access. Preserve revision checks, prompt expiry and explicit confirmation for open mode.
 
 Grant `workspaceTools: true` only per manual offline projection `implement` dispatch with owned files and explicitly readable inputs. Do not copy grants to replacements. Scratch edits and command output are not candidates; only the final program runs against the original snapshot for staging. A retained supervisor pin alone cannot authorize recovery.

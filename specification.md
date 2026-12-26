@@ -1,5 +1,9 @@
 # pi-agent-wave — Technical Specification
 
+### Phase 6: offline integration contracts
+
+Apply US-014–016 of tasks/prd-agent-capability-platform.md. Trusted pinned tool adapters may request only a gateway read or prepare an ActionCoordinator preview; never expose a server transport to the caller. Release immutable public evidence only against current graph facts and declared recipients. Persist explicit per-capability switches and active format requirements separately from durable receipts. These are offline host contracts; no automatic enablement or live registration.
+
 ### Phase 5: offline rendering and actions
 
 Apply US-011–013 and Actions and form submissions in tasks/prd-agent-capability-platform.md. Only a trusted isolated renderer behind the public gateway may supply bounded evidence; absent confinement means browser_unavailable. No live engine or submission adapter is registered. Exercise disposable sessions with deterministic ports. A host-only ActionCoordinator composes a sealed public-form plan and private transactional claim store. Render the sealed plan locally, require a separate Submit once decision and revalidate the exact binding before claim and send. No automatic retry; ambiguous or interrupted sends block further intents pending reconciliation. Keep actions disabled by default; no graph authority follows from receipts.

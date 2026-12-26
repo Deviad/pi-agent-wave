@@ -1,5 +1,9 @@
 # pi-agent-wave
 
+## Offline capability recovery
+
+Browser, actions, pinned MCP tools and sharing have no user-facing enable switch in this increment. Their host contracts are exercised with offline fixtures only. An absent confined renderer returns `browser_unavailable`; do not fall back to a desktop browser. Public read permission is not submission permission. Deny a mismatched preview and prepare a fresh one. An expired or revoked plan cannot be replayed. Keep the private action database across restarts: for `unknown`, check the recipient's records independently and reconcile manually before any fresh intent. Never clear a claim by deleting state or retrying a graph step. Stop incompatible active work before downgrade; keep receipts and policy separate from temporary workspaces.
+
 ## Local web policy
 
 In the interactive Pi terminal use `/wave-web status`, `enable`, `disable`, `mode ask_once`, `mode allow_all`, `list`, `add HOST`, `remove HOST` or `pending` (each with the `/wave-web` prefix). The initial state is disabled. `ask_once` approves only exact hosts across projects and future runs, until removed. `allow_all` requires confirmation and bypasses individual host prompts; removing a host does not override it. Use `disable` to stop access without losing approvals. Pending prompts expire after five minutes or when their originating process exits. Opening a second terminal does not revoke a live prompt. Review stale responses again.

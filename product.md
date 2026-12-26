@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+### Offline integration rehearsal
+
+Only selected pinned integrations can use the existing read and preview paths. Sharing is limited to accepted, released public evidence for named downstream operations. Upgrades confer no consent and disabling a capability must preserve receipts.
+
 ### Offline browser and submission rehearsal
 
 Rendering requires demonstrable isolation. For supported public forms, operators preview the exact proposed effect and may deny it or approve one attempt. Lost confirmation requires manual reconciliation. Offline fixtures do not authorize a real browser, destination or submission.

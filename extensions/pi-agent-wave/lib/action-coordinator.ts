@@ -29,9 +29,11 @@ export class ActionCoordinator {
     return { ...input, attachments: input.attachments.map(file => ({ ...file, bytes: file.bytes.slice() })) };
   }
 
-  prepare() {
+  prepare(expected?: Pick<PlanInput['form'], 'adapter' | 'version' | 'origin' | 'route'>) {
     if (this.#pending || this.#adapter.authorized() !== true) throw new Error('unsupported_action');
     const snapshot = this.#snapshot();
+    const { adapter, version, origin, route } = snapshot.form;
+    if (expected && !isDeepStrictEqual(expected, { adapter, version, origin, route })) throw new Error('tool_denied');
     const now = this.#adapter.now();
     const plan = preparePlan(snapshot, now);
     const text = previewPlan(plan, now);
