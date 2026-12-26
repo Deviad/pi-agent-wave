@@ -131,7 +131,7 @@ describe("supervisor UX", () => {
 			},
 		} as unknown as ExtensionAPI;
 		delegateGraphExtension(fakePi);
-		expect(commands).toEqual(["route", "delegate", "graph"]);
+		expect(commands).toEqual(["route", "wave-web", "delegate", "graph"]);
 		expect(tools.map((tool) => tool.name)).toEqual(["delegate_graph"]);
 		expect(renderers).toEqual(["delegate-graph"]);
 		const schema = JSON.stringify(tools[0]?.parameters);

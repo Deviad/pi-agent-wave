@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+### Web policy: phase 3
+
+Operators manage a persistent disabled-by-default web policy and exact host approvals through /wave-web. Only trusted operator interaction can grant access. No network activation in this phase.
+
 ### Agent capabilities: phase 2 (implementation target)
 
 Workspace tools are opt-in. Preserve verified progress only after clean reconstruction and required checks. A checkpoint cannot advance a graph or authorize a worker.

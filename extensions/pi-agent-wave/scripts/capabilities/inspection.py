@@ -67,9 +67,16 @@ class Inspection:
                     if not self.checks:
                         result = blocked('budget_exhausted', 'No exploratory checks remain.')
                     else:
-                        self.checks -= 1
-                        observation = self.workspace.run(args['argv'], args['cwd'], args['timeoutMs'])
-                        result = dict(envelope, kind='ok', data=self.retain(observation))
+                        from .workspace_command import check_program
+                        command = args['argv'], args['cwd'], args['timeoutMs']
+                        try:
+                            check_program(*command)
+                        except ValueError:
+                            result = blocked('invalid_request', 'Use bounded printable arguments and a workspace directory.')
+                        else:
+                            self.checks -= 1
+                            observation = self.workspace.run(*command)
+                            result = dict(envelope, kind='ok', data=self.retain(observation))
                 else:
                     try:
                         if method == 'workspaceEdit':

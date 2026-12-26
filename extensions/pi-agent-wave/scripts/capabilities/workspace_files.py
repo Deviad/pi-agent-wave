@@ -35,16 +35,16 @@ def _validate(files: dict[str, str], roots: set[str]) -> None:
         raise ValueError('serialized workspace limit exceeded')
 
 
-def _replace(text: str, creating: bool, replacements: list[dict[str, str]]) -> str:
+def _replace(text: str, replacements: list[dict[str, str]]) -> str:
     """Resolve every anchor against the same preimage, including overlapping matches."""
-    if not isinstance(replacements, list) or not replacements or (creating and len(replacements) != 1):
+    if not isinstance(replacements, list) or not replacements or (not text and len(replacements) != 1):
         raise ValueError('invalid replacement list')
     spans = []
     for item in replacements:
         if not isinstance(item, dict) or set(item) != {'old', 'new'}:
             raise ValueError('expected old and new')
         old, new = item['old'], item['new']
-        if not isinstance(old, str) or not isinstance(new, str) or '\0' in new or (old == '') != creating:
+        if not isinstance(old, str) or not isinstance(new, str) or '\0' in new or (old == '') != (text == ''):
             raise ValueError('invalid text replacement')
         start = text.find(old)
         if start < 0 or text.find(old, start + 1) != -1:
@@ -99,7 +99,7 @@ class WorkspaceFiles:
         expected = 'absent' if text is None else sha256(text.encode()).hexdigest()
         if expected_digest != expected:
             raise ValueError('workspace precondition failed')
-        updated = _replace(text or '', text is None, replacements)
+        updated = _replace(text or '', replacements)
         candidate = self.snapshot()
         candidate[path] = updated
         _validate(candidate, self._roots)

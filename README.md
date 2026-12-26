@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+Use `/wave-web status` in the local terminal to inspect persistent web preferences. Policy starts disabled. Approvals apply across projects and future runs, but do not attach a reader or enable guest networking. See the [operator reference](extensions/pi-agent-wave/README.md#local-web-policy).
+
 Direct model reads of named inputs use an attempt-specific offline grant. A retry gets a fresh grant, not the previous worker’s session. No web access is implied.
 
 **Adaptive build steps (experimental, default off):** omit `adaptiveBuild` unless explicitly opting a new offline projection build into checked initial implementation steps. Use `adaptiveBuild: {version: 1, enabled: true}` with named check fixtures. Feedback repairs use ordinary dispatch. A verified step is not an integrated candidate. Inspect retained evidence; do not copy it into another attempt. Drain or cancel a running build through normal graph controls before rolling back its reader. See [configuration and limits](extensions/pi-agent-wave/README.md) and [the work order](tasks/prd-adaptive-build-steps.md).

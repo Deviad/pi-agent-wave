@@ -48,6 +48,22 @@ class WorkspaceBroker(unittest.TestCase):
         self.assertEqual(self.boot.call_args.args[0]['source']['app/code'], 'after')
         self.assertGreaterEqual(guard.call_args_list.count(unittest.mock.call('workspaceRun')), 3)
 
+    def test_repair_existing_empty_file(self):
+        path = 'app/code'
+        digest = self.ws.edit(path, self.ws.read(path)['digest'], [dict(old='before', new='')])
+        self.ws.edit(path, digest, [dict(old='', new='after')])
+        self.assertEqual(self.ws.read(path)['text'], 'after')
+
+    def test_invalid_command_keeps_capacity(self):
+        from capabilities.inspection import Inspection
+        inspection = Inspection({}, Mock(), 1e15, workspace=self.ws)
+        args = dict(version=2, id='invalid', argv=['python3', '-c', 'a\nb'], cwd='.', timeoutMs=1000)
+        response = inspection.invoke('workspaceRun', args)
+        self.assertEqual(response['kind'], 'blocked')
+        self.assertEqual(inspection.invoke('workspaceRun', args), response)
+        self.assertEqual(inspection.checks, 5)
+        self.boot.assert_not_called()
+
     def test_no_unbound_workspace(self):
         with patch.object(broker, 'ask') as provider, self.assertRaises(ValueError):
             broker.proposal(self.spec, 'edit', Mock(), workspace=self.ws)

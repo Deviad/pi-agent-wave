@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { dispatchPage } from "./lib/dispatch-actions.ts";
+import { createWebPolicyCommand } from "./lib/web-policy-command.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isKeyRelease, matchesKey, parseKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
@@ -1949,6 +1950,11 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 	} satisfies ToolDefinition<typeof GraphParams>;
 	pi.registerTool(graphTool);
 	pi.registerMessageRenderer(SUPERVISOR_MESSAGE_TYPE, (message, options, theme) => renderSupervisorMessage(message, options, theme));
+
+	pi.registerCommand("wave-web", {
+		description: "Manage persistent operator web policy and pending domain approvals locally.",
+		handler: createWebPolicyCommand(),
+	});
 
 	pi.registerCommand("delegate", {
 		description: "Start a build or research delegation graph.",

@@ -1,5 +1,7 @@
 # pi-agent-wave development contract
 
+Keep `/wave-web` a local interactive command only. Test with private temporary agent directories. Preference changes never grant network, service or action access. Preserve revision checks, prompt expiry and explicit confirmation for open mode.
+
 For v2 inspection keep the private manifest pin on the trusted broker launch path. Revalidate request identity, epoch, method and expiry before use, including cached replies. Never reuse authority across attempts or treat a v1 service attachment as an inspection grant.
 
 Adaptive build steps (`tasks/prd-adaptive-build-steps.md`) require explicit opt-in on new offline projection repository builds with named check fixtures. Only initial implementations use adaptive execution. Preserve ordinary feedback repairs and refuse NAT or earlier unmarked adaptive policies. Preserve collection and cancellation, offline verification, terminal green checks and private evidence through prune. A failed archive must block destructive cleanup. Do not treat the scoped timer probe as full graph certification or rollout approval.

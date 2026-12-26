@@ -1,5 +1,9 @@
 # pi-agent-wave — Technical Specification
 
+### Web policy: phase 3
+
+Adopt US-006–007 and the operator UX, persistence and concurrency section of tasks/prd-agent-capability-platform.md. Keep policy local to the operator, disabled on first use and fail closed. No network or provider grants. Serialize writes with SQLite immediate transactions. Pending prompts record their originating process; a second terminal must not expire a live origin's pending decisions. Expire orphaned prompts at startup and reject resolution after origin exit. A liveness error cannot confer consent.
+
 ### Agent capabilities: US-004/005 workspace protocol and verification (phase 2)
 
 Only an explicitly granted offline implement workspace may use workspace_read, workspace_edit and workspace_run (v2, idempotent request IDs, shared inspection budgets). Keep ungranted sessions unchanged. Seal the owned delta against the trusted attempt, source, inputs, ownership, revision, toolchain and required argv checks. Require an independently pinned manifest digest. Reconstruct in a clean VM, rerun required checks offline, validate the stopped tree with existing validators. A verified checkpoint is private intermediate evidence, never authority, a candidate or publication. No provider enablement until graph recovery can revalidate the pin through an eligible transition. Use a single private, size-bounded adaptive journal record for a sealed workspace. Bind its head independently to the original attempt. Recovery requires the immediate interrupted predecessor identified by the store for a registered running replacement, rechecked before and after fresh verification. Reject any other source or changes beyond the attempt key; never import prior authority. A missing, ambiguous or oversize record blocks recovery.
