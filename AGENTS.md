@@ -2,6 +2,8 @@
 
 Keep `/wave-web` a local interactive command only. Test with private temporary agent directories. Preference changes never grant network, service or action access. Preserve revision checks, prompt expiry and explicit confirmation for open mode.
 
+Grant `workspaceTools: true` only per manual offline projection `implement` dispatch with owned files and explicitly readable inputs. Do not copy grants to replacements. Scratch edits and command output are not candidates; only the final program runs against the original snapshot for staging. A retained supervisor pin alone cannot authorize recovery.
+
 For v2 inspection keep the private manifest pin on the trusted broker launch path. Revalidate request identity, epoch, method and expiry before use, including cached replies. Never reuse authority across attempts or treat a v1 service attachment as an inspection grant.
 
 Adaptive build steps (`tasks/prd-adaptive-build-steps.md`) require explicit opt-in on new offline projection repository builds with named check fixtures. Only initial implementations use adaptive execution. Preserve ordinary feedback repairs and refuse NAT or earlier unmarked adaptive policies. Preserve collection and cancellation, offline verification, terminal green checks and private evidence through prune. A failed archive must block destructive cleanup. Do not treat the scoped timer probe as full graph certification or rollout approval.
@@ -16,7 +18,7 @@ Ordinary autonomous workflows ([technical contract](specification.md#autonomous-
 
 For research and operations, use accepted source reports and record known coverage and unresolved conflicts as decision data. Research needs citations, not a verdict. Operations must join every source; a `BLOCKED` result cannot be outweighed by a later `DONE`. Verify declared checkpoints against staged content and supply synthesis `DONE` only after reconciling all mandatory outputs.
 
-An operator's [source approval](extensions/pi-agent-wave/README.md#source-approval) is single-use, not a launch grant. Only explicitly attach `wave-collection` on approved `search` or `source_search` dispatches, including retries. Keep guests offline. A denied or unavailable reader reports a gap, never evidence of zero matches.
+An operator's [source approval](extensions/pi-agent-wave/README.md#source-approval) is single-use, not a launch grant. Only explicitly attach `wave-collection` on approved `search` or `source_search` dispatches, including retries. Keep guests offline. Test collection with injected DNS and transport only; enforce policy and robots before content reads. A denied or unavailable reader reports a gap, never evidence of zero matches.
 
 Follow [Before dispatch](extensions/pi-agent-wave/README.md#before-dispatch). VM independent review is read-only: repository build init with `reviewPaths` and `evidenceOnly:true`, no terminal, named inputs, services or briefs. Use an ordinary build for executed tests. Never request host commands or arbitrary host paths. For ordinary workers freeze inputs at init or attach explicitly authorized supported services.
 

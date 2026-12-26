@@ -300,6 +300,12 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
         spec['node'] = NODE
     if 'vm_command' in resource:
         spec['operation'] = operation_program(resource['vm_command'], repo, spec)
+    if resource.get('workspace_tools', False) is not False:
+        from capabilities.attempt_policy import attempt_methods
+        if resource['workspace_tools'] is not True:
+            raise ValueError('invalid workspace grant')
+        spec['workspaceTools'] = True
+        attempt_methods(spec)
     if len(json.dumps(spec)) > MAX_DISPATCH_SPEC:
         raise ValueError('VM request exceeds transport budget')
     if 'adaptive' in spec:

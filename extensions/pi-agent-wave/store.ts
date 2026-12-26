@@ -1,4 +1,5 @@
 import { Database } from "./sqlite.ts";
+import { retainSupervisorHead, recoveryPin } from './lib/workspace-pin.ts';
 import { acceptanceCommitReachable, commitBranchAcceptance, freezeBranchTree, freezeBuildTree, isBranchDescendant, openBuildTree, planBranchRollback, publicationProofValid, publishBranchTree, removeBuildTree, runBranchName, undoBranchAcceptance, type BranchRollbackPlan, type BuildTree, type PublishedBranchProof } from "./lib/build-worktree.ts";
 import { generationLease, reconcileGeneration, selectGeneration, type VmGeneration } from "./lib/vm-generation.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -1961,6 +1962,32 @@ export class GraphStore {
 			runtimeAttempt: this.runtimeAttemptForOperation(operation.id),
 		}));
 		return { state: this.getState(runId), operations, policy };
+	}
+
+	/** Supervisor only: supply the independently observed journal head, never a worker assertion. */
+	retainWorkspacePin(runId: string, operationId: string, sourceAttemptKey: string, head: string): void {
+		this.transaction(() => {
+			const source = this.db.query<{ attempt_key: string }, [string, string, string]>(`
+				SELECT a.attempt_key FROM runtime_attempts a
+				JOIN operations o ON o.id=a.operation_id AND o.run_id=a.run_id
+				JOIN graphs g ON g.run_id=a.run_id
+				WHERE a.run_id=? AND a.operation_id=? AND a.attempt_key=? AND a.superseded_at IS NULL
+				AND a.candidate_id IS NULL AND a.candidate_json IS NULL
+				AND (a.outcome_json IS NULL OR json_extract(a.outcome_json,'$.kind')='interrupted')
+				AND o.node='implement' AND o.read_only=0 AND o.command_json IS NULL
+				AND json_extract(g.definition_json,'$.workspaceModel')='projection'
+				AND json_type(g.definition_json,'$.adaptiveBuild') IS NULL AND json_type(g.definition_json,'$.review') IS NULL
+				AND NOT EXISTS (SELECT 1 FROM events WHERE operation_id=o.id AND type='dispatch_claimed'
+					AND json_array_length(payload_json,'$.services') IS NOT 0)
+			`).get(runId, operationId, sourceAttemptKey);
+			const tree = source && this.buildTree(runId);
+			if (!tree || tree.branch !== undefined) throw new Error('Invalid workspace pin source');
+			retainSupervisorHead(this.dbPath, runId, sourceAttemptKey, head);
+		});
+	}
+
+	workspaceRecoveryPin(runId: string, operationId: string, replacementAttemptKey: string) {
+		return recoveryPin(this, runId, operationId, replacementAttemptKey);
 	}
 
 	/** Eligibility only: the immediate retry edge identifies evidence, never a workspace grant. */

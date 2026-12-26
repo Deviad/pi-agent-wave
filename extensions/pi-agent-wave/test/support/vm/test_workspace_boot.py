@@ -9,6 +9,7 @@ import unittest
 package = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(package / 'scripts'), str(package / 'lib')]
 from capabilities.guest_workspace import GuestWorkspace
+from capabilities.workspace_recovery import recover, retain
 from capabilities.checkpoint_verifier import CheckpointVerifier
 from adaptive.checkpoint_store import digest
 from vm.transfer import prepare, boot
@@ -16,6 +17,25 @@ from vm.transfer import prepare, boot
 
 @unittest.skipUnless(os.environ.get('WAVE_TEST_IMAGE_DIR'), 'requires verified local image files')
 class WorkspaceBoot(unittest.TestCase):
+    def test_replacement_rechecks_retained_edit_in_clean_guest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepare(root, Path(os.environ['WAVE_TEST_IMAGE_DIR']))
+            spec = dict(attempt='first', revision='fixture-revision', inputs={}, graphNode='implement',
+                        workflow={'graph': 'build'}, readOnly=False, owned=['app'], source={'app/code': 'before'})
+            required = [dict(argv=['python3', '-c', "assert open('code').read() == 'after'"],
+                             cwd='app', timeoutMs=10000)]
+            workspace = GuestWorkspace(spec, lambda *_: None, lambda _: self.fail('unexpected execution'))
+            workspace.edit('app/code', hashlib.sha256(b'before').hexdigest(), [{'old': 'before', 'new': 'after'}])
+            path = root / 'journal'
+            pin = retain(path, spec, required, workspace)
+            # Graph eligibility is supplied here; this case proves guest verification, not registration.
+            restored = recover(path, dict(spec, attempt='replacement'), required, pin,
+                               lambda key: 'first' if key == 'replacement' else None,
+                               lambda key, _: self.assertEqual(key, 'replacement'), lambda request: boot(root, **request))
+            self.assertEqual(restored.read('app/code')['text'], 'after')
+            self.assertEqual(spec['source']['app/code'], 'before')
+
     def test_command_writes_disappear_and_background_child_is_reaped(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

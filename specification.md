@@ -1,5 +1,23 @@
 # pi-agent-wave — Technical Specification
 
+### Phase 4: public reads
+
+Adopt the network and research pipeline of tasks/prd-agent-capability-platform.md US-008–010. Introduce a private gateway with injected resolution and pinned TLS transport ports. Only exact approved HTTPS routes; authorize before DNS, connect, send, redirects and delivery. Enforce all budgets, default to unavailable when robots, policy or grant cannot be established. Extract only bounded configured fields. Use deterministic offline fixtures only; no external service activation.
+
+### Offline capability links
+
+For explicitly granted scratch sessions with supervisor-supplied required checks and a private journal, seal the latest owned edits on interruption and report the head only over a trusted supervisor callback. Use GraphStore pin retention and registration checks to resume only a separately granted direct replacement. Verify in a clean VM and recheck eligibility before releasing scratch; no staging or candidate from recovery. Without those host arrangements leave ordinary dispatch unchanged. Exercise the links with a temporary graph and scripted provider; no live activation.
+
+Compose offline collection with a host-authenticated attachment and durable shared charges before reading and reauthorization before delivery. Discovery requires separate trusted profile configuration, authorized search and destination readers, run-scoped handles and bounded citation evidence. No implicit provider, external connection or v1 grant reuse. Test only with injected offline adapters.
+
+### Capability bridge: offline integration only
+
+Explicit `workspaceTools: true` at manual dispatch may extend the readable-input v2 grant only for an ordinary writable projection build implement attempt with owned files. No inheritance on retry or automatic dispatch. The trusted launcher carries that boolean into the pinned VM specification, never from a proposal. Only then add workspaceRead, workspaceEdit and workspaceRun. Checkpoint retention must use a separate immutable supervisor pin keyed by source attempt, with lookup restricted to the registered workspaceRecoverySource; never infer eligibility before registration. Keep recovery inactive without independent retention and verification. For offline collection snapshot composition admit work within a shared deadline, retain only reauthorized partial results and discard revoked evidence immediately before delivery. Bind service-client charges to trusted run and attempt identities across replacement, retaining v1 and keeping external activation disabled.
+
+### Capability integration: separate phase increments
+
+Phase 2: bind workspace recovery only through the existing registered replacement check. Reserve capability usage atomically in private run storage before I/O, retaining charges across retries. Phase 4: keep authenticated wave-collection v1 envelopes and attachment checks. Only fetch exact approved HTML or JSON pages with current read-only web policy, an affirmative robots decision for the same origin and current approval checked on each gateway stage. No policy writer in the child. Stop in-flight reads on revocation. Keep unsupported readers and absent policy as explicit gaps. Test packaged composition offline using injected ports only; no fixture switches in production.
+
 ### Web policy: phase 3
 
 Adopt US-006–007 and the operator UX, persistence and concurrency section of tasks/prd-agent-capability-platform.md. Keep policy local to the operator, disabled on first use and fail closed. No network or provider grants. Serialize writes with SQLite immediate transactions. Pending prompts record their originating process; a second terminal must not expire a live origin's pending decisions. Expire orphaned prompts at startup and reject resolution after origin exit. A liveness error cannot confer consent.

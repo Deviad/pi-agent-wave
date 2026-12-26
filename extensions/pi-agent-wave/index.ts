@@ -224,13 +224,14 @@ const GraphParams = Type.Object({
 	sourceGrant: Type.Optional(Type.String({ pattern: '^[0-9a-f]{64}$', description: 'Init only: exact operator-approved source digest for research or operations. Explicitly attach wave-collection to each search dispatch.' })),
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Repository checkout. For repository builds use this or default to cwd; omit workspaceRoot.' })),
-	/** Repository build workspace model, frozen at init: 'projection' (default) keeps the detached worktree and journals accepted postimages; 'branch' commits the operator's whole working state as a baseline on a run-owned feature branch and commits each acceptance, so successors start from the tip. */
+	workspaceTools: Type.Optional(Type.Boolean({ description: 'Manual dispatch only: grant private workspace tools to this offline projection implement attempt with a modelReadable input.' })),
 	adaptiveBuild: Type.Optional(Type.Object({
 		version: Type.Literal(1), enabled: Type.Boolean(),
 		defaults: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 		byModel: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 		byTask: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 	}, { additionalProperties: false, description: 'Init only: adaptive repository implementation steps. Initial implementations only, offline projection builds with frozen check inputs. Default off.' })),
+	/** Frozen at init: projection journals accepted postimages; branch commits the working baseline and each acceptance on a run-owned branch. */
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
@@ -1433,6 +1434,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
 				const collector = ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 				const progress = (kind: string, details: Record<string, unknown>) => onUpdate?.(textResult({ kind, ...details }));
+				if (params.workspaceTools !== undefined && (params.op !== 'dispatch' || typeof params.workspaceTools !== 'boolean')) {
+					throw new Error('[dispatch_precondition] workspaceTools is a dispatch-only boolean');
+				}
 				if (params.sourceGrant !== undefined && params.op !== 'init') throw new Error('[source_denied] sourceGrant is init-only');
 				if (params.op === "init") {
 					// Direct/headless initialization is deterministic and never invokes the picker.
@@ -1531,6 +1535,15 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						params.commands?.length || graphStore.adaptiveBuild(runId) || graphStore.review(runId) || graphStore.getRun(runId).graph_name === 'operations')) {
 						throw new Error('[dispatch_precondition] modelReadable requires ordinary offline dispatch without services or commands');
 					}
+					if (params.workspaceTools) {
+						const target = graphStore.getRun(runId);
+						if (_toolCallId === 'automatic-replacement' || !frozenInputs.some(input => input.modelReadable) ||
+							target.graph_name !== 'build' || target.workspace_root !== null || !target.dispatch_workspace_root ||
+							graphStore.workspaceModel(runId) !== 'projection' || operation.node !== 'implement' ||
+							operation.read_only !== 0 || operation.command_json !== null || !operation.owned_paths_json) {
+							throw new Error('[dispatch_precondition] workspaceTools requires a manual projection implement dispatch with modelReadable input');
+						}
+					}
 					const hostServices = dispatchServices(resolveAgentDir(), runId, operation.node, workflow?.sourceGrant, params.hostServices, requestedNetwork);
 					const generation = graphStore.vmGeneration(runId);
 					const vmImages = generation?.images ?? resolveVmImages();
@@ -1580,6 +1593,9 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							return textResult({ runId, operationId, dispatched: false, blocked: "precondition", reason, baseDir, state: refused.state, operation: refused.operation });
 						}
 						if (repositoryBuild) declaredOwnership = containment.relative;
+					}
+					if (params.workspaceTools && (!Array.isArray(declaredOwnership) || !declaredOwnership.length)) {
+						throw new Error('[dispatch_precondition] workspaceTools requires explicit ownership');
 					}
 					let pinnedHead: string | null = null;
 					if (operation.node === "implement" && !homeRoot) {
@@ -1725,6 +1741,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							startArgs.push("--no-terminal", "--vm-review-revision", review.revision);
 						}
 						startArgs.push("--vm-images", vmImages);
+						if (params.workspaceTools) startArgs.push('--workspace-tools');
 						if (generation) startArgs.push("--vm-generation", generation.pin);
 						if (network === "nat") startArgs.push("--vm-nat");
 						if (resolver) startArgs.push("--vm-dns", resolver);

@@ -1,5 +1,13 @@
 # pi-agent-wave — Product Description
 
+### Phase 4: public reads
+
+A public read requires both an explicit attachment and current operator policy. Gaps never imply zero matches. No discovery, browser or action is enabled implicitly.
+
+### Capability integration
+
+A replacement never receives fresh run capacity. An attached source may return public records only within the operator's approval and current policy; failed reads are gaps, not evidence that no results exist. Keep workspace and collection activation independent.
+
 ### Web policy: phase 3
 
 Operators manage a persistent disabled-by-default web policy and exact host approvals through /wave-web. Only trusted operator interaction can grant access. No network activation in this phase.

@@ -51,6 +51,7 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 						invocations.push(...Object.keys(services[0].env));
 					}
 				}
+				if (args.includes('--workspace-tools')) invocations.push('workspace-tools');
 				if (args.includes("--vm-operations")) invocations.push("vm-operations");
 				if (args[args.indexOf("--workspace-mode") + 1] === "home") invocations.push("vm-home");
 				if (interruptedStart) return { code: -1, stdout: "", stderr: "launcher interrupted", killed: true };
@@ -102,8 +103,8 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 		try { return { runId, operationId: store.next(runId).operations[0].id }; } finally { store.close(); }
 	};
-	const implementations = async () => {
-		const run = await init();
+	const implementations = async (extra: Record<string, unknown> = {}) => {
+		const run = await init('build', extra);
 		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
 		try {
 			const identity = createHeadlessAcpxAttemptIdentity({ ...run, role: "thinker", modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: "pi" });
@@ -418,6 +419,27 @@ test("compact review action rejects tampering and dispatches once against frozen
 		assert.ok(fx.task.includes('"text":"A"'));
 		assert.ok(!fx.task.includes(fx.root));
 		assert.ok((await fx.execute(call)).error); assert.equal(fx.launches, 1);
+	} finally { fx.cleanup(); }
+});
+
+test('workspace tools require an explicit eligible dispatch and never transfer to a sibling', async () => {
+	const fx = await fixture();
+	try {
+		const path = join(fx.root, 'readable');
+		writeFileSync(path, 'test');
+		const options = { inputs: [{ name: 'sample', path, modelReadable: true }] };
+		const plan = await fx.init('build', options);
+		assert.match(String((await fx.execute({ op: 'dispatch', ...plan, workspaceTools: true })).error), /workspaceTools/);
+		const ordinary = await fx.implementations();
+		assert.match(String((await fx.execute({ op: 'dispatch', runId: ordinary.runId, operationId: ordinary.operations[0], workspaceTools: true })).error), /workspaceTools/);
+		assert.equal(fx.launches, 0);
+		const run = await fx.implementations(options);
+		for (const operationId of run.operations) {
+			const grant = operationId === run.operations[0] ? { workspaceTools: true } : {};
+			const result = await fx.execute({ op: 'dispatch', runId: run.runId, operationId, ...grant });
+			assert.equal(result.error, undefined, JSON.stringify(result));
+			assert.equal(fx.invocations.filter(value => value === 'workspace-tools').length, 1);
+		}
 	} finally { fx.cleanup(); }
 });
 

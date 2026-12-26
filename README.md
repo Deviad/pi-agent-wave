@@ -1,6 +1,6 @@
 # pi-agent-wave
 
-Use `/wave-web status` in the local terminal to inspect persistent web preferences. Policy starts disabled. Approvals apply across projects and future runs, but do not attach a reader or enable guest networking. See the [operator reference](extensions/pi-agent-wave/README.md#local-web-policy).
+Use `/wave-web status` in the local terminal to inspect persistent web preferences. Policy starts disabled. Approvals apply across projects and future runs, but do not attach a reader or enable guest networking. The `wave-collection` reader is under offline verification and not enabled for external traffic. See the [operator reference](extensions/pi-agent-wave/README.md#local-web-policy).
 
 Direct model reads of named inputs use an attempt-specific offline grant. A retry gets a fresh grant, not the previous worker’s session. No web access is implied.
 
@@ -11,6 +11,8 @@ Direct model reads of named inputs use an attempt-specific offline grant. A retr
 Private proposal facts live under `evidence/<runId>/` until graph prune. Measurements keep separate `proposal-diagnostics/<runId>/` records until you remove the owning evidence. [Failure details and limits](extensions/pi-agent-wave/README.md#provider-proposal-failures) are for operators only. Each live trial requires explicit approval; offline checks do not authorize rollout. For rollback, disable experimental guidance first, then revert readers and producers together without deleting evidence.
 
 Projection and branch builds accept tracked names such as `Cáceres.json`. Use NFC Unicode letters and decimal digits, dots, underscores or hyphens; Wave preserves the Git spelling rather than renaming files.
+
+On eligible offline projection builds, manual `implement` dispatches can opt into private scratch edits with `workspaceTools: true` and a `modelReadable` input. The final program must reproduce edits from the original snapshot; scratch edits are not staged or recovered automatically.
 
 Named inputs are guest files, not repository snapshot keys. By default ask workers to inspect them with `run_check` at `/inputs/<name>`. For ordinary offline work, mark an approved UTF-8 input `modelReadable: true` at initialization to let workers page the frozen text with `read_input` without spending checks. This exposes the text to the provider and enables `read_output` to page retained check results without rerunning the check. Malformed provider proposals and expired proposal deadlines can use the existing bounded retry and model fallback policy; neither a retry nor a diagnostic is a candidate.
 

@@ -1210,6 +1210,8 @@ def prepare_acpx_attempt(
             resource['vm_command'] = json.loads(args.command_json)
         if getattr(args, 'vm_generation', None) is not None:
             resource['vm_generation'] = args.vm_generation
+        if getattr(args, 'workspace_tools', False):
+            resource['workspace_tools'] = True
         if getattr(args, 'vm_nat', False):
             resource['vm_nat'] = True
             if getattr(args, 'vm_dns', None):
@@ -2930,6 +2932,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--model-attempt", type=int, default=0)
     start_parser.add_argument("--transient-attempt", type=int, default=0)
     start_parser.add_argument("--fallback-reason")
+    start_parser.add_argument('--workspace-tools', action='store_true')
     start_parser.add_argument('--vm-nat', action='store_true')
     start_parser.add_argument('--vm-dns')
     start_parser.add_argument("--vm-generation", help="required prepared VM manifest digest")

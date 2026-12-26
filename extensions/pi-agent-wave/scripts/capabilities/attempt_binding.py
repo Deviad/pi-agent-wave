@@ -8,7 +8,7 @@ import stat
 import time
 from pathlib import Path
 
-from .attempt_policy import AttemptPolicy
+from .attempt_policy import AttemptPolicy, attempt_methods
 
 
 _MANIFEST = 'attempt-manifest.json'
@@ -38,12 +38,13 @@ def issue(path: Path, resource: dict) -> str:
     spec = json.loads(request)
     if (not spec.get('readableInputs') or spec.get('evidenceOnly')
             or not isinstance(spec.get('workflow'), dict) or not spec['workflow'].get('graph')
+            or ('workspaceTools' in spec) != (resource.get('workspace_tools') is True)
             or spec['attempt'] != resource.get('acpx_attempt_key')):
         raise ValueError('ineligible attempt binding')
     epoch = secrets.token_hex(16)
     manifest = dict(version=2, run=resource['run_id'], operation=resource['operation_id'],
                     attempt=spec['attempt'], graph=spec['workflow']['graph'], node=spec['graphNode'],
-                    owned=spec['owned'], methods=['readFiles', 'readInput', 'readOutput', 'runCheck'],
+                    owned=spec['owned'], methods=list(attempt_methods(spec)),
                     epoch=epoch, expires=int(time.time()) + 3300, requestDigest=hashlib.sha256(request).hexdigest())
     data = json.dumps(manifest).encode()
     pin = hashlib.sha256(data).hexdigest()

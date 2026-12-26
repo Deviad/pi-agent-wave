@@ -175,6 +175,8 @@ assert derive_delta(s,['note','image'],t,None,protected=protected)['owned']['ima
 for (const [file, ...checks] of [
 	["test_attempt_policy.py", "AttemptPolicyTest"],
 	["test_attempt_binding.py", "AttemptBindingTest"],
+	["test_service_budget.py", "ServiceBudgetTest"],
+	["test_workspace_grant.py", "WorkspaceGrant"],
 	["test_bound_broker.py", "BoundBroker"],
 	["test_inspection.py", "InspectionTest"],
 	["test_output_capture.py", "OutputCapture"],
