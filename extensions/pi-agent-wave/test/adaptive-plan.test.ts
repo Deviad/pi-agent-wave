@@ -18,6 +18,13 @@ const manifest = {required: {ok: ['ok'], error: ['error']}, checks: {ok: check, 
 const planner = {readOnly: true, node: 'thinker_plan', adaptive: policy.defaults};
 const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
 
+test('dispatch leaves startup time in addition to the cleanup reserve', () => {
+	const accepted = validatePlan(slice, manifest, policy, [fixture]);
+	const routes = { 'p/m': { ...policy.routes['p/m']!, stepWallMs: 3_300_000 - policy.reserveMs } };
+	assert.throws(() => implementationEnvelope(accepted, {...policy, routes}, 'p/m', slice.task));
+	assert.throws(() => validatePlan(slice, manifest, {...policy, routes}, [fixture]));
+});
+
 test('M9 implementation uses the selected route and accepted scope only', () => {
 	const accepted = validatePlan(slice, manifest, policy, [fixture]);
 	const envelope = implementationEnvelope(accepted, policy, 'p/m', slice.task);

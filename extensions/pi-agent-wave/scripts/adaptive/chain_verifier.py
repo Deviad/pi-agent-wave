@@ -13,6 +13,10 @@ def proof(step, base, result):
                 result=digest(result), answer=digest(result['answer']), checks=result['checks'])
 
 
+class UnfinishedProviderCall(ValueError):
+    """The validated journal ends on a call reservation, before any guest claim."""
+
+
 class ChainVerifier:
     def __init__(self, root, spec, plan, executor):
         self.root = root
@@ -55,9 +59,13 @@ class ChainVerifier:
                     if spent[key] > ceilings[key]:
                         raise ValueError('adaptive_budget_exceeded')
                     event = next(events, None)
+                    last_resource = key
                 if before == spent['calls']:
                     raise ValueError('adaptive_unreserved_call')
                 limits['calls'] = ceilings['calls'] - spent['calls']
+                if (event is None and last_resource == 'calls' and count == 1
+                        and {p.name for p in self.root.iterdir()} == expected and store.load()[0] == head):
+                    raise UnfinishedProviderCall('adaptive_unfinished_call')
             if event and event.get('kind') == 'split':
                 if event != dict(kind='split', step=step['id'], reason=event.get('reason')):
                     raise ValueError('adaptive_split_mismatch')

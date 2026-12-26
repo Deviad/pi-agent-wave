@@ -5,7 +5,8 @@ from .budget_controller import BudgetController
 
 
 class Control:
-    def __init__(self, path, envelope, report):
+    def __init__(self, path, envelope, report, fits_context):
+        self.fits_context = fits_context
         self.path = path
         self.deadline = envelope['deadline']
         self.plan = envelope['plan']

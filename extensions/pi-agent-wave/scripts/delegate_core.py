@@ -1920,6 +1920,19 @@ def vm_provider_failure(resource: dict[str, Any]) -> str | None:
     return message if isinstance(message, str) and TERMINAL_FAILURE.fullmatch(message) else None
 
 
+def adaptive_provider_cause(resource: dict[str, Any], error: Exception) -> str | None:
+    if 'vm_adaptive' not in resource:
+        return None
+    from adaptive.chain_verifier import UnfinishedProviderCall
+    from vm_diagnostic import PROVIDER_FAILURE
+    if not isinstance(error, UnfinishedProviderCall) or not vm_failure_matches_attempt(resource):
+        return None
+    cause = vm_provider_failure(resource)
+    if cause and (PROVIDER_FAILURE.fullmatch(cause) or cause == 'VM proposal deadline exceeded'):
+        return cause
+    return None
+
+
 def vm_failure_matches_attempt(resource: dict[str, Any]) -> bool:
     try:
         path = Path(resource['vm_request'])
@@ -2740,7 +2753,10 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
                 code = settlement_code(error) if isinstance(error, ValueError) else type(error).__name__
                 missing_execution = (isinstance(error, FileNotFoundError) and
                                      error.filename == str(Path(resource['vm_request']).with_suffix('.execution')))
-                cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
+                if 'vm_adaptive' in resource:
+                    cause = adaptive_provider_cause(resource, error)
+                else:
+                    cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
                 resource['vm_failure_category'] = vm_failure_category(resource, error, code, cause)
                 if code == 'verification.guest-rejected' and resource['vm_failure_category'] == code:
                     resource['vm_verifier_guest'] = getattr(error, 'vm_guest_detail', None)

@@ -60,6 +60,7 @@ test('M1/M2 real graph retains policy separately from routing after reopen', t =
 	const store = new GraphStore({ dbPath });
 	const options = { dispatchWorkspaceRoot: repo };
 	const adaptiveBuild = { version: 1, enabled: true, defaults: { maxSteps: 5 } };
+	assert.throws(() => store.initRun('branch', 'build', 'fixture', policy, undefined, {...options, adaptiveBuild, workspaceModel: 'branch'}), /adaptive_build/);
 	const plain = store.initRun('plain', 'build', 'fixture', policy, undefined, options);
 	const input = { ...store.retainRuntimeContent(Buffer.from('pass')), name: 'check.py', sourcePath: join(dir, 'check.py') };
 	const run = store.initRun('adaptive', 'build', 'fixture', policy, undefined, { ...options, adaptiveBuild, inputs: [input] });
@@ -82,8 +83,27 @@ test('M1/M2 real graph retains policy separately from routing after reopen', t =
 	t.after(() => reopened.close());
 	assert.deepEqual(reopened.adaptivePlan(run.runId, 'timer')?.slice.steps, steps);
 	assert.equal(reopened.adaptiveBuild(plain.runId), undefined);
-	assert.equal(reopened.adaptiveForDispatch(plain.runId), undefined);
-	assert.throws(() => reopened.adaptiveForDispatch(run.runId), /Dispatch disabled/);
+	assert.equal(reopened.adaptiveForDispatch(plain.runId, op), undefined);
+	assert.deepEqual(reopened.adaptiveForDispatch(run.runId, op), reopened.adaptiveBuild(run.runId));
+	const repair = {round: 1, fix_iteration: 1};
+	assert.equal(reopened.adaptiveForDispatch(run.runId, repair), undefined);
+	assert.equal(reopened.adaptiveForDispatch(run.runId, {round: 2, fix_iteration: 0}), undefined);
+	const network = process.env.PI_WAVE_VM_NETWORK;
+	try {
+		process.env.PI_WAVE_VM_NETWORK = 'nat';
+		assert.throws(() => reopened.adaptiveForDispatch(run.runId, repair), /Offline dispatch/);
+		assert.throws(() => reopened.initRun('nat', 'build', 'fixture', policy, undefined, {...options, adaptiveBuild}), /adaptive_build/);
+	} finally {
+		if (network === undefined) delete process.env.PI_WAVE_VM_NETWORK;
+		else process.env.PI_WAVE_VM_NETWORK = network;
+	}
 	assert.equal(reopened.adaptiveBuild(run.runId)?.defaults.maxSteps, 5);
 	assert.deepEqual(reopened.policy(run.runId), reopened.policy(plain.runId));
+	const impl = reopened.next(run.runId).operations[0]!;
+	const replacement = createHeadlessAcpxAttemptIdentity({runId: run.runId, operationId: impl.id, role: 'implementer', modelAttempt: 0, transientAttempt: 0, selectedModel: model, agent: 'codex'});
+	reopened.beginRuntimeAttempt({identity: replacement, sessionId: replacement.sessionName, requestId: null, policyDigest: reopened.policy(run.runId).digest});
+	reopened.settleRuntimeAttempt({attemptKey: replacement.attemptKey, outcome: {kind: 'failed', exitCode: 1, error: 'VM provider HTTP 429 rate limited'}});
+	const retry = reopened.retryRuntimeAttempt({runId: run.runId, operationId: impl.id}).retry;
+	assert.equal(retry?.attempt, 1);
+	assert.equal(retry?.modelAttempt, 0);
 });

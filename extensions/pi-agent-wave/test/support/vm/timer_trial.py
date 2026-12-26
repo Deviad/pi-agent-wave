@@ -85,7 +85,9 @@ def prepare_agent(root, home, live):
     return None if live else server
 
 
-def trial(root, adaptive, live, report):
+def trial(root, adaptive, live, report, *, graph=None):
+    if live and graph is not None:
+        raise ValueError('offline graphs only')
     home = Path.home()
     images = home / '.cache/pi-agent-wave'
     server = prepare_agent(root, home, live)
@@ -97,6 +99,13 @@ def trial(root, adaptive, live, report):
     resource = dict(vm_request=str(path), acpx_attempt_key='timer', base_revision='base', read_only=False,
                     run_id='timer', operation_id='impl')
     envelope = fixture(spec, time.monotonic_ns() + 900_000_000_000)
+    if graph is not None:
+        if graph['model'] != MODEL or graph['inputs'] != spec['inputs']:
+            raise ValueError('graph fixture mismatch')
+        resource.update(graph['identity'])
+        spec.update(attempt=resource['acpx_attempt_key'], revision=resource['base_revision'])
+        if adaptive:
+            envelope = dict(graph['implementation'], deadline=envelope['deadline'], run=resource['run_id'], operation=resource['operation_id'])
     if adaptive:
         spec['adaptive'] = envelope
         resource['vm_adaptive'] = dispatch.adaptive_binding(spec)
@@ -136,6 +145,8 @@ def trial(root, adaptive, live, report):
     with patch.object(broker, 'ask', limited), patch.object(broker, 'boot', counted_boot):
         broker.execute(path, spec, [TASK])
         edits = dispatch.collect(resource)[1]['edits']
+        if graph is not None:
+            report['edits'] = edits
         report['proofs'] = [item['programSha256'] for item in resource['vm_checks']]
         report['delta'] = {key: hashlib.sha256(value.encode()).hexdigest() for key, value in edits.items()}
         if not adaptive:
@@ -145,6 +156,22 @@ def trial(root, adaptive, live, report):
                                       command=base64.b64decode(spec['inputs']['expired']).decode()))
                 if result['status'] != 0 or json.loads(result['output']) != {'setup': 'ok', 'timer': 'ok'}:
                     raise ValueError('control verification failed')
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['graph-offline']:
+    os.umask(0o077)
+    signal.alarm(900)
+    inputs = {}
+    template = fixture(dict(inputs=inputs, owned=['timer.py']), 0)
+    graph = json.load(sys.stdin)
+    if graph is None:
+        print(json.dumps(dict(inputs=inputs, task=TASK, model=MODEL, steps=template['plan']['steps'], checks=template['checks'])))
+    else:
+        report = dict(calls=[], boots=[])
+        with tempfile.TemporaryDirectory() as work:
+            trial(Path(work), 'implementation' in graph, False, report, graph=graph)
+        print(json.dumps(report))
+    raise SystemExit(0)
 
 
 if __name__ == '__main__':

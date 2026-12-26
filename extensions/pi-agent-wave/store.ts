@@ -1528,8 +1528,10 @@ export class GraphStore {
 			version: 1, windows: freezeWindows(policy.routes.flatMap(route => route.chain)), skills: freezeSkills(resolveAgentDir()),
 		} : undefined;
 		const adaptiveBuild = freezeAdaptiveBuild(options.adaptiveBuild,
-			graph === 'build' && !options.reviewPaths && !root && !!dispatchRoot && existsSync(join(dispatchRoot, '.git')),
+			graph === 'build' && !options.reviewPaths && !root && !!dispatchRoot && existsSync(join(dispatchRoot, '.git')) &&
+			options.workspaceModel !== 'branch' && (process.env.PI_WAVE_VM_NETWORK ?? 'offline') === 'offline',
 			policy.routes.find(route => route.role === 'implementer')?.chain ?? [], resources?.windows ?? {});
+		if (adaptiveBuild && !inputs.length) throw new Error('[adaptive_build] Freeze named check fixtures at initialization');
 		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
 		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
 		const review: Review | undefined = options.reviewPaths ? { ...freezeReview(this.dbPath, dispatchRoot!, options.reviewPaths, task, inputs, options.evidenceOnly ?? false), previousRunId: options.previousRunId } : undefined;
@@ -1618,9 +1620,11 @@ export class GraphStore {
 		return plan;
 	}
 
-	adaptiveForDispatch(runId: string): AdaptiveBuild | undefined {
+	adaptiveForDispatch(runId: string, operation: {round: number; fix_iteration: number}): AdaptiveBuild | undefined {
 		const policy = this.adaptiveBuild(runId);
-		if (policy) throw new Error('[adaptive_build] Dispatch disabled pending rollout approval');
+		if (policy && (process.env.PI_WAVE_VM_NETWORK ?? 'offline') !== 'offline') throw new Error('[adaptive_build] Offline dispatch required');
+		if (policy && policy.offlineProjection !== true) throw new Error('[adaptive_build] Earlier experimental run; fresh opt-in required');
+		if (operation.round !== 1 || operation.fix_iteration !== 0) return undefined;
 		return policy;
 	}
 

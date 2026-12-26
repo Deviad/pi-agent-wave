@@ -5,7 +5,8 @@ const defaults = {
 	maxSteps: 8, maxProviderCalls: 12, profile: 'narrow',
 };
 const reserveMs = 60_000;
-const maxWorkMs = 3_300_000 - reserveMs;
+export const adaptiveAfterStartupMs = 3_300_000 - 60_000;
+const maxWorkMs = adaptiveAfterStartupMs - reserveMs;
 
 function refuse(reason: string): never {
 	throw new Error(`[adaptive_build] ${reason}`);
@@ -82,7 +83,7 @@ export function freezeAdaptiveBuild(input: unknown, repository: boolean, chain: 
 	}
 	const routes = resolve({});
 	const taskRoutes = Object.fromEntries([...tasks].map(([key, task]) => [key, resolve(task)] as const));
-	const policy = { version: 1, reserveMs, routes, taskRoutes, defaults: strictest(routes),
+	const policy = { version: 1, offlineProjection: true, reserveMs, routes, taskRoutes, defaults: strictest(routes),
 		byTask: Object.fromEntries(Object.entries(taskRoutes).map(([key, group]) => [key, strictest(group)] as const)) };
 	// Fixed field order, sorted route and task keys, no caller-owned objects.
 	return { ...policy, digest: createHash('sha256').update(JSON.stringify(policy)).digest('hex') };

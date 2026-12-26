@@ -229,7 +229,7 @@ const GraphParams = Type.Object({
 		defaults: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 		byModel: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 		byTask: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-	}, { additionalProperties: false, description: 'Init only: adaptive repository implementation steps. Activation disabled pending rollout approval.' })),
+	}, { additionalProperties: false, description: 'Init only: adaptive repository implementation steps. Initial implementations only, offline projection builds with frozen check inputs. Default off.' })),
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
@@ -483,9 +483,6 @@ interface RunInitializationRequest {
 /** Shared creation path: validate everything, capture bounded bytes, retain, then create the run. */
 export function initializePreparedRun(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string): RunState {
 	const options = { adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
-	if (request.adaptiveBuild !== undefined && !(request.adaptiveBuild && typeof request.adaptiveBuild === 'object' && 'enabled' in request.adaptiveBuild && request.adaptiveBuild.enabled === false)) {
-		throw new Error('[adaptive_build] Activation disabled pending rollout approval');
-	}
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	if (validated.root) {
 		if (request.dispatchWorkspaceRoot !== undefined) throw new Error('Conflicting roots: for repository tasks omit workspaceRoot and use dispatchWorkspaceRoot; for home mode omit dispatchWorkspaceRoot.');
@@ -1518,7 +1515,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					if (!selectedModel) throw new Error(`operation ${operationId} has no selected model`);
 					// A parameter error, refused before anything is created: no run directory, record or retry.
 					const workflow = graphStore.autonomousWorkflow(runId);
-					const adaptive = workflow ? graphStore.adaptiveForDispatch(runId) : undefined;
+					const adaptive = workflow ? graphStore.adaptiveForDispatch(runId, operation) : undefined;
 					const implementation = adaptive && operation.node === 'implement'
 						? implementationEnvelope(graphStore.adaptivePlan(runId, operation.slice_id ?? ''), adaptive, selectedModel, operation.task)
 						: undefined;

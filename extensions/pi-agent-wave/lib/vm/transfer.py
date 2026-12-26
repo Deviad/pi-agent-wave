@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
@@ -142,14 +143,23 @@ def decode(stopped, stream, key, request):
     return json.loads(body)
 
 
-def boot(root, *, prepared_base=False, **request):
+def work_timeout(limit, deadline):
+    if deadline is None:
+        return limit
+    remaining = (deadline - time.monotonic_ns()) / 1e9
+    if remaining <= 0:
+        raise ValueError('adaptive_parent_time')
+    return min(limit, remaining)
+
+
+def boot(root, *, prepared_base=False, work_deadline=None, **request):
     key = secrets.token_bytes(32)
     secret = root / 'ram/wave-key'
     with secret.open('xb') as fd:
         secret.chmod(0o600)
         fd.write(key)
     try:
-        return launch(root, key, request, prepared_base=prepared_base)
+        return launch(root, key, request, prepared_base=prepared_base, work_deadline=work_deadline)
     finally:
         secret.unlink()
         (root / 'ram.cpio').unlink(missing_ok=True)
@@ -186,10 +196,9 @@ def verified_error(line, key, encoded, request):
     return None
 
 
-def launch(root, key, request, *, prepared_base=False):
+def launch(root, key, request, *, prepared_base=False, work_deadline=None):
     ram = root / 'ram'
     if request.get('network') is True and request.get('kind') in ('execute', 'check'):
-        import time
         request = dict(request, bootTime=int(time.time()))
     encoded = json.dumps(request).encode()
     if len(encoded) > MAX_VM_FIXTURE:
@@ -199,14 +208,16 @@ def launch(root, key, request, *, prepared_base=False):
     fixture.chmod(0o600)
     paths = b''.join(str(p.relative_to(ram)).encode() + b'\0' for p in sorted(ram.rglob('*')))
     with (root / 'ram.cpio').open('ab' if prepared_base else 'wb') as out:
-        subprocess.run(['/usr/bin/cpio', '-0', '-o', '-H', 'newc', '-R', '0:0'], input=paths, cwd=ram, stdout=out, check=True)
+        subprocess.run(['/usr/bin/cpio', '-0', '-o', '-H', 'newc', '-R', '0:0'], input=paths, cwd=ram, stdout=out, check=True,
+                       timeout=work_timeout(40, work_deadline) if work_deadline is not None else None)
     online = request.get('network') is True and request.get('kind') in ('execute', 'check')
     if prepared_base:
         from .allocation import directory_fd
     with directory_fd(root) if prepared_base else nullcontext() as lease:
         inherited = () if lease is None else (lease,)
         result = subprocess.run([root / 'boot', *(['--nat'] if online else [])], cwd=root,
-                                capture_output=True, timeout=160 if online else 40, check=True, pass_fds=inherited)
+                                capture_output=True, timeout=work_timeout(160 if online else 40, work_deadline),
+                                check=True, pass_fds=inherited)
     markers = [line for line in result.stderr.splitlines() if line.startswith((b'WAVE_ERROR:', b'WAVE_TREE:'))]
     if any(line.startswith(b'WAVE_ERROR:') for line in markers):
         error = ValueError('guest supervisor rejected execution')

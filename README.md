@@ -1,6 +1,6 @@
 # pi-agent-wave
 
-**Adaptive build steps (experimental, off):** leave `adaptiveBuild` unset. The offline timer recovered after an injected stall. A scoped-task live trial passed, but public activation remains blocked pending broader verification and approval. A verified step is not an integrated candidate. Inspect retained evidence; do not copy it into another attempt. Drain or cancel a running build through normal graph controls before rolling back its reader. See [configuration and limits](extensions/pi-agent-wave/README.md) and [the work order](tasks/prd-adaptive-build-steps.md).
+**Adaptive build steps (experimental, default off):** omit `adaptiveBuild` unless explicitly opting a new offline projection build into checked initial implementation steps. Use `adaptiveBuild: {version: 1, enabled: true}` with named check fixtures. Feedback repairs use ordinary dispatch. A verified step is not an integrated candidate. Inspect retained evidence; do not copy it into another attempt. Drain or cancel a running build through normal graph controls before rolling back its reader. See [configuration and limits](extensions/pi-agent-wave/README.md) and [the work order](tasks/prd-adaptive-build-steps.md).
 
 `Invalid proposal: text + toolCall; correction rejected` is a synthetic example. Expand the notice to see the calls. A correction is the single opportunity within an attempt, not a graph retry. `Earlier history` does not explain a later timeout. Missing detail cannot establish what the provider returned.
 

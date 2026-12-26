@@ -41,8 +41,11 @@ class AdaptiveSession:
             step = queue.next_ready()
             ordinal += 1
             limits = capacity(self.plan, ordinal, checks)
-            if (min(limits['calls'], limits['activations']) < 0 or len(step['checks']) > limits['checks']
-                    or not admit([step])):
+            pending = queue.pending()
+            if (len(pending) > min(limits['calls'], limits['activations']) + 1
+                    or sum(len(item['checks']) for item in pending) > limits['checks']
+                    or not admit(pending)
+                    or (control and (not control.fits_context(pending, base) or not admit(pending)))):
                 raise ValueError('adaptive_insufficient_capacity')
             head = store.append(head, dict(kind='activate', ordinal=ordinal, step=step['id'], base=digest(base)))
             if control:
@@ -52,7 +55,9 @@ class AdaptiveSession:
                 control.guard()
                 limits['calls'] = self.plan['maxProviderCalls'] - control.calls
             if isinstance(proposal, LocalStop):
-                if not admit(queue.after_split()):
+                pending = queue.after_split()
+                limits['context'] = not control or control.fits_context(pending, base)
+                if not admit(pending):
                     raise ValueError('adaptive_insufficient_capacity')
                 queue.split_remaining(step['id'], proposal.value, limits)
                 head = store.append(head, dict(kind='split', step=step['id'], reason=proposal.value))

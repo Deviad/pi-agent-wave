@@ -290,7 +290,7 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None):
         facts.publish(final=True)
 
 
-def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None):
+def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False):
     from vm_skill_reader import SkillReader
     reader = control.reader if control else None
     if reader is None:
@@ -317,7 +317,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None)
         payload['binaryAssets'] = sorted(spec['source'].keys() - source.keys())
     if spec.get('protected'):
         payload['protected'] = spec['protected']
-    deadline = control.deadline / 1e9 if control else time.monotonic() + 3300
+    deadline = (control.deadline - control.plan['reserveMs'] * 1_000_000) / 1e9 if control else time.monotonic() + 3300
     digest = spec.get('workflow', {}).get('pagesDigest')
     if digest:
         with open(evidence_path.with_name('workflow-pages.json'), 'rb',
@@ -357,7 +357,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None)
             payload['runtimeOnlyInputs'] = payload['inputs']
             check_guide += INPUT_GUIDE
     seen = set()
-    mark('indexed' if indexed else 'inline')
+    if not preview:
+        mark('indexed' if indexed else 'inline')
     remaining_reads = (8 - (control.reads if control else 0)) if indexed else 0
     repeats = 0
     corrected = None
@@ -392,6 +393,11 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None)
                                  'Implement exactly currentStep.goal and currentStep.criteria; leave future work untouched. '
                                  'Your program must change the supplied source within currentStep.paths and preserve '
                                  'verifiedCriteria. The broker runs the approved checks on the resulting files.')
+                if preview:
+                    # Cover either transport's schema wrapper and the longest budget instruction.
+                    tools = json.dumps(schema(spec, deadline, policy=dict(policy, adaptiveCall=True)))
+                    size = len(request.encode()) + len(instructions.encode()) + len(tools.encode()) + 512
+                    return size <= spec['workflow']['inputBudget']
                 control.debit('calls')
                 content = ask(spec, request, instructions + hint, deadline, policy, budget=control.budget,
                               cancelled=control.cancelled, events=control)
@@ -514,7 +520,20 @@ def adaptive_session(path, spec, prompt, run):
         raise ValueError('invalid adaptive session')
     private = path.parent / 'adaptive'
     private.mkdir(mode=0o700)
-    control = Control(path, envelope, adaptive_progress)
+    def fits_context(pending, base):
+        from copy import copy
+        preview = copy(control)
+        preview.completed = list(control.completed)
+        for step in pending:
+            preview.step = step
+            current = dict(spec, source=base, owned=step['paths'])
+            if not _proposal(current, prompt, None, None, path, facts, preview, preview=True):
+                return False
+            preview.completed.extend(step['criteria'])
+        control.guard()
+        return True
+
+    control = Control(path, envelope, adaptive_progress, fits_context)
     facts = ProposalFacts(path, spec['attempt'])
 
     def guarded_boot(request):
@@ -547,6 +566,9 @@ def session(path, spec, prompt, root):
     checks = []
     images = Path(spec['images'])
     def boot_request(request):
+        if 'adaptive' in spec:
+            envelope = spec['adaptive']
+            request = dict(request, work_deadline=envelope['deadline'] - envelope['plan']['reserveMs'] * 1_000_000)
         phase = 'check' if request['kind'] == 'check' else 'guest'
         if 'generation' in spec:
             from vm.prepared import allocate

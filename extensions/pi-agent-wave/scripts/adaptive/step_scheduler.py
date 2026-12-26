@@ -26,8 +26,11 @@ class StepScheduler:
             if required <= self._criteria:
                 self._covered.add(parent)
 
+    def pending(self):
+        return [step for step, _ in self._queue]
+
     def after_split(self):
-        return [*self.next_ready()['fallback'], *(step for step, _ in self._queue[1:])]
+        return [*self.next_ready()['fallback'], *self.pending()[1:]]
 
     def split_remaining(self, name, reason, remaining):
         step = self.next_ready()

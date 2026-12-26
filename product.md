@@ -1,8 +1,8 @@
 # pi-agent-wave — Product Description
 
-### Adaptive build steps (accepted design; rollout disabled)
+### Adaptive build steps (explicit opt-in; default off)
 
-New ordinary repository builds may opt in at initialization to sequential, independently checked steps inside writable `implement` slices only. No change to historical runs, other workers, independent fan-out or review/test/audit. A live stream is not recoverable progress. Default thresholds are 70% warning, 85% checkpoint request, 95% immediate handoff and 100% hard stop. Only an approved smaller partition of unfinished criteria can activate, within the original time, ownership, model and resource limits. Private verified checkpoints survive stalls until evidence pruning; they grant no authority and cannot be published. Only complete work with a valid final answer can enter ordinary candidate settlement. Keep activation disabled until offline rehearsal and independent review pass and the operator explicitly approves rollout.
+New offline projection repository builds may opt in at initialization to sequential, independently checked steps inside writable `implement` slices only. No change to historical runs, other workers, independent fan-out or review/test/audit. A live stream is not recoverable progress. Default thresholds are 70% warning, 85% checkpoint request, 95% immediate handoff and 100% hard stop. Only an approved smaller partition of unfinished criteria can activate, within the original time, ownership, model and resource limits. Private verified checkpoints survive stalls until evidence pruning; they grant no authority and cannot be published. Only complete work with a valid final answer can enter ordinary candidate settlement. Apply only to initial implementations. Repairs use ordinary dispatch. Global activation is not approved.
 
 Native VM replies can pair one tool call with one text block. Only the validated call can act; commentary is never a second proposal. Parallel calls remain invalid. JSON-only replies still require one text envelope.
 

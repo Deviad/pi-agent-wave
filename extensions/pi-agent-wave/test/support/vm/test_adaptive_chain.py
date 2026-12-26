@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import sqlite3
 import tempfile
+import threading
 import unittest
 import json
 import time
@@ -31,6 +32,15 @@ class Chain(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
+        # Broker telemetry is asynchronous; drain fixture threads before removing their directory.
+        existing = set(threading.enumerate())
+
+        def drain():
+            for thread in set(threading.enumerate()) - existing:
+                thread.join(5)
+                self.assertFalse(thread.is_alive(), thread.name)
+
+        self.addCleanup(drain)
         self.root = Path(root.name)
         self.spec = dict(source={'a': '0', 'b': 'protected'}, owned=['a'], protected=['b'], inputs={'fixture': encoded('check')})
         self.check = dict(fixture='fixture', digest=hashlib.sha256(b'check').hexdigest(), expectedExit=0,
@@ -62,6 +72,32 @@ class Chain(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'green'):
             session.run(lambda *_: dict(program='a', answer='red'), lambda _: True)
 
+    def test_whole_queue_admission_before_first_proposal(self):
+        plan = dict(steps=[leaf('first'), leaf('next')], maxDepth=1, maxSteps=2, maxProviderCalls=2)
+        session = AdaptiveSession(self.root, self.spec, plan, self.executor)
+        with self.assertRaisesRegex(ValueError, 'insufficient_capacity'):
+            session.run(lambda *_: self.fail('unexpected proposal'), lambda pending: len(pending) < 2)
+
+    def test_guest_deadline_respects_work_interval(self):
+        from vm.transfer import work_timeout
+        self.assertEqual(work_timeout(40, None), 40)
+        with patch.object(time, 'monotonic_ns', return_value=100):
+            self.assertEqual(work_timeout(40, 500000100), 0.5)
+            with self.assertRaisesRegex(ValueError, 'adaptive_parent_time'):
+                work_timeout(40, 100)
+
+    def test_delayed_boot_is_terminated_before_cleanup(self):
+        import subprocess
+        from vm.transfer import launch
+        (self.root / 'ram').mkdir()
+        boot = self.root / 'boot'
+        boot.write_text('#!/bin/sh\necho started >started\nexec /bin/sleep 10\n')
+        boot.chmod(0o700)
+        with self.assertRaises(subprocess.TimeoutExpired) as failure:
+            launch(self.root, b'', {}, work_deadline=time.monotonic_ns() + 1_000_000_000)
+        self.assertTrue((self.root / 'started').is_file())
+        self.assertLessEqual(failure.exception.timeout, 1)
+
     def test_stalled_group_preserves_first_and_collects_without_launch(self):
         group = dict(leaf('both'), criteria=['two', 'three'], fallback=[leaf('two'), leaf('three')])
         plan = dict(steps=[leaf('one'), group], maxSteps=4, maxDepth=1, maxProviderCalls=4)
@@ -85,6 +121,65 @@ class Chain(unittest.TestCase):
         path.write_text(path.read_text().replace('"answer": "one"', '"answer": "fake"'))
         with self.assertRaises(ValueError):
             verifier.collect()
+
+    def test_provider_failure_requires_bound_debit_and_no_guest(self):
+        import vm_broker as broker
+        import vm_dispatch as dispatch
+        import delegate_core
+        plan = dict(steps=[leaf('first')], maxDepth=1, maxSteps=2, maxProviderCalls=2,
+                    thresholds=[70, 85, 95, 100], stepWallMs=5000, reserveMs=1000)
+        envelope = dict(plan=plan, checks={'test': self.check}, run='run', operation='impl',
+                        deadline=time.monotonic_ns() + 60_000_000_000)
+        spec = dict(self.spec, attempt='one', graphNode='implement', revision='base', model='fixture/test',
+                    readOnly=False, policy=dispatch.POLICY, workflow=dict(graph='build', inputBudget=48000),
+                    images='unused', adaptive=envelope)
+        path = self.root / 'vm.json'
+        path.write_text(json.dumps(spec))
+        resource = dict(vm_request=str(path), attempt_dir=str(self.root), acpx_attempt_key='one', base_revision='base',
+                        read_only=False, run_id='run', operation_id='impl', vm_adaptive=dispatch.adaptive_binding(spec))
+        message = 'VM provider HTTP 429 rate limited'
+        with patch.object(broker, 'ask', side_effect=ValueError(message)), patch.object(broker, 'schema', return_value={}):
+            with self.assertRaisesRegex(ValueError, '429'):
+                broker.execute(path, spec, ['timer'])
+        event = dict(jsonrpc='2.0', id=2, error=dict(code=-32603, message=message))
+        (self.root / 'worker.stdout.ndjson').write_text(json.dumps(event) + '\n')
+        resource.update(agent='pi', node='implement', execution='acpx-vm')
+        with patch.object(delegate_core, 'wait_for_settled_agent'), patch.object(delegate_core, 'abort_acpx_attempt', return_value=[]):
+            with self.assertRaisesRegex(delegate_core.DelegateError, '^VM provider HTTP 429 rate limited$'):
+                delegate_core.settle_runtime_attempt(self.root, resource)
+            self.assertEqual(resource['first_failure_reason'], message)
+            for launched in (False, True):
+                if launched:
+                    (self.root / 'adaptive/step-1').mkdir()
+                with self.assertRaises(ValueError) as failure:
+                    dispatch.collect(resource)
+                self.assertEqual(delegate_core.adaptive_provider_cause(resource, failure.exception), None if launched else message)
+
+    def test_schema_delay_rechecks_capacity_before_provider(self):
+        import vm_broker as broker
+        import vm_dispatch as dispatch
+        plan = dict(steps=[leaf('first')], maxDepth=1, maxSteps=2, maxProviderCalls=2,
+                    thresholds=[70, 85, 95, 100], stepWallMs=5000, reserveMs=1000)
+        now = time.monotonic_ns()
+        envelope = dict(plan=plan, checks={'test': self.check}, run='run', operation='impl',
+                        deadline=now + 7_000_000_000)
+        spec = dict(self.spec, attempt='one', graphNode='implement', revision='base', model='fixture/test',
+                    readOnly=False, policy=dispatch.POLICY, workflow=dict(graph='build', inputBudget=48000),
+                    images='unused', adaptive=envelope)
+        path = self.root / 'vm.json'
+        path.write_text(json.dumps(spec))
+        deadlines = []
+
+        def delayed_schema(spec, deadline, **kwargs):
+            deadlines.append(deadline)
+            clock.return_value = now + 2_000_000_000
+            return {}
+
+        with patch.object(time, 'monotonic_ns', return_value=now) as clock, patch.object(broker, 'schema', delayed_schema), \
+                patch.object(broker, 'ask', side_effect=AssertionError('late provider launch')):
+            with self.assertRaisesRegex(ValueError, 'adaptive_insufficient_capacity'):
+                broker.execute(path, spec, ['timer'])
+        self.assertEqual(deadlines, [(now + 6_000_000_000) / 1e9])
 
     def test_broker_to_collection_and_binding(self):
         import vm_broker as broker
@@ -118,7 +213,7 @@ class Chain(unittest.TestCase):
             result = self.boot(request)
             return (0, '', result) if request['kind'] == 'execute' else result
 
-        with patch.object(broker, 'ask', ask), patch.object(broker, 'prepare'), patch.object(broker, 'boot', boot):
+        with patch.object(broker, 'ask', ask), patch.object(broker, 'prepare'), patch.object(broker, 'boot', boot), patch.object(broker, 'schema', return_value={}):
             answer = broker.execute(path, spec, ['timer'])
         self.assertIn('first', answer)
         self.assertEqual(seen, ['0', '01'])
