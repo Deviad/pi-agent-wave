@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+### Offline browser and submission rehearsal
+
+Rendering requires demonstrable isolation. For supported public forms, operators preview the exact proposed effect and may deny it or approve one attempt. Lost confirmation requires manual reconciliation. Offline fixtures do not authorize a real browser, destination or submission.
+
 ### Phase 4: public reads
 
 A public read requires both an explicit attachment and current operator policy. Gaps never imply zero matches. No discovery, browser or action is enabled implicitly.

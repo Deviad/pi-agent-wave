@@ -1,5 +1,9 @@
 # pi-agent-wave — Technical Specification
 
+### Phase 5: offline rendering and actions
+
+Apply US-011–013 and Actions and form submissions in tasks/prd-agent-capability-platform.md. Only a trusted isolated renderer behind the public gateway may supply bounded evidence; absent confinement means browser_unavailable. No live engine or submission adapter is registered. Exercise disposable sessions with deterministic ports. A host-only ActionCoordinator composes a sealed public-form plan and private transactional claim store. Render the sealed plan locally, require a separate Submit once decision and revalidate the exact binding before claim and send. No automatic retry; ambiguous or interrupted sends block further intents pending reconciliation. Keep actions disabled by default; no graph authority follows from receipts.
+
 ### Phase 4: public reads
 
 Adopt the network and research pipeline of tasks/prd-agent-capability-platform.md US-008–010. Introduce a private gateway with injected resolution and pinned TLS transport ports. Only exact approved HTTPS routes; authorize before DNS, connect, send, redirects and delivery. Enforce all budgets, default to unavailable when robots, policy or grant cannot be established. Extract only bounded configured fields. Use deterministic offline fixtures only; no external service activation.
