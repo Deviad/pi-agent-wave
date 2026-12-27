@@ -1,8 +1,10 @@
 # PRD: Make VM progress telemetry trustworthy and release-ready
 
+**Offline acceptance: PASS on `327868b47a29683d30597d4387ae6f24d544fffd`.** See `agent-output/vm-progress/remediation/final/` for the criteria map (`criteria.md`), gate results and limitations (`index.md`), and independent verdict (`independent-review.md`). Notification rollout requires separate approval.
+
 ## Introduction
 
-**Proposed remediation work order.** Baseline `a9ef3cfe4622a783e2c7ac9e16941a55036e470c` with the uncommitted implementation of `tasks/prd-vm-progress-reliability.md`. This PRD does not replace the original product requirements. It defines the corrections required before that implementation may be merged, released, or treated as satisfying them.
+**Original work order.** Baseline `a9ef3cfe4622a783e2c7ac9e16941a55036e470c` with the uncommitted implementation of `tasks/prd-vm-progress-reliability.md`. This PRD does not replace the original product requirements. It defines the corrections required before that implementation may be merged, released, or treated as satisfying them.
 
 An independent adversarial review of the implementation returned **REJECT** with **9 High** and **9 Medium** findings. The original PRD marks M01–M18 complete, but those acceptance claims are **not accepted** until the remediation criteria below are met and independently reviewed on the final tree. Keep anomaly notifications disabled by default throughout remediation.
 
@@ -54,13 +56,13 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] The reader result distinguishes `not_yet_reported`, `unavailable`, `invalid`, `stale`, `current` and `terminal` from the cached value; a cache hit never claims freshness after a failed read. `lib/vm-progress.ts` preserves the last validated value only with its validity/stale label.
-- [ ] Run a paired regression through the collection owner and the read-only worker tab, not just the classifier. Start each arm with the same valid provider milestone, an observable same-call stream with no later activity, no tool in flight and no terminal result. Use the same injected clock and refresh both views at 122 seconds:
+- [x] The reader result distinguishes `not_yet_reported`, `unavailable`, `invalid`, `stale`, `current` and `terminal` from the cached value; a cache hit never claims freshness after a failed read. `lib/vm-progress.ts` preserves the last validated value only with its validity/stale label.
+- [x] Run a paired regression through the collection owner and the read-only worker tab, not just the classifier. Start each arm with the same valid provider milestone, an observable same-call stream with no later activity, no tool in flight and no terminal result. Use the same injected clock and refresh both views at 122 seconds:
   - **Failed refresh:** remove the base file after the initial read; both views must report telemetry uncertainty, never `provider_quiet`, `active_without_work` or an overdue tool. Repeat with malformed bytes to cover an invalid refresh.
   - **Genuine silence:** leave the valid base file readable; both views must report `provider_quiet` for that call. Assert the expected diagnosis in each arm, not merely that the views agree. Run with operator notifications muted: this tests classification, not delivery.
-- [ ] Stream activity is compared against the matching provider call identity and call-start boundary, not every later broker milestone. An adaptive warning or other progress update during the same call preserves a previously valid stream timestamp (`M-03`).
-- [ ] Projection exposes the observation/validity needed by both owner and read-only views; no view reconstructs a cached milestone as current.
-- [ ] Focused tests and `lib/progress-anomaly.ts` tests cover invalid, stale, missing, clock-regression, terminal and same-call adaptive cases.
+- [x] Stream activity is compared against the matching provider call identity and call-start boundary, not every later broker milestone. An adaptive warning or other progress update during the same call preserves a previously valid stream timestamp (`M-03`).
+- [x] Projection exposes the observation/validity needed by both owner and read-only views; no view reconstructs a cached milestone as current.
+- [x] Focused tests and `lib/progress-anomaly.ts` tests cover invalid, stale, missing, clock-regression, terminal and same-call adaptive cases.
 
 ### US-002: Count actual completions, resources and tool availability
 
@@ -68,12 +70,12 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] Provider invocation and completion are separate counters in the producer and reader. A call in flight is not counted as completed; after two completions and a third call in flight, the third call is not an `active_without_work` input yet (`H-05`).
-- [ ] `workspaceRun` and `runCheck` record command exits by `zero`, `nonzero` and `unknown`; transport success with a nonzero exit never appears as a passing check or zero-exit command (`H-02`).
-- [ ] Remaining byte balances, checks, milliseconds, provider-call limits and token balances render according to inspection mode. Legacy `/8` appears only for a real legacy indexed read; v2 never displays a legacy read denominator. Unknown, unavailable and zero remain distinct (`H-02`).
-- [ ] Tool availability comes from the effective policy. When workspace tools are disabled, the corresponding tools are `not instrumented`/unavailable rather than offered with zero usage (`M-05`).
-- [ ] A producer and reader fixture with 42,000 input bytes, 82,000 repository bytes, two checks and 91,000 ms renders all values without losing the v2 balances.
-- [ ] Owner observation and every display projection use the same diagnostic snapshot/state input; a fixture observed at one instant produces the same classification in both.
+- [x] Provider invocation and completion are separate counters in the producer and reader. A call in flight is not counted as completed; after two completions and a third call in flight, the third call is not an `active_without_work` input yet (`H-05`).
+- [x] `workspaceRun` and `runCheck` record command exits by `zero`, `nonzero` and `unknown`; transport success with a nonzero exit never appears as a passing check or zero-exit command (`H-02`).
+- [x] Remaining byte balances, checks, milliseconds, provider-call limits and token balances render according to inspection mode. Legacy `/8` appears only for a real legacy indexed read; v2 never displays a legacy read denominator. Unknown, unavailable and zero remain distinct (`H-02`).
+- [x] Tool availability comes from the effective policy. When workspace tools are disabled, the corresponding tools are `not instrumented`/unavailable rather than offered with zero usage (`M-05`).
+- [x] A producer and reader fixture with 42,000 input bytes, 82,000 repository bytes, two checks and 91,000 ms renders all values without losing the v2 balances.
+- [x] Owner observation and every display projection use the same diagnostic snapshot/state input; a fixture observed at one instant produces the same classification in both.
 
 ### US-003: Make novelty and repetition measures semantic and bounded
 
@@ -81,12 +83,12 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] Novelty compares a canonical resource revision plus byte offset and length (or equivalent normalized range), never the transport cursor/request ID. Re-reading the same two pages with fresh request IDs records zero new work and increments repetition (`H-04`).
-- [ ] The bounded observation window records semantic identity, attempt/operation identity, first observed completion and last completion for each repeated operation. Repetition qualifies only when at least three equivalent operations completed with `lastCompletedAt - firstCompletedAt >= 60 seconds`; elapsed time with no new operation never manufactures a streak (`H-03`).
-- [ ] Streaks compare equivalent operations, not only tool names: distinct refused operations, distinct failures and different previously visited pages do not combine; the same failing check on unchanged state does.
-- [ ] A verified edit/revision change or distinct observed advancement resets the relevant streak. Replayed calls, blocked calls, unchanged edits, empty EOF and same-snapshot status reads do not advance work.
-- [ ] Privacy tests prove no raw paths, request IDs, command output, secrets or content enter persisted or rendered progress.
-- [ ] Regression tests include the review’s 2-second three-read episode followed by 60+ seconds of provider generation with no fourth read.
+- [x] Novelty compares a canonical resource revision plus byte offset and length (or equivalent normalized range), never the transport cursor/request ID. Re-reading the same two pages with fresh request IDs records zero new work and increments repetition (`H-04`).
+- [x] The bounded observation window records semantic identity, attempt/operation identity, first observed completion and last completion for each repeated operation. Repetition qualifies only when at least three equivalent operations completed with `lastCompletedAt - firstCompletedAt >= 60 seconds`; elapsed time with no new operation never manufactures a streak (`H-03`).
+- [x] Streaks compare equivalent operations, not only tool names: distinct refused operations, distinct failures and different previously visited pages do not combine; the same failing check on unchanged state does.
+- [x] A verified edit/revision change or distinct observed advancement resets the relevant streak. Replayed calls, blocked calls, unchanged edits, empty EOF and same-snapshot status reads do not advance work.
+- [x] Privacy tests prove no raw paths, request IDs, command output, secrets or content enter persisted or rendered progress.
+- [x] Regression tests include the review’s 2-second three-read episode followed by 60+ seconds of provider generation with no fourth read.
 
 ### US-004: Reject impossible optional work details without hiding valid base samples
 
@@ -94,10 +96,10 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] `readWork`/the work parser validates cross-tool invariants before use: at most one serial tool is in flight, active-tool identity matches the active entry, deadlines are not earlier than their start timestamps, and counters are internally consistent.
-- [ ] An impossible snapshot containing two in-flight tools, a mismatched active tool or a deadline before its start is rejected as invalid work detail; a valid base milestone remains available without an overdue-tool warning.
-- [ ] The reader never combines base and optional detail from different attempts or sequences; an unavailable detail is labeled unavailable, not zero.
-- [ ] Focused tests cover valid, malformed, stale, old-schema and mismatched fixtures.
+- [x] `readWork`/the work parser validates cross-tool invariants before use: at most one serial tool is in flight, active-tool identity matches the active entry, deadlines are not earlier than their start timestamps, and counters are internally consistent.
+- [x] An impossible snapshot containing two in-flight tools, a mismatched active tool or a deadline before its start is rejected as invalid work detail; a valid base milestone remains available without an overdue-tool warning.
+- [x] The reader never combines base and optional detail from different attempts or sequences; an unavailable detail is labeled unavailable, not zero.
+- [x] Focused tests cover valid, malformed, stale, old-schema and mismatched fixtures.
 
 ### US-005: Give every anomaly episode a durable, distinct identity and enforce terminal precedence
 
@@ -105,14 +107,14 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] With `PI_WAVE_PROGRESS_ALERTS` unset or `0`, a qualifying episode remains visible in progress views, the notifier is not called, and no delivery timestamp (`deliveredAt`) is recorded. Only explicit opt-in permits delivery; exercise it with an isolated recording sink during remediation.
-- [ ] A receipt means the in-session notifier accepted the notice, not that the operator read it. Test an accepted notice against a muted, unavailable or failing notifier. A claim alone, or a sink that skips notification and returns normally, is not a delivery receipt. Preserve claim-before-send and do not replay an ambiguous claim after restart.
-- [ ] Episode keys are derived from attempt binding, anomaly kind and a producer/owner-observed onset boundary that changes after recovery. Two separate quiet periods during one provider call produce two distinct keys and two allowed openings; repeated observations of one period produce one claim (`H-06`).
-- [ ] Identity remains stable across fresh observers and supervisor restart, and a crashed claim is treated as at-most-once rather than re-notified after an ambiguous write.
-- [ ] The collection path checks authoritative completion/terminal status before observing live progress. If a result file or terminal cancellation/supersession exists, no live anomaly notification is emitted for that attempt (`H-07`).
-- [ ] Ownership and attempt identity are rechecked under the existing collection serialization. A worker that transitioned to terminal/superseded/cancelled between checks is ignored.
-- [ ] Diagnostic state is reconciled each existing sweep: attempts no longer eligible or no longer running have their state removed; no map entry grows indefinitely after cancellation or transition (`M-06`).
-- [ ] Recovery suppresses the active episode; a new genuinely qualifying episode can notify again. Cancellation/supersession never produces a recovery notification.
+- [x] With `PI_WAVE_PROGRESS_ALERTS` unset or `0`, a qualifying episode remains visible in progress views, the notifier is not called, and no delivery timestamp (`deliveredAt`) is recorded. Only explicit opt-in permits delivery; exercise it with an isolated recording sink during remediation.
+- [x] A receipt means the in-session notifier accepted the notice, not that the operator read it. Test an accepted notice against a muted, unavailable or failing notifier. A claim alone, or a sink that skips notification and returns normally, is not a delivery receipt. Preserve claim-before-send and do not replay an ambiguous claim after restart.
+- [x] Episode keys are derived from attempt binding, anomaly kind and a producer/owner-observed onset boundary that changes after recovery. Two separate quiet periods during one provider call produce two distinct keys and two allowed openings; repeated observations of one period produce one claim (`H-06`).
+- [x] Identity remains stable across fresh observers and supervisor restart, and a crashed claim is treated as at-most-once rather than re-notified after an ambiguous write.
+- [x] The collection path checks authoritative completion/terminal status before observing live progress. If a result file or terminal cancellation/supersession exists, no live anomaly notification is emitted for that attempt (`H-07`).
+- [x] Ownership and attempt identity are rechecked under the existing collection serialization. A worker that transitioned to terminal/superseded/cancelled between checks is ignored.
+- [x] Diagnostic state is reconciled each existing sweep: attempts no longer eligible or no longer running have their state removed; no map entry grows indefinitely after cancellation or transition (`M-06`).
+- [x] Recovery suppresses the active episode; a new genuinely qualifying episode can notify again. Cancellation/supersession never produces a recovery notification.
 
 ### US-006: Render the existing adaptive bridge and verified checkpoint state accurately
 
@@ -120,11 +122,11 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] `projectWorkerProgress` renders effective thresholds, ordered crossing events, pending versus delivered guidance, handoff request, stop reason and verified checkpoint state from the authoritative existing `Control`/adaptive records (`H-08`).
-- [ ] Custom thresholds and token-limited steps display their observed values; a valid metered token balance is never rendered as `tokens unknown`. No limit is invented when the provider has no token budget.
-- [ ] A verified checkpoint emits the existing work milestone at its real verification event; it is distinct from a requested checkpoint, submitted proposal and graph-settled result.
-- [ ] Adaptive guidance remains advisory in display and notification. It never adds a prompt, retries, changes model/ownership, calls `decide`, or creates a second instruction; ordinary workers show `adaptive off` or `adaptive unknown` as appropriate.
-- [ ] The review fixture with 91 tokens and acknowledged guidance renders the actual thresholds/guidance/checkpoint across all views and is covered by a deterministic trace.
+- [x] `projectWorkerProgress` renders effective thresholds, ordered crossing events, pending versus delivered guidance, handoff request, stop reason and verified checkpoint state from the authoritative existing `Control`/adaptive records (`H-08`).
+- [x] Custom thresholds and token-limited steps display their observed values; a valid metered token balance is never rendered as `tokens unknown`. No limit is invented when the provider has no token budget.
+- [x] A verified checkpoint emits the existing work milestone at its real verification event; it is distinct from a requested checkpoint, submitted proposal and graph-settled result.
+- [x] Adaptive guidance remains advisory in display and notification. It never adds a prompt, retries, changes model/ownership, calls `decide`, or creates a second instruction; ordinary workers show `adaptive off` or `adaptive unknown` as appropriate.
+- [x] The review fixture with 91 tokens and acknowledged guidance renders the actual thresholds/guidance/checkpoint across all views and is covered by a deterministic trace.
 
 ### US-007: Project the same facts on every surface, including missing data and narrow terminals
 
@@ -132,12 +134,12 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] A single capture instant projects the same phase, call number, work age, dominant warning, balances and adapter state to status, watch, list and tab; `WatchedAgent` carries structured `work` and `diagnostic` summaries rather than dropping them (`M-01`).
-- [ ] When no valid base milestone exists, every surface still displays the applicable uncertainty/diagnostic state (`not_yet_reported`, `unavailable`, `invalid`, `stale` or `terminal`) rather than an empty row or “reading live stream” as the only state.
-- [ ] Compact rendering at 40 columns includes the dominant alert and call number within the visible line, preserving the required labels by truncating lower-priority detail. Verify with an actual terminal-width renderer, not only substring checks (`M-02`).
-- [ ] Expanded rendering includes milestone age, tool counts, command exit classes, remaining resources, adaptive state and uncertainty; terminal state and frozen scroll are not corrupted.
-- [ ] No stream, milestone or work timestamp is reused from a different provider call or attempt; terminal/live data cannot mix.
-- [ ] Terminal/worker UI verification uses a temporary Pi profile and synthetic worker; the browser-only check-component criterion is not applicable to this terminal surface, so record the equivalent terminal capture and sanitized evidence.
+- [x] A single capture instant projects the same phase, call number, work age, dominant warning, balances and adapter state to status, watch, list and tab; `WatchedAgent` carries structured `work` and `diagnostic` summaries rather than dropping them (`M-01`).
+- [x] When no valid base milestone exists, every surface still displays the applicable uncertainty/diagnostic state (`not_yet_reported`, `unavailable`, `invalid`, `stale` or `terminal`) rather than an empty row or “reading live stream” as the only state.
+- [x] Compact rendering at 40 columns includes the dominant alert and call number within the visible line, preserving the required labels by truncating lower-priority detail. Verify with an actual terminal-width renderer, not only substring checks (`M-02`).
+- [x] Expanded rendering includes milestone age, tool counts, command exit classes, remaining resources, adaptive state and uncertainty; terminal state and frozen scroll are not corrupted.
+- [x] No stream, milestone or work timestamp is reused from a different provider call or attempt; terminal/live data cannot mix.
+- [x] Terminal/worker UI verification uses a temporary Pi profile and synthetic worker; the browser-only check-component criterion is not applicable to this terminal surface, so record the equivalent terminal capture and sanitized evidence.
 
 ### US-008: Make compatibility and rollback tests independent of HEAD and discoverable
 
@@ -145,10 +147,10 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] The old-reader/old-writer fixture is a pinned historical source or packed fixture independent of `git show HEAD`; it passes on the committed tree and still proves old data can be read and unsupported detail rejected (`H-09`).
-- [ ] All new Python progress, mailbox, accumulator and adaptive test modules are included in the standard isolated/VM discovery paths; a test asserts the expected new suites are discovered (`M-07`).
-- [ ] Compatibility tests cover old writer/new reader, new writer/old reader, unsupported schema, disabled alerts, rollback and cleanup without touching real user data.
-- [ ] A fresh checkout at the final commit passes the focused compatibility tests without relying on uncommitted files.
+- [x] The old-reader/old-writer fixture is a pinned historical source or packed fixture independent of `git show HEAD`; it passes on the committed tree and still proves old data can be read and unsupported detail rejected (`H-09`).
+- [x] All new Python progress, mailbox, accumulator and adaptive test modules are included in the standard isolated/VM discovery paths; a test asserts the expected new suites are discovered (`M-07`).
+- [x] Compatibility tests cover old writer/new reader, new writer/old reader, unsupported schema, disabled alerts, rollback and cleanup without touching real user data.
+- [x] A fresh checkout at the final commit passes the focused compatibility tests without relying on uncommitted files.
 
 ### US-009: Produce real-VM, performance and truthful audit evidence before completion
 
@@ -156,12 +158,12 @@ Paths are relative to `extensions/pi-agent-wave/` unless stated otherwise.
 
 **Acceptance criteria:**
 
-- [ ] `sh extensions/pi-agent-wave/scripts/test-vm.sh` runs with valid image/runtime configuration and records a fresh result; if images/runtime are unavailable, completion is blocked rather than substituted with doubles (`M-08`).
-- [ ] Replay the same deterministic long-session workload twice in a booted offline VM, from the same inputs and initial budgets. Retain a harness observation count for **each completed run**: the optional diagnostic observer/classifier ran in the on arm and did not run in the off arm. An environment flag, missing log or muted notification sink alone is not evidence. Compare candidate bytes, graph decisions, check budgets and settlement authority across arms; all must match. No production or paid provider run is required.
-- [ ] Record workload size, clock source and elapsed measurements for both arms. Report measured observer overhead and the latency from an anomaly first qualifying to receipt by an isolated test sink; do not send operator notices to measure latency (`M-08`).
-- [ ] Record fresh first-hand evidence for every H/M finding under `agent-output/vm-progress/`. Append a ledger correction identifying the `test/vm-progress.test.ts` references in entries 07 and 09; cite actual commands and raw results without rewriting either entry (`M-09`).
-- [ ] The gate logs and fresh-context independent semantic audit identify the same final source revision. The auditor checks the retained raw outputs, including both replay arms and the ledger correction. Require a retained PASS before marking any checkbox complete; it does not authorize enabling notifications.
-- [ ] The completion report distinguishes completed gates from unavailable/blocked gates and does not claim a correction/re-audit that has no retained artifact.
+- [x] `sh extensions/pi-agent-wave/scripts/test-vm.sh` runs with valid image/runtime configuration and records a fresh result; if images/runtime are unavailable, completion is blocked rather than substituted with doubles (`M-08`).
+- [x] Replay the same deterministic long-session workload twice in a booted offline VM, from the same inputs and initial budgets. Retain a harness observation count for **each completed run**: the optional diagnostic observer/classifier ran in the on arm and did not run in the off arm. An environment flag, missing log or muted notification sink alone is not evidence. Compare candidate bytes, graph decisions, check budgets and settlement authority across arms; all must match. No production or paid provider run is required.
+- [x] Record workload size, clock source and elapsed measurements for both arms. Report measured observer overhead and the latency from an anomaly first qualifying to receipt by an isolated test sink; do not send operator notices to measure latency (`M-08`).
+- [x] Record fresh first-hand evidence for every H/M finding under `agent-output/vm-progress/`. Append a ledger correction identifying the `test/vm-progress.test.ts` references in entries 07 and 09; cite actual commands and raw results without rewriting either entry (`M-09`).
+- [x] The gate logs and fresh-context independent semantic audit identify the same final source revision. The auditor checks the retained raw outputs, including both replay arms and the ledger correction. Require a retained PASS before marking any checkbox complete; it does not authorize enabling notifications.
+- [x] The completion report distinguishes completed gates from unavailable/blocked gates and does not claim a correction/re-audit that has no retained artifact.
 
 ## Functional requirements
 

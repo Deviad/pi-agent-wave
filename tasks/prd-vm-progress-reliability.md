@@ -85,7 +85,7 @@ Land the mechanical repair first. Each story is a separate review unit. Write th
 
 **Description:** As a maintainer I want a safe rollout and a compact diagnostic reproduction without paying for live calls.
 
-- [ ] M17: packaged and source readers consume old and new fixtures. Long-session replay in the VM preserves candidate bytes, graph decisions and check budgets with diagnostics on and off.
+- [x] M17: packaged and source readers consume old and new fixtures. Long-session replay in the VM preserves candidate bytes, graph decisions and check budgets with diagnostics on and off.
 - [x] M18: update both READMEs and root `AGENTS.md`; verify rollback, cleanup, unsupported schema and disabled-alert paths without touching real user data.
 
 ## Functional requirements
@@ -298,4 +298,6 @@ All evidence is offline, under `agent-output/vm-progress/` (private, never packa
 | M18 | `delegate-ledger/08-us009-compat-rollback.md`; `us009-report.md`; compat 15/15 (`us009-node-gate.log`) + Python fixture 3 OK (`us009-python-fixture.log`); rollback/cleanup/unsupported-schema/alert-independence logs `us009-m18-*.log`; docs in both READMEs and root `AGENTS.md` (this slice, `us009-docs-report.md`) |
 | Full suite | `full-suite.log`: 1570 tests, 1565 pass, 0 fail, 5 skips, 115 suites, scratch removed (pass) |
 
-**M17 left unticked — partial evidence, VM-boot replay not run.** The packaged-and-source-reader half is proven: `full-suite.log` line "M17 packaged readers: the npm artifact parses old-format and real-producer snapshots" passes, and `us009-m17-*.log` cover old-writer/new-reader, strict detail refusal and the golden invalid corpus. The long-session replay was done with the real Python producers plus isolated VM doubles (`us009-m17-producer-parity-replay.log`, `test/support/vm/test_progress_compat.py`, 3 OK), not a booted VM: `scripts/test-vm.sh` was not run (`WAVE_TEST_IMAGE_DIR`/`WAVE_TEST_RUNTIME_DIR` unset; the script has no progress-only filter). Kernel-level long-session parity in the VM remains unproven; see `us009-report.md` "VM gate: NOT RUN".
+**M17 at the original gate (historical): partial evidence, VM-boot replay not run.** The packaged-and-source-reader half is proven: `full-suite.log` line "M17 packaged readers: the npm artifact parses old-format and real-producer snapshots" passes, and `us009-m17-*.log` cover old-writer/new-reader, strict detail refusal and the golden invalid corpus. The long-session replay was done with the real Python producers plus isolated VM doubles (`us009-m17-producer-parity-replay.log`, `test/support/vm/test_progress_compat.py`, 3 OK), not a booted VM: `scripts/test-vm.sh` was not run (`WAVE_TEST_IMAGE_DIR`/`WAVE_TEST_RUNTIME_DIR` unset; the script has no progress-only filter). That run did not prove kernel-level long-session parity; see `us009-report.md` "VM gate: NOT RUN".
+
+**M17 closed by the [remediation](prd-vm-progress-reliability-remediation.md) on `327868b47a29683d30597d4387ae6f24d544fffd`.** In `agent-output/vm-progress/remediation/final/`, `raw-suite.log` records source and packaged reader compatibility. The paired offline VM runs in `replay/summary.json` preserved candidate bytes, graph decisions and check budgets with observation off and on. See `index.md` for the measurement limits and `independent-review.md` for the independent PASS. Notification rollout is not included.
