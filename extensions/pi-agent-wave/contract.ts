@@ -55,9 +55,9 @@ export function resultAction(node: NodeName): string {
 }
 
 /** Shared by initialization and the owning session's full next/recovery view. */
-export function workflowInstructions(run: RunRow, policy: FrozenPolicy): string {
+export function workflowInstructions(run: RunRow, policy: FrozenPolicy, automatic = false): string {
 	const graph = run.graph_name;
-	const planning = graph === 'operations' ? 'Use the frozen source commands and checkpoints.' : `Use payload.slices with id, name and task${graph === 'build' ? ' and disjoint ownedPaths' : ''}. ${checks}`;
+	const planning = automatic ? `Automatic build: review the retained plan and compiler result. Accept only with the delivered payload.digest. Never supply slices, checks or fixtures. ${checks}` : graph === 'operations' ? 'Use the frozen source commands and checkpoints.' : `Use payload.slices with id, name and task${graph === 'build' ? ' and disjoint ownedPaths' : ''}. ${checks}`;
 	const decisions = graph === 'build' ? `${resultAction('review')} ${resultAction('test')} ${auditFailure}`
 		: graph === 'operations' ? `Check source_search DONE/BLOCKED and checkpoint evidence. Wait for every source; any BLOCKED parks the join. Supply DONE only for complete synthesis. ${auditFailure}`
 		: 'Plan read-only searches with explicit sources, freshness, inclusion criteria and required fields. Reconcile cited results, conflicts and gaps before accepting synthesis. No synthesis verdict or audit.';

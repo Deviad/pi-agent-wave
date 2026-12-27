@@ -1,3 +1,5 @@
+import { automaticView } from './lib/adaptive/automatic-view.ts';
+import type { VmProgress } from './lib/vm-progress.ts';
 import { projectWorkerProgress, progressFactsFor } from './lib/worker-progress-projection.ts';
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -155,8 +157,12 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 	}
 	const review = store.reviewStatus(runId);
 	if (review) lines.splice(1, 0, `independent review ${review.revision} | ${review.current ? "current" : "historical, not approval"} | verdict=${review.verdict ?? "pending"}${review.blocker ? ` | ${review.blocker}` : ""}`);
-	{
+	if (!operations.length) {
+		const plan = automaticView(store.automaticView?.(runId));
+		if (plan) lines.push(plan);
+	} else {
 		for (const operation of operations) {
+			let progress: VmProgress | undefined;
 			const attempt = operation.runtimeAttempt;
 			if (attempt?.outcome?.kind === "failed" && !attempt.candidate) {
 				const { error } = attempt.outcome;
@@ -174,10 +180,14 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 				byOperation.set(operation.id, lifecycle.label);
 				if (attempt.agentId) byAgent.set(attempt.agentId, lifecycle.label);
 				if (worker?.transport === 'headless' && worker.run_directory && lifecycle.timer) {
-					lines.push(`${operation.id} | ${projectWorkerProgress(progressFactsFor(worker, attempt, independentReview, { supervisorSessionId }), now).summary}`);
+					const view = projectWorkerProgress(progressFactsFor(worker, attempt, independentReview, { supervisorSessionId }), now);
+					lines.push(`${operation.id} | ${view.summary}`);
+					if (options.audience !== 'model') progress = view.progress;
 				}
 				lines.push(`${operation.id} | process=${lifecycle.label} | acceptance=${attempt.acceptance}${lifecycle.compact ? '\n' : ' | '}${lifecycle.detail} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision?.decision ?? "-"}`);
 			}
+			const plan = automaticView(store.automaticView?.(runId, operation.id), progress);
+			if (plan) lines.push(`${operation.id} | ${plan}`);
 		}
 	}
 	for (const input of store.runInputs(runId)) lines.push(`input ${input.name} | sha256=${input.sha256} | bytes=${input.bytes} | source=${input.sourcePath}`);

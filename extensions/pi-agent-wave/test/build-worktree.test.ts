@@ -43,7 +43,7 @@ for (const conflict of [false, true]) test(`detached build: terminal audit publi
 		const { runId } = store.initRun('tree', 'build', 'fixture', {
 			input: { kind: 'model', model, reason: 'offline' },
 			routes: BUILD_GRAPH.nodes.map(({ role }) => ({ role, tier: 'exact', chain: [model], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null })),
-		}, undefined, { dispatchWorkspaceRoot: repo });
+		}, undefined, { dispatchWorkspaceRoot: repo, adaptiveBuild: { version: 2, mode: 'off' } });
 		const tree = store.buildWorkspace(runId)!;
 		assert.notEqual(tree, repo); assert.ok(git('worktree', 'list', '--porcelain').includes(`worktree ${tree}\nHEAD ${baseRevision}\ndetached`));
 		assert.ok(!existsSync(join(tree, 'local')));
@@ -110,7 +110,7 @@ test('detached build: publication dedups a second write of the same path to the 
 		const { runId } = store.initRun('tree', 'build', 'fixture', {
 			input: { kind: 'model', model, reason: 'offline' },
 			routes: BUILD_GRAPH.nodes.map(({ role }) => ({ role, tier: 'exact', chain: [model], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null })),
-		}, undefined, { dispatchWorkspaceRoot: repo });
+		}, undefined, { dispatchWorkspaceRoot: repo, adaptiveBuild: { version: 2, mode: 'off' } });
 		const tree = store.buildWorkspace(runId)!;
 		const ownedPaths = ['code'];
 		const roleOf = (node: string) => BUILD_GRAPH.nodes.find(n => n.name === node)!.role;

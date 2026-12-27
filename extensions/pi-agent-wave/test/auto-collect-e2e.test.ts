@@ -123,7 +123,7 @@ async function harness(dir: string, session: string | null, offline = false): Pr
  */
 async function deadAttempt(dir: string, session: string | null, privateRunDir = join(dir, "run-private")): Promise<{ harness: Harness; runId: string; operationId: string; attemptKey: string }> {
 	const loaded = await harness(dir, session);
-	const init = parsed(await loaded.tool.execute("init", { op: "init", story: "auto-collect-e2e", graph: "build", task: "Plan the wave" }, undefined, () => {}, loaded.context));
+	const init = parsed(await loaded.tool.execute("init", { op: "init", story: "auto-collect-e2e", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, task: "Plan the wave" }, undefined, () => {}, loaded.context));
 	if (init.error) throw new Error(`init failed: ${init.error}`);
 	const operation = init.next.operations[0];
 	const attemptDir = join(privateRunDir, "acpx", "dg-dead-thinker");
@@ -170,7 +170,7 @@ function siblingFixture(dir: string, owner: string, store: GraphStore) {
 	const init = (story: string) => store.initRun(story, "build", "edit both", {
 		input: { kind: "model", model, reason: "offline" },
 		routes: BUILD_GRAPH.nodes.map(({ role }) => ({ role, tier: "exact", chain: [model], thinking: "high", session: true, capabilityFloor: "planning", selectionSource: "model", promoted: false, promotionReason: null })),
-	}, undefined, { dispatchWorkspaceRoot: repo, supervisorSessionId: owner });
+	}, undefined, { dispatchWorkspaceRoot: repo, supervisorSessionId: owner, adaptiveBuild: { version: 2, mode: "off" } });
 	const { runId } = init("sibling race");
 	assert.ok(store.runsForSupervisor(owner).includes(runId));
 	const tree = store.buildWorkspace(runId)!;

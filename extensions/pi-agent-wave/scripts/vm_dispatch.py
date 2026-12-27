@@ -309,6 +309,11 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     if len(json.dumps(spec)) > MAX_DISPATCH_SPEC:
         raise ValueError('VM request exceeds transport budget')
     if 'adaptive' in spec:
+        from adaptive.replay_verifier import authority
+        automatic = authority(spec)
+        if 'repair' in automatic:
+            from vm_broker import preflight_repair
+            preflight_repair(root / 'vm.json', spec, [Path(config['promptFile']).read_text(encoding='utf-8')])
         resource['vm_adaptive'] = adaptive_binding(spec)
     request = root / 'vm.json'
     request.write_text(json.dumps(spec))

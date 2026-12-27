@@ -3,13 +3,15 @@ import { presentFailure } from '../lib/proposal-diagnostic.ts';
 import { truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { projectWorkerProgress } from '../lib/worker-progress-projection.ts';
 import { DatabaseSync } from 'node:sqlite';
+import { GraphStore } from '../store.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { liveViewFor, refreshLiveView } from '../lib/live-stream.ts';
-import { terminalText, viewerExitDecision, viewerSidebar, viewerState, viewerTimingsFromEnv } from '../lib/worker-view.ts';
+import { terminalText, viewerExitDecision, viewerPlan, viewerSidebar, viewerState, viewerTimingsFromEnv } from '../lib/worker-view.ts';
 
 async function display(path: string, key: string): Promise<void> {
 	const db = new DatabaseSync(path, { readOnly: true });
+	let store: Pick<GraphStore, 'automaticView' | 'close'> | undefined;
 	let view: DraftView | undefined;
 	let layout: { width: number; height: number } | undefined;
 	let dismissRequested = false;
@@ -27,6 +29,9 @@ async function display(path: string, key: string): Promise<void> {
 		process.stdin.on('data', input);
 		process.stdin.resume();
 		db.exec('PRAGMA busy_timeout=2000');
+		if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_runs'").get()) {
+			store = GraphStore.openForViewing(path);
+		}
 		const query = db.prepare(`SELECT a.name, a.role, a.selected_model, a.current_task, a.run_directory,
 			a.acpx_cancel_script, a.agentfs_session_id, a.last_activity_at, r.started_at, r.superseded_at,
 			json_extract(r.outcome_json,'$.kind') AS kind, json_extract(r.outcome_json,'$.exitCode') AS exit_code,
@@ -72,13 +77,15 @@ async function display(path: string, key: string): Promise<void> {
 				? readDraft(row.run_directory, String(row.name), key, progress) : incomplete ? view?.live : undefined;
 			view = draft ? updateDraftView(view, draft, incomplete) : undefined;
 			layout = undefined;
-			const task = truncateToWidth(terminalText(String(row.current_task)).replaceAll('\n', ' '), width);
+			const plan = viewerPlan(store?.automaticView(String(row.run_id), String(row.operation_id)), progress, width);
+			const task = plan ? '' : truncateToWidth(terminalText(String(row.current_task)).replaceAll('\n', ' '), width);
 			const countdown = decision.reason === 'dismiss-grace'
 				? `Closing in ${Math.ceil((timings.dismissGraceMs - (now - phaseStartedAt)) / 1000)}s · press Enter or q to close now` : '';
 			const wrap = (text: string) => wrapTextWithAnsi(terminalText(text), width);
 			const rows = diagnosis?.compact && state.label === 'Failed'
-				? [...wrap(`${diagnosis.display}\n${header}`), stripVTControlCharacters(truncateToWidth(terminalText(`attempt=${key}`), width)), stripVTControlCharacters(task)]
-				: wrap(`${header}\n${stripVTControlCharacters(task)}`);
+				? [...wrap(`${diagnosis.display}\n${header}`), stripVTControlCharacters(truncateToWidth(terminalText(`attempt=${key}`), width))]
+				: wrap(header);
+			rows.push(...(plan ?? [stripVTControlCharacters(task)]));
 			const footer = countdown ? wrap(countdown) : [];
 			if (progressView) {
 				rows.push(truncateToWidth(progressView.compact, width));
@@ -99,6 +106,7 @@ async function display(path: string, key: string): Promise<void> {
 		process.stdin.off('data', input);
 		if (process.stdin.isTTY) process.stdin.setRawMode(false);
 		process.stdin.pause();
+		store?.close();
 		db.close();
 		await sidebar();
 	}

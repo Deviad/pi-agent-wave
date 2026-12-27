@@ -131,16 +131,19 @@ class Chain(unittest.TestCase):
         resource = dict(vm_request=str(path), attempt_dir=str(self.root), acpx_attempt_key='one', base_revision='base',
                         read_only=False, run_id='run', operation_id='impl', vm_adaptive=dispatch.adaptive_binding(spec))
         message = 'VM provider HTTP 429 rate limited'
-        with patch.object(broker, 'ask', side_effect=ValueError(message)), patch.object(broker, 'schema', return_value={}):
-            with self.assertRaisesRegex(ValueError, '429'):
+        with patch.object(broker, 'ask', side_effect=broker.ProviderFailure(message)), patch.object(broker, 'schema', return_value={}):
+            with self.assertRaisesRegex(broker.ProviderFailure, '429'):
                 broker.execute(path, spec, ['timer'])
         event = dict(jsonrpc='2.0', id=2, error=dict(code=-32603, message=message))
         (self.root / 'worker.stdout.ndjson').write_text(json.dumps(event) + '\n')
-        resource.update(agent='pi', node='implement', execution='acpx-vm')
+        output = dict(attemptKey='one', outcome=dict(kind='failed', exitCode=1, error='worker exited 1'))
+        resource.update(agent='pi', node='implement', execution='acpx-vm',
+                        worker_observation=dict(schemaVersion=2, resultContract='runtime-v1', attemptKey='one', output=output))
         with patch.object(delegate_core, 'wait_for_settled_agent'), patch.object(delegate_core, 'abort_acpx_attempt', return_value=[]):
             with self.assertRaisesRegex(delegate_core.DelegateError, '^VM provider HTTP 429 rate limited$'):
                 delegate_core.settle_runtime_attempt(self.root, resource)
             self.assertEqual(resource['first_failure_reason'], message)
+            self.assertFalse((self.root / 'runtime-settlement-pi.json').exists())
             for launched in (False, True):
                 if launched:
                     (self.root / 'adaptive/step-1').mkdir()
@@ -271,6 +274,25 @@ class Chain(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.load()
 
+    def test_only_one_writer_advances_a_shared_head(self):
+        from concurrent.futures import ThreadPoolExecutor
+        store = CheckpointStore(self.root / 'ledger', self.spec)
+        head, _ = store.load()
+        ready = threading.Barrier(2)
+
+        def commit(step):
+            ready.wait(timeout=3)
+            try:
+                return store.append(head, dict(kind='verified', step=step))
+            except ValueError as error:
+                return str(error)
+
+        with ThreadPoolExecutor(2) as writers:
+            results = list(writers.map(commit, ['one', 'two']))
+        self.assertCountEqual(results, [store.load()[0], 'adaptive_stale_writer'])
+        with self.assertRaises(ValueError):
+            store.committed(head)
+
     def test_crash_at_every_ledger_sync(self):
         import os
         sync = os.fsync
@@ -294,6 +316,8 @@ class Chain(unittest.TestCase):
                     with patch.object(os, 'fsync', interrupt), self.assertRaises(InterruptedError):
                         store.append(head, record)
                     reopened = CheckpointStore(root, self.spec)
+                    pinned = json.loads((root / 'head').read_text())
+                    self.assertEqual(reopened.committed(pinned), [before] if boundary < 5 else [before, record])
                     if boundary < 5:
                         with self.assertRaisesRegex(ValueError, 'ambiguous_checkpoint'):
                             reopened.load()

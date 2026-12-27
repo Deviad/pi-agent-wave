@@ -2,7 +2,7 @@ import { describe, expect, test } from "./test-api.mjs";
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -31,7 +31,7 @@ async function seedRuntimeConfig(agentDir: string): Promise<void> {
 		tiers: { tools: { models: ["fixture/local"], thinking: "off", session: false } },
 		roles: Object.fromEntries(["thinker", "implementer", "reviewer", "tester", "auditor", "searcher"].map((role) => [role, { tier: "tools" }])),
 	}, null, 2)}\n`);
-	await writeFile(join(agentDir, "models.json"), `${JSON.stringify({ providers: { fixture: { baseUrl: "http://127.0.0.1:1/v1" } } }, null, 2)}\n`);
+	await writeFile(join(agentDir, "models.json"), `${JSON.stringify({ providers: { fixture: { baseUrl: "http://127.0.0.1:1/v1", models: [{ id: "local", name: "Local", contextWindow: 128000, maxTokens: 8192 }] } } }, null, 2)}\n`);
 }
 
 async function seedNpmAgentDir(agentDir: string): Promise<void> {
@@ -71,7 +71,7 @@ async function createGitFixture(root: string) {
 	const url = `http://127.0.0.1:${port}/owner/repo.git`;
 	for (let attempt = 0; attempt < 50; attempt++) {
 		const probe = spawnSync("git", ["ls-remote", url], { encoding: "utf8" });
-		if (probe.status === 0) return { server, url, commit };
+		if (probe.status === 0) return { server, url, commit, source: await realpath(source) };
 		await new Promise((resolveWait) => setTimeout(resolveWait, 100));
 	}
 	server.kill();
@@ -92,7 +92,7 @@ async function findInstalledGitPackage(root: string): Promise<string> {
 	throw new Error(`installed Git package not found under ${root}`);
 }
 
-async function loadPackage(piRoot: string, packageRoot: string, agentDir: string, cwd: string, home: string) {
+async function loadPackage(piRoot: string, packageRoot: string, agentDir: string, cwd: string, home: string, repository: string) {
 	const pi = await import(`${pathToFileURL(join(piRoot, "dist", "index.js")).href}?agent=${encodeURIComponent(agentDir)}`);
 	const settingsManager = pi.SettingsManager.create(cwd, agentDir);
 	const loader = new pi.DefaultResourceLoader({
@@ -106,6 +106,11 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 	});
 	const previous = { ...process.env };
 	process.env.HOME = home;
+	process.env.DELEGATE_GRAPH_DB = join(home, 'graph.db');
+	process.env.PI_WAVE_VM_NETWORK = 'offline';
+	process.env.PI_WAVE_AUTOMATIC_BUILD = '0';
+	delete process.env.PI_WAVE_VM_GENERATION;
+	delete process.env.PI_WAVE_VM_GENERATIONS;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.PI_MODEL_ROUTING = join(agentDir, "model-routing.jsonc");
 	process.env.PI_MODEL_CATALOG = join(agentDir, "models.json");
@@ -159,6 +164,33 @@ async function loadPackage(piRoot: string, packageRoot: string, agentDir: string
 		expect(initialPayload.state.runId.length > 0).toBe(true);
 		const status = await tool.execute("status-rehearsal", { op: "status", runId: initialPayload.state.runId }, undefined, undefined, ctx);
 		expect(status.content[0].text).toContain(initialPayload.state.runId);
+		// Exercise the installed entry point without dispatching a worker. Read both decisions after rollback.
+		const build = async (flag?: string) => {
+			if (flag === undefined) delete process.env.PI_WAVE_AUTOMATIC_BUILD;
+			else process.env.PI_WAVE_AUTOMATIC_BUILD = flag;
+			const result = await tool.execute(`build-${flag}`, {
+				op: 'init', story: `${story}-${flag}`, graph: 'build', dispatchWorkspaceRoot: repository,
+				task: 'Set the default locale in settings.json to en-GB.',
+				modelPolicy: { kind: 'model', model: 'fixture/local', reason: 'installation rehearsal' },
+			}, undefined, undefined, ctx);
+			const id = JSON.parse(result.content[0].text).state?.runId;
+			assert.ok(typeof id === 'string' && id, result.content[0].text);
+			return id;
+		};
+		const automatic = await build();
+		const disabled = await build('0');
+		const { DatabaseSync } = await import('node:sqlite');
+		const db = new DatabaseSync(join(home, 'graph.db'), { readOnly: true });
+		try {
+			const decision = db.prepare('SELECT decision_json FROM automatic_runs WHERE run_id = ?');
+			const enabled = JSON.parse(String(decision.get(automatic)?.decision_json));
+			const ordinary = JSON.parse(String(decision.get(disabled)?.decision_json));
+			assert.equal(enabled.mode.effectiveMode, 'auto');
+			assert.equal(enabled.sealed.authority.units.length, 1);
+			assert.equal(ordinary.mode.effectiveMode, 'ordinary');
+			assert.equal(ordinary.mode.reason, 'rollout-disabled');
+			assert.equal(ordinary.sealed, undefined);
+		} finally { db.close(); }
 		return { loaded, runId: initialPayload.state.runId };
 	} finally {
 		if (runtimeBin) await rm(runtimeBin, { recursive: true, force: true });
@@ -224,7 +256,7 @@ describe("isolated package installation", () => {
 				expect(doctorResult.ok).toBe(true);
 
 				const piRoot = join(npmRoot, "node_modules", "@earendil-works", "pi-coding-agent");
-				await loadPackage(piRoot, packageRoot, agentDir, cell, home);
+				await loadPackage(piRoot, packageRoot, agentDir, cell, home, gitFixture.source);
 
 				const gitAgentDir = join(cell, "git-agent");
 				const gitHome = join(cell, "git-home");
@@ -243,7 +275,7 @@ describe("isolated package installation", () => {
 				expect(gitSettings.packages).toHaveLength(1);
 				expect(String(gitSettings.packages[0])).toContain(gitFixture.url);
 				const gitPackageRoot = await findInstalledGitPackage(join(gitAgentDir, "git"));
-				await loadPackage(piRoot, gitPackageRoot, gitAgentDir, cell, gitHome);
+				await loadPackage(piRoot, gitPackageRoot, gitAgentDir, cell, gitHome, gitFixture.source);
 
 				const localAgentDir = join(cell, "local-agent");
 				const localHome = join(cell, "local-home");
@@ -263,7 +295,7 @@ describe("isolated package installation", () => {
 				expect(initHelp.ok).toBe(true);
 				const doctorHelp = run(process.execPath, [join(ROOT, "scripts", "doctor.mjs"), "--help"], { cwd: cell, env: localEnv });
 				expect(doctorHelp).toContain("usage: pi-agent-wave-doctor");
-				await loadPackage(piRoot, ROOT, localAgentDir, cell, localHome);
+				await loadPackage(piRoot, ROOT, localAgentDir, cell, localHome, gitFixture.source);
 				run(piBinary, ["remove", ROOT, "--approve"], { cwd: cell, env: localEnv });
 				const removedSettings = JSON.parse(await readFile(join(localAgentDir, "settings.json"), "utf8"));
 				expect(removedSettings.packages).toEqual([]);

@@ -1933,6 +1933,46 @@ def adaptive_provider_cause(resource: dict[str, Any], error: Exception) -> str |
     return None
 
 
+def publish_adaptive_failure(resource: dict[str, Any], error: Exception, cause: str, path: Path) -> bool:
+    """Publish only a bound v2 provider stop. No incomplete tree or answer enters staging."""
+    from adaptive.chain_verifier import UnfinishedProviderCall
+    if not isinstance(error, UnfinishedProviderCall) or not error.automatic or resource.get('node') != 'implement':
+        return False
+    worker = resource.get('worker_observation')
+    if (not isinstance(worker, dict) or worker.get('schemaVersion') != 2 or worker.get('resultContract') != 'runtime-v1'
+            or worker.get('attemptKey') != resource['acpx_attempt_key']):
+        return False
+    directory = Path(resource['attempt_dir'])
+    if (resource.get('worker_result') != str(directory / 'worker-result.json')
+            or worker.get('outputDir') != str(directory / 'runtime-output')
+            or worker_stream_source(resource) != directory / 'runtime-output' / 'worker.stdout.ndjson'):
+        return False
+    output = worker.get('output')
+    if not isinstance(output, dict) or output.get('attemptKey') != worker['attemptKey']:
+        return False
+    outcome = output.get('outcome')
+    if not isinstance(outcome, dict) or outcome.get('kind') not in ('failed', 'exited'):
+        return False
+    code = outcome.get('exitCode')
+    if type(code) is not int or code < 0:
+        return False
+    # The process exit alone cannot distinguish provider refusal from a transport failure.
+    # Keep the broker's exact terminal reason for the ordinary graph retry classifier.
+    evidence = dict(schemaVersion=1, resultContract='runtime-v1', attemptKey=worker['attemptKey'],
+                    outcome=dict(kind='failed', exitCode=code, error=cause), candidate=None,
+                    observation=None, answer=None, stagedFiles=0, diagnostics=[])
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode='w') as stream:
+            json.dump(evidence, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(stream.name, path)
+    except OSError:
+        return False
+    resource['first_failure_reason'] = cause
+    return True
+
+
 def vm_failure_matches_attempt(resource: dict[str, Any]) -> bool:
     try:
         path = Path(resource['vm_request'])
@@ -2765,7 +2805,8 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
                 resource['vm_failure_secondary'] = code if code == 'journal.ambiguous-launch' else None
                 from vm_evidence import settlement_trace
                 resource['vm_settlement_trace'] = settlement_trace(error, code)
-                raise DelegateError(cause or f'VM settlement refused: {code}') from None
+                if 'vm_adaptive' not in resource or not cause or not publish_adaptive_failure(resource, error, cause, evidence_path):
+                    raise DelegateError(cause or f'VM settlement refused: {code}') from None
         if kind in ("coding", "operational"):
             if resource.get("read_only") is True:
                 raise DelegateError(f"{kind} settlement requires an owned-write attempt")

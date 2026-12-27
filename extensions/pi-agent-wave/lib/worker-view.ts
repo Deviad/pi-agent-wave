@@ -4,6 +4,9 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { SQLOutputValue } from 'node:sqlite';
+import { wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import { automaticView, type AutomaticFacts } from './adaptive/automatic-view.ts';
+import type { VmProgress } from './vm-progress.ts';
 import { readProcessTable, workerLiveness } from './liveness.ts';
 import { turnEndFor } from './turn-end.ts';
 import { rejectedBlocker, workerLifecycle } from './worker-lifecycle.ts';
@@ -18,6 +21,11 @@ export function viewerLabel(view: Viewer): string {
 
 export function terminalText(text: string): string {
 	return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+}
+
+export function viewerPlan(facts: AutomaticFacts | undefined, progress: VmProgress | undefined, width: number): string[] | undefined {
+	const line = automaticView(facts, progress);
+	return line ? wrapTextWithAnsi(line, Math.max(1, width)) : undefined;
 }
 
 export function viewerState(row: Record<string, SQLOutputValue>, diagnosis?: string) {

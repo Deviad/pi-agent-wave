@@ -68,7 +68,7 @@ class CheckpointStore:
         finally:
             os.close(root)
 
-    def _load(self, root):
+    def _load(self, root, pinned=None):
         files = set(os.listdir(root)) - {'head'}
         head = cursor = _read(root, 'head')
         items = []
@@ -82,10 +82,19 @@ class CheckpointStore:
                 raise ValueError('adaptive_digest_mismatch')
             items.append(item)
             cursor = item['previous']
-        if files:
+        if pinned is not None and pinned != head:
+            raise ValueError('adaptive_archive_head_mismatch')
+        if files and (pinned is None or any(name != 'pending' and not re.fullmatch('[a-f0-9]{64}', name)
+                                           for name in files)):
             raise ValueError('adaptive_ambiguous_checkpoint')
         items.reverse()
         return head, items
+
+    def committed(self, pinned):
+        """Only a fenced, externally pinned archive may ignore unpublished successors."""
+        with self._lock() as root:
+            _, items = self._load(root, pinned)
+            return [item['record'] for item in items]
 
     def load(self):
         with self._lock() as root:

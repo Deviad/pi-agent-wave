@@ -13,7 +13,13 @@ import { resolveAgentDir } from './lib/agent-paths.mjs';
 import { renderCapsule, sourceObservation, workflowOwnership, type SourceOutputs, type WorkflowFact } from './lib/workflow-capsule.ts';
 import { freezeWindows } from './lib/workflow-window.ts';
 import { acceptedPlans } from './lib/adaptive/step-plan-validator.ts';
-import { freezeAdaptiveBuild, type AdaptiveBuild } from './lib/adaptive/build-policy-resolver.ts';
+import type { AdaptiveBuild } from './lib/adaptive/build-policy-resolver.ts';
+import { environmentDigest, initializeAutomatic, proposalFor, validateAuthority } from './lib/adaptive/automatic-init.ts';
+import { acceptedPayload, automaticSchemaSql, bindOperation, compileRetained, frozenDecision, verifyOperation } from './lib/adaptive/automatic-graph.ts';
+import type { CompiledSlice, ProofUnit } from './lib/adaptive/automatic-contract.ts';
+import { automaticView, projectionScope, type AutomaticFacts } from './lib/adaptive/automatic-view.ts';
+import { captureReplayPin, requireReplacement, verifyUnlaunched } from './lib/adaptive/replay-grant.ts';
+import { preflightRepair, repairAssignment, selectRepairProofs } from './lib/adaptive/repair-plan.ts';
 import { freezeSkills } from './lib/workflow-skills.ts';
 import { claimSources } from './lib/collection-grant.ts';
 import { eligible, readWorkflow } from './lib/workflow-eligibility.ts';
@@ -72,7 +78,7 @@ export const DEFAULT_DB_PATH = join(DEFAULT_GRAPH_HOME, "delegate-graph.db");
  * and `migrate()` refuses a build whose migrations stop short of it, so forgetting to bump it is a
  * loud failure instead of a store that silently reports an older version.
  */
-export const CURRENT_SCHEMA_VERSION = 25;
+export const CURRENT_SCHEMA_VERSION = 26;
 
 type AdviceReason = "interrupted" | "mixed" | "provider" | "tools" | "empty" | "dropped";
 type AdviceEvent = "started" | "answered" | "unavailable" | "release";
@@ -418,6 +424,7 @@ function homeWorkspaceRoot(path: string, graph: GraphKind): string {
 export class FreshRunRequiredError extends Error {}
 
 const RECONCILIATION = Symbol("reconciliation");
+const VIEWING = Symbol("viewing");
 
 export class GraphStore {
 	readonly dbPath: string;
@@ -430,7 +437,12 @@ export class GraphStore {
 		return new GraphStore({ dbPath }, RECONCILIATION);
 	}
 
-	constructor(options: StoreOptions = {}, mode?: typeof RECONCILIATION) {
+	/** Read-only viewer projection: no migrations, no writes, no VM linking or rollback recovery. */
+	static openForViewing(dbPath: string): Pick<GraphStore, "automaticView" | "close"> {
+		return new GraphStore({ dbPath }, VIEWING);
+	}
+
+	constructor(options: StoreOptions = {}, mode?: typeof RECONCILIATION | typeof VIEWING) {
 		this.dbPath = options.dbPath ?? process.env.DELEGATE_GRAPH_DB ?? DEFAULT_DB_PATH;
 		this.now = options.now ?? (() => new Date());
 		this.random = options.random ?? Math.random;
@@ -440,6 +452,18 @@ export class GraphStore {
 			try {
 				this.db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
 				if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) throw new Error(`reconciliation requires schema v${CURRENT_SCHEMA_VERSION}`);
+			} catch (error) {
+				this.db.close();
+				throw error;
+			}
+			return;
+		}
+		if (mode === VIEWING) {
+			if (!statSync(this.dbPath).isFile()) throw new Error("viewing requires an existing graph database");
+			this.db = new Database(this.dbPath, { readonly: true });
+			try {
+				this.db.exec("PRAGMA busy_timeout=5000;");
+				if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) throw new Error(`viewing requires schema v${CURRENT_SCHEMA_VERSION}`);
 			} catch (error) {
 				this.db.close();
 				throw error;
@@ -609,6 +633,9 @@ export class GraphStore {
 		this.migrateToV23();
 		this.migrateToV24();
 		this.migrateToV25();
+		if (this.schemaVersion() < 26) this.transaction(() => {
+			if (this.schemaVersion() < 26) this.db.exec(automaticSchemaSql);
+		});
 		if (this.schemaVersion() !== CURRENT_SCHEMA_VERSION) {
 			throw new Error(`store migrated to schema v${this.schemaVersion()}, but this build expects v${CURRENT_SCHEMA_VERSION}`);
 		}
@@ -1509,6 +1536,19 @@ export class GraphStore {
 		if (review) assertCurrentReview(this.dbPath, this.getRun(runId).dispatch_workspace_root!, review, this.runInputs(runId));
 	}
 
+	previewBuild(story: string, task: string, policy: ResolvedPolicy, options: RunInitializationOptions) {
+		const {root,dispatchRoot} = this.validateRunInitialization(story, 'build', task, policy, undefined, options);
+		const {decision} = initializeAutomatic({dbPath:this.dbPath, root:root ? null : dispatchRoot, graph:'build', options,
+			story, task, inputs:parseRunInputs(options.inputs ?? []), policyDigest:policyDigest(policy),
+			windows:options.reviewPaths ? {} : freezeWindows(policy.routes.flatMap(route => route.chain)),
+			chain:policy.routes.find(route => route.role === 'implementer')?.chain ?? []}, false);
+		const {mode,sealed} = decision;
+		const display = automaticView({mode:mode.effectiveMode, reason:mode.reason, storyId:sealed?.authority.units[0]?.storyId,
+			steps:[], pending:sealed?.pending.length ?? 0, recovery:mode.recovery ? 'allowed' : 'off'});
+		return {status:'ready',display,mode,preparationId:sealed?.id,
+			obligations:sealed?.criteria.map(({id,storyId,start,end,kind}) => ({id,storyId,start,end,kind}))};
+	}
+
 	initRun(
 		story: string,
 		graph: GraphKind,
@@ -1518,20 +1558,19 @@ export class GraphStore {
 		options: RunInitializationOptions = {},
 	): RunState {
 		const { root, dispatchRoot, commands, supervisorSessionId } = this.validateRunInitialization(story, graph, task, policy, operationalCommands, options);
-		const inputs = parseRunInputs(options.inputs ?? []);
+		const declared = parseRunInputs(options.inputs ?? []);
 		const runId = `run_${randomUUID()}`;
 		const original = graphDefinition(graph);
-		if (options.sourceGrant !== undefined && (graph === 'build' || options.reviewPaths || inputs.some(i => i.name === 'service-wave-collection') ||
+		if (options.sourceGrant !== undefined && (graph === 'build' || options.reviewPaths || declared.some(i => i.name === 'service-wave-collection') ||
 			(process.env.PI_WAVE_VM_NETWORK ?? 'offline') !== 'offline')) {
 			throw new Error('[source_denied] Use an offline research or operations run without a conflicting snapshot input.');
 		}
 		const resources = eligible(graph, Boolean(options.reviewPaths)) ? {
 			version: 1, windows: freezeWindows(policy.routes.flatMap(route => route.chain)), skills: freezeSkills(resolveAgentDir()),
 		} : undefined;
-		const adaptiveBuild = freezeAdaptiveBuild(options.adaptiveBuild,
-			graph === 'build' && !options.reviewPaths && !root && !!dispatchRoot && existsSync(join(dispatchRoot, '.git')) &&
-			options.workspaceModel !== 'branch' && (process.env.PI_WAVE_VM_NETWORK ?? 'offline') === 'offline',
-			policy.routes.find(route => route.role === 'implementer')?.chain ?? [], resources?.windows ?? {});
+		const {decision, adaptiveBuild, inputs} = initializeAutomatic({dbPath:this.dbPath, root:root ? null : dispatchRoot,
+			graph, options, task, story, inputs:declared, policyDigest:policyDigest(policy), windows:resources?.windows ?? {},
+			chain:policy.routes.find(route => route.role === 'implementer')?.chain ?? []}, true);
 		if (adaptiveBuild && !inputs.length) throw new Error('[adaptive_build] Freeze named check fixtures at initialization');
 		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
 		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
@@ -1583,7 +1622,15 @@ export class GraphStore {
 				sourceGrant: claimSources(resolveAgentDir(), options.sourceGrant, runId, { story, graph, task }),
 			};
 			const workflow = resources ? { autonomousWorkflow: { ...resources, ...source } } : {};
-			const frozen = { ...definition, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			if (decision.sealed) {
+				if (workspace.buildTree?.revision !== decision.sealed.revision || decision.sealed.environmentDigest !== environmentDigest(generation?.pin)) {
+					throw new Error('[adaptive_build] source or VM environment changed; prepare again');
+				}
+				validateAuthority(decision.sealed);
+			}
+			const marker = decision.sealed ? {automaticDigest:runtimeDigest(decision)} : {};
+			const frozen = { ...definition, ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
 				graph,
@@ -1608,6 +1655,60 @@ export class GraphStore {
 		});
 	}
 
+	automaticView(runId: string, operationId?: string): AutomaticFacts | undefined {
+		const decision = frozenDecision(this.db,runId);
+		// Research and operations have no implementation plan. Keep their viewer layout intact.
+		if (!decision || decision.mode.reason === 'not-build') return;
+		const {mode,sealed} = decision;
+		const operation = operationId && sealed ? this.getOperation(operationId) : undefined;
+		if (operation && operation.run_id !== runId) throw new Error('Foreign operation');
+		const plan = operation?.node === 'implement' && operation.slice_id ? this.adaptivePlan(runId, operation.slice_id) : undefined;
+		let repair: ProofUnit | undefined;
+		if (plan && sealed && operation && (operation.fix_iteration > 0 || operation.round > 1)) {
+			verifyOperation(this.db, operation, plan);
+			const findings = this.repairFindings(operation, plan.slice);
+			repair = selectRepairProofs({ ...plan, authority: sealed.authority, findings }).target;
+		}
+		const scope = plan && sealed ? projectionScope(plan.slice, sealed.authority.units, repair) : undefined;
+		const storyId = scope ? scope.stepStories[scope.steps[0]!] : sealed?.authority.units[0]?.storyId;
+		const replay = plan && operation && mode.recovery && this.priorAutomaticAttempt(operation.id);
+		return {mode:mode.effectiveMode, reason:mode.reason, storyId, ...(scope ?? {steps:[]}),
+			pending:sealed?.pending.length ?? 0, recovery:repair ? 'repair' : replay ? 'reverify' : mode.recovery ? 'allowed' : 'off'};
+	}
+
+	automaticProposal(runId: string) {
+		const sealed = frozenDecision(this.db,runId)?.sealed;
+		return sealed && proposalFor(sealed);
+	}
+
+	previewAutomaticPlan(attemptKey: string) {
+		const attempt = this.runtimeAttempt(attemptKey);
+		if (this.getOperation(attempt.operationId).node !== 'thinker_plan') return;
+		const decision = frozenDecision(this.db,attempt.runId);
+		if (!decision?.sealed) return;
+		const policy = this.adaptiveBuild(attempt.runId);
+		if (!policy) throw new Error('[adaptive_plan] policy missing');
+		return compileRetained(this.dbPath, attempt, decision, policy);
+	}
+
+	priorAutomaticAttempt(operationId: string) {
+		const prior = this.db.query<{attempt_key:string},[string]>(`SELECT attempt_key FROM runtime_attempts
+			WHERE operation_id=? AND superseded_at IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(operationId);
+		return prior && this.runtimeAttempt(prior.attempt_key);
+	}
+
+	automaticOperation(operation: OperationRow) {
+		const sealed = frozenDecision(this.db,operation.run_id)?.sealed;
+		if (!sealed) return;
+		validateAuthority(sealed);
+		if (sealed.environmentDigest !== environmentDigest(this.vmGeneration(operation.run_id)?.pin)) throw new Error('[adaptive_plan] VM environment changed');
+		const plan = this.adaptivePlan(operation.run_id,operation.slice_id ?? '');
+		if (!plan) throw new Error('[adaptive_plan] missing operation plan');
+		const digest = verifyOperation(this.db,operation,plan);
+		const repair = operation.fix_iteration > 0 || operation.round > 1;
+		return {sealed, plan, digest, findings: repair ? this.repairFindings(operation, plan.slice) : undefined};
+	}
+
 	adaptivePlan(runId: string, sliceId: string) {
 		const policy = this.adaptiveBuild(runId);
 		if (!policy) return undefined;
@@ -1620,12 +1721,28 @@ export class GraphStore {
 		if (!plan) throw new Error('[adaptive_plan] unknown slice');
 		return plan;
 	}
+	/** Later review rounds must not replace the report bound to an earlier assignment. */
+	private repairFindings(operation: OperationRow, slice: CompiledSlice): string {
+		const rows = this.db.query<{ payload_json: string | null }, [string]>(`SELECT d.payload_json FROM runtime_decisions d
+			JOIN runtime_attempts a ON a.attempt_key=d.attempt_key AND d.candidate_id=a.candidate_id
+			WHERE a.run_id=? AND d.decision='accepted' AND d.verdict IN ('FAIL','NOT_OK')
+			ORDER BY d.rowid DESC`).all(operation.run_id);
+		for (const row of rows) {
+			const feedback: unknown = row.payload_json && JSON.parse(row.payload_json).feedback;
+			if (typeof feedback === 'string' && feedback.trim() && operation.task === repairAssignment(slice, feedback)) return feedback;
+		}
+		throw new Error('[adaptive_plan] missing retained findings for this assignment');
+	}
 
 	adaptiveForDispatch(runId: string, operation: {round: number; fix_iteration: number}): AdaptiveBuild | undefined {
 		const policy = this.adaptiveBuild(runId);
 		if (policy && (process.env.PI_WAVE_VM_NETWORK ?? 'offline') !== 'offline') throw new Error('[adaptive_build] Offline dispatch required');
 		if (policy && policy.offlineProjection !== true) throw new Error('[adaptive_build] Earlier experimental run; fresh opt-in required');
-		if (operation.round !== 1 || operation.fix_iteration !== 0) return undefined;
+		const sealed = frozenDecision(this.db,runId)?.sealed;
+		if (sealed) {
+			if (!policy) throw new Error('[adaptive_build] missing frozen policy');
+			validateAuthority(sealed);
+		} else if (operation.round !== 1 || operation.fix_iteration !== 0) return undefined;
 		return policy;
 	}
 
@@ -2455,7 +2572,10 @@ export class GraphStore {
 				this.db.query("UPDATE operations SET status='failed' WHERE id=? AND status='running'").run(current.operationId);
 			}
 			if (current.agentId) this.db.query("UPDATE agents SET status=?,last_activity_at=? WHERE id=?").run(outcome.kind === "exited" ? "completed" : outcome.kind === "cancelled" ? "cancelled" : "failed", this.iso(), current.agentId);
-			this.event({ runId: current.runId, operationId: current.operationId, type: "runtime_attempt_settled", payload: { attemptKey: input.attemptKey, processState: outcome.kind, candidateId } });
+			// Capture once, before collection discards the attempt directory. A missing pin blocks replay, not settlement.
+			const replayPin = !candidate && (outcome.kind === 'failed' || outcome.kind === 'interrupted')
+				? captureReplayPin(this, input.attemptKey) : undefined;
+			this.event({ runId: current.runId, operationId: current.operationId, type: "runtime_attempt_settled", payload: { attemptKey: input.attemptKey, processState: outcome.kind, candidateId, ...(replayPin ? {replayPin} : {}) } });
 			return this.runtimeAttempt(input.attemptKey);
 		});
 	}
@@ -2725,6 +2845,11 @@ export class GraphStore {
 				if (lines.filter(line => line.startsWith("REVISION:")).length !== 1 || !lines.includes(`REVISION: ${review.revision}`) || lines.filter(line => line.startsWith("VERDICT:")).length !== 1 || lines.at(-1) !== `VERDICT: ${verdict}`) throw new Error("missing or conflicting revision or verdict evidence");
 			}
 			const result = () => ({ attempt: this.runtimeAttempt(input.attemptKey), state: this.getState(attempt.runId), operation: this.getOperation(attempt.operationId) });
+			let payload = input.payload;
+			if (decision === 'accepted' && this.getOperation(attempt.operationId).node === 'thinker_plan') {
+				const automatic = frozenDecision(this.db,attempt.runId);
+				if (automatic?.sealed) payload = acceptedPayload(automatic,this.previewAutomaticPlan(input.attemptKey)!,payload);
+			}
 			if (attempt.decision) {
 				if (attempt.decision.decision !== decision || attempt.decision.reason !== reason || attempt.decision.verdict !== verdict) throw new Error("conflicting runtime decision");
 				return result();
@@ -2763,9 +2888,16 @@ export class GraphStore {
 					integrationId = status.id;
 				}
 			}
+			if (decision === 'accepted' && (verdict === 'FAIL' || verdict === 'NOT_OK') && frozenDecision(this.db,run.id)?.sealed) {
+				const answer = attempt.candidate.answer;
+				if (!answer) throw new Error('[adaptive_plan] repair needs retained findings');
+				const feedback = new RuntimeContentStore(this.dbPath).read(answer,128 * 1024).toString('utf8');
+				if (feedback.trimEnd().split('\n').at(-1)?.trim() !== `VERDICT: ${verdict}`) throw new Error('[adaptive_plan] conflicting findings');
+				payload = {...payload,feedback};
+			}
 			const now = this.iso();
 			this.db.query("INSERT INTO runtime_decisions(attempt_key,candidate_id,decision,verdict,reason,integration_id,payload_json,decided_at) VALUES (?,?,?,?,?,?,?,?)")
-				.run(input.attemptKey, attempt.candidateId, decision, verdict, reason, integrationId, input.payload ? canonical(input.payload) : null, now);
+				.run(input.attemptKey, attempt.candidateId, decision, verdict, reason, integrationId, payload ? canonical(payload) : null, now);
 			this.event({ runId: run.id, operationId: operation.id, agentId: attempt.agentId ?? undefined, type: "runtime_candidate_decided", node: operation.node, payload: { attemptKey: input.attemptKey, candidateId: attempt.candidateId, decision, verdict, reason, integrationId, revision: review?.revision } });
 			if (decision === "rejected") {
 				this.db.query("UPDATE operations SET status='failed',classifier_reason='candidate-rejected',last_error=?,finished_at=? WHERE id=?").run(reason, now, operation.id);
@@ -2774,7 +2906,7 @@ export class GraphStore {
 				this.event({ runId: run.id, type: "operation_failed", node: operation.node, operationId: operation.id, agentId: attempt.agentId ?? undefined, fromAgent: roleForNode(operation.node), toAgent: "user", replyTo: "user", payload: { classification: "candidate-rejected", error: reason } });
 				return result();
 			}
-			this.completeOperation(state, operation, { verdict: verdict ?? undefined, payload: input.payload, agentName: undefined, settlingWhileParked: false });
+			this.completeOperation(state, operation, { verdict: verdict ?? undefined, payload, agentName: undefined, settlingWhileParked: false });
 			if (review) this.checkReview(run.id);
 			if (input.dispatchSession) {
 				if (run.supervisor_session_id !== input.dispatchSession) throw new Error("successor dispatch requires the owning session");
@@ -2859,6 +2991,16 @@ export class GraphStore {
 	 * retry from awaiting_user. Neither path decides a candidate or advances the graph.
 	 */
 	retryRuntimeAttempt(input: RuntimeRetryInput, automatic?: { session: string; attemptKey: string }): RuntimeRetryResult {
+		return this.replaceAttempt(input, automatic);
+	}
+
+	/** Only the supervisor handling an exited launcher can supply its private preflight directory. */
+	retryPreflight(input: RuntimeRetryInput, directory: string): RuntimeRetryResult {
+		verifyUnlaunched(this.dbPath, directory, input.runId, input.operationId);
+		return this.replaceAttempt(input, undefined, directory);
+	}
+
+	private replaceAttempt(input: RuntimeRetryInput, automatic?: { session: string; attemptKey: string }, preflight?: string): RuntimeRetryResult {
 		return this.transaction(() => {
 			const run = this.getRun(input.runId);
 			const operation = this.getOperation(input.operationId);
@@ -2877,6 +3019,8 @@ export class GraphStore {
 					!info.claimed || info.services.length || !claim || JSON.parse(claim.payload_json).allowReplacement !== true) throw new Error("automatic replacement not authorized");
 			}
 			const result = (retry: RuntimeRetryResult["retry"], classification: string | null, exhausted: boolean): RuntimeRetryResult => {
+				// Check the proposed edge before commit. Refusal rolls back the counter, supersession and event together.
+				if (retry && operation.node === 'implement') requireReplacement(this, this.getOperation(operation.id));
 				if (automatic && retry) this.event({ runId: run.id, operationId: operation.id, type: "replacement_authorized", payload: { ...automatic, modelAttempt: retry.modelAttempt, transientAttempt: retry.attempt } });
 				return { state: this.getState(run.id), operation: this.getOperation(operation.id), previousAttempt: previous ? this.runtimeAttempt(previous.attemptKey) : null, classification, retry, exhausted };
 			};
@@ -2943,10 +3087,15 @@ export class GraphStore {
 			}
 
 			const classification = classifyFailure(error);
+			const preflightClaim = preflight && this.launchEvent(operation.id, 'dispatch_claimed');
+			if (preflight && (!preflightClaim || previous || !this.dispatchInfo(operation).claimed || classification.reason !== 'worker-credential-preflight')) {
+				throw new Error('[adaptive_replay] no matching preflight claim');
+			}
 			if (automatic && (!this.canRetryFailedAttempt(run.id, operation, error) ||
 				!(previous?.outcome?.kind === "exited" || (previous?.outcome?.kind === "failed" && automaticTransportFailure(error))))) throw new Error("failure not eligible for automatic replacement");
 			const policyFields = (modelAttempt: number, transientAttempt: number, retryReason: string, fallbackReason: string | null) =>
-				this.policyEventContext(run.id, operation.node, modelAttempt, transientAttempt, retryReason, fallbackReason);
+				({ ...this.policyEventContext(run.id, operation.node, modelAttempt, transientAttempt, retryReason, fallbackReason),
+					...(preflightClaim ? {preflightClaim: preflightClaim.id} : {}) });
 			// A failed `sessions ensure` happens before any model is called, so when it repeats identically neither the
 			// same-model budget nor the frozen chain can change the result: the operator gets it, with the evidence.
 			// classifier_reason and last_error describe the previous automatic retry; an operator retry clears both.
@@ -3105,9 +3254,23 @@ export class GraphStore {
 				slices = this.previousSlices(state.runId, state.round);
 			}
 			const feedback = typeof payload?.feedback === "string" ? payload.feedback : undefined;
+			const automatic = nextNode === 'implement' && frozenDecision(this.db,state.runId)?.sealed;
 			for (const slice of slices) {
-				const task = feedback ? `${slice.task}\n\nRequired feedback:\n${feedback}` : slice.task;
-				this.insertOperation(state.runId, nextNode, task, round, fixIteration, slice.id, slice.ownedPaths);
+				const compiled = automatic ? this.adaptivePlan(state.runId,slice.id) : undefined;
+				// An adaptive repair carries a bounded assignment bound to the @wave/report-repair page, not the findings inline.
+				const task = feedback
+					? compiled ? repairAssignment(compiled.slice, feedback) : `${slice.task}\n\nRequired feedback:\n${feedback}`
+					: slice.task;
+				if (automatic && compiled && feedback) {
+					const policy = this.adaptiveBuild(state.runId);
+					if (!policy) throw new Error('[adaptive_plan] policy missing');
+					preflightRepair({slice: compiled.slice, manifest: compiled.manifest, authority: automatic.authority,
+						policy, inputs: this.runInputs(state.runId), assignment: task, findings: feedback});
+				}
+				const id = this.insertOperation(state.runId, nextNode, task, round, fixIteration, slice.id, slice.ownedPaths);
+				if (automatic) {
+					bindOperation(this.db,this.getOperation(id),compiled);
+				}
 			}
 			return;
 		}

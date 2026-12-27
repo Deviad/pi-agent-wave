@@ -265,12 +265,17 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
     role = f"{spec['workflow']['graph']}/{policy['node']}"
     if role not in ROLE_ACTIONS:
         raise ValueError('unsupported workflow role')
-    text = [f'{role}: {ROLE_ACTIONS[role]}', TASK,
+    automatic = role == 'build/thinker_plan' and policy.get('adaptive') == {'version': 2}
+    action = 'Assign goals to the supplied proof units. The compiler chooses workers and steps.' if automatic else ROLE_ACTIONS[role]
+    text = [f'{role}: {action}', TASK,
             'Respect owned paths and readOnly. Report evidence and limitations. Blocked: name the prerequisite, evidence, remaining work and smallest needed decision. Never claim an unavailable check passed.']
     if 'buildInput' in spec:
         text.append('buildInput identifies the input tree: Git base revision, snapshot hash, and applied overlay paths only (not committed changes). Compare snapshot hashes, not just base revisions. Checks use disposable copies; writable proposals are not the input tree.')
     if not policy['readOnly']:
         text.extend([SYSTEM, 'Example: submit_changes(answer="<evidence and risks>", program="<complete Python source>").'])
+    elif automatic:
+        text.append('submit_plan: preserve sourceDigest and every ordered unit with its id, paths, after and checks. '
+                    'Describe the work in goal. No new paths, checks, commands or slices.')
     elif 'adaptive' in policy:
         text.append('submit_plan: each slice needs id, name, task, ownedPaths and serial steps. '
                     'Use lowercase slug IDs. Each step needs id, goal, after (earlier siblings), paths, '
@@ -302,6 +307,19 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, gua
     finally:
         facts.finish('interrupted')
         facts.publish(final=True)
+
+
+def _preview_repair(spec, source, slices, control):
+    # Price the complete report in the next request, without spending reads or
+    # injecting the report into an actual request before the model asks for it.
+    key = '@wave/report-repair'
+    page = source.get(key)
+    if (not spec['workflow'].get('pagesDigest') or not page or len(page) > (8 - control.reads) * 8192
+            or control.calls + 2 > control.plan['maxProviderCalls']):
+        raise ValueError('adaptive_insufficient_repair_capacity: report, reads or calls')
+    seen = set()
+    for offset in range(0, len(page), 8192):
+        append_slice(dict(read=key, offset=offset), source, slices, seen)
 
 
 def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False, guard=None, workspace=None, linked=False):
@@ -358,6 +376,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         source.update(pages)
     indexed = bool(digest) or len(json.dumps(source)) > 48000
     slices = []
+    if preview and 'repair' in spec['adaptive'].get('automatic', {}):
+        _preview_repair(spec, source, slices, control)
     if indexed:
         payload.update(inventory={name: len(text) for name, text in source.items()}, slices=slices)
     else:
@@ -493,6 +513,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         except (ProposalDeadline, subprocess.TimeoutExpired):
             raise ProviderFailure('VM proposal deadline exceeded') from None
         except Rejection as error:
+            if preview:
+                raise ValueError('adaptive_context_catalog_unavailable') from error
             reason = error.reason
             call = None if isinstance(error, CatalogFailure) else calls
             facts.observe(reason, error, catalog=call is None)
@@ -663,6 +685,20 @@ def execute(path, spec, prompt, *, guard=None):
         return session(path, spec, prompt, Path(tmp), guard=guard)
 
 
+def preflight_repair(path, spec, prompt):
+    """Use the same request builder as the broker, before the worker is launched."""
+    from adaptive.control import Control
+    control = Control(path, spec['adaptive'], None, None)
+    control.step, = control.plan['steps']
+    current = dict(spec, owned=control.step['paths'])
+    try:
+        fits = _proposal(current, prompt, None, None, path, None, control, preview=True)
+    except ProviderFailure as error:
+        raise ValueError('adaptive_repair_preflight_failed') from error
+    if not fits:
+        raise ValueError('adaptive_insufficient_repair_capacity: combined provider context; request narrower findings')
+
+
 def adaptive_session(path, spec, prompt, run):
     from adaptive.adaptive_session import AdaptiveSession, LocalStop
     from adaptive.control import Control
@@ -724,7 +760,8 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
     def boot_request(request):
         if 'adaptive' in spec:
             envelope = spec['adaptive']
-            request = dict(request, work_deadline=envelope['deadline'] - envelope['plan']['reserveMs'] * 1_000_000)
+            elapsed = envelope.get('automatic', {}).get('replay', {}).get('elapsedMs', 0)
+            request = dict(request, work_deadline=envelope['deadline'] - (envelope['plan']['reserveMs'] + elapsed) * 1_000_000)
         phase = 'check' if request['kind'] == 'check' else 'guest'
         if 'generation' in spec:
             from vm.prepared import allocate

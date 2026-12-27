@@ -61,6 +61,14 @@ export function toolsFor(policy) {
 		const fields = { id: text, name: text, task: text };
 		if (policy.node === 'thinker_plan') fields.ownedPaths = Type.Array(text, { minItems: 1 });
 		const adaptive = policy.node === 'thinker_plan' && policy.adaptive;
+		if (adaptive?.version === 2) {
+			const ids = Type.Array(text, { minItems: 1 });
+			tools.push(tool('submit_plan', 'Assign goals to the sealed proof units in order. Never propose executable checks.', {
+				sourceDigest: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+				units: Type.Array(object({ id: text, goal: text, paths: ids, after: Type.Array(text), checks: ids }), { minItems: 1 }),
+			}));
+			return tools;
+		}
 		if (adaptive) {
 			let depth = adaptive.maxDepth;
 			for (const task of Object.values(adaptive.byTask ?? {})) depth = Math.max(depth, task.maxDepth);
@@ -106,8 +114,9 @@ export function normalize(tools, call) {
 		case 'read_files': return args.version === 2 ? { readFiles: args } : args.reads;
 		case 'run_check': return args.version === 2 ? { runCheck: args } : args;
 		case 'call_service': case 'submit_changes': return args;
-		case 'submit_plan':
-			if (new Set(args.slices.map(s => s.id)).size !== args.slices.length) throw new InvalidProposal();
+		case 'submit_plan': {
+			const assignments = args.units ?? args.slices;
+			if (new Set(assignments.map(item => item.id)).size !== assignments.length) throw new InvalidProposal();
 			if (planLimits.has(selected)) {
 				try {
 					const { validateTree } = load('../lib/adaptive/step-plan-validator.ts');
@@ -116,6 +125,7 @@ export function normalize(tools, call) {
 				} catch { throw new InvalidProposal(); }
 			}
 			return { answer: JSON.stringify(args), program: '' };
+		}
 		case 'submit_review':
 			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal();
 			return { answer: `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`, program: '' };

@@ -34,11 +34,17 @@ class Control:
         if time.monotonic_ns() >= self.deadline - self.plan['reserveMs'] * 1_000_000:
             raise ValueError('adaptive_parent_time')
 
-    def admit(self, pending):
+    def inherit(self, debit):
+        spent = debit['spent']
+        self.calls, self.reads, self.corrections = spent['calls'], spent['reads'], spent['corrections']
+        self.deadline -= debit['elapsedMs'] * 1_000_000
+        self.guard()
+
+    def admit(self, pending, *, extra=0):
         self.guard()
         available = self.deadline - time.monotonic_ns() - self.plan['reserveMs'] * 1_000_000
         return (len(pending) + self.calls <= self.plan['maxProviderCalls'] and
-                available >= len(pending) * self.plan['stepWallMs'] * 1_000_000)
+                available >= (len(pending) + extra) * self.plan['stepWallMs'] * 1_000_000)
 
     def begin(self, step, ordinal):
         self.guard()

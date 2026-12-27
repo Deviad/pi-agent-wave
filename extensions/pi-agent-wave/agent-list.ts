@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey, parseKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { automaticView } from './lib/adaptive/automatic-view.ts';
 import { draftLines } from './lib/vm-draft.ts';
 import { projectWorkerProgress, progressFactsFor } from './lib/worker-progress-projection.ts';
 import { LIVE_VIEW_PENDING, liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
@@ -39,6 +40,7 @@ export interface AgentListRow {
 	readonly activity: string;
 	readonly compact?: string;
 	readonly progressLabel?: string;
+	readonly automatic?: string;
 	readonly running: boolean;
 	readonly visible: boolean;
 	readonly refresh: boolean;
@@ -58,6 +60,7 @@ export interface AgentDetail {
 	readonly lifecycleDetail: string;
 	readonly acceptance: string;
 	readonly task: string;
+	readonly automatic?: string;
 	/** Rendered recent lines of the retained worker stream; empty when no stream exists or nothing renderable arrived. */
 	readonly liveOutput: readonly string[];
 	readonly liveOutputNote: string | null;
@@ -209,6 +212,7 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry, snapshot
 	const view = lifecycle.timer && agent?.transport === 'headless' && agent.run_directory
 		? projectWorkerProgress(progressFactsFor(agent, attempt, independentReview, { supervisorSessionId: store.getRun(entry.runId).supervisor_session_id }), now) : undefined;
 	const milestone = view?.progress ?? null;
+	const automatic = automaticView(store.automaticView?.(entry.runId, entry.operationId), view?.progress);
 	const width = Math.max(1, (process.stdout.columns || 80) - 2);
 	const draft = milestone && agent?.run_directory ? draftLines(agent.run_directory, agent.name, entry.attemptKey, milestone, width) : [];
 	const liveOutput = draft.length ? [milestone?.phase === 'failed' ? draft[0] : `LIVE · ${draft[0]}`, ...draft.slice(1).slice(-LIVE_OUTPUT_LINES)] : live.lines;
@@ -239,7 +243,8 @@ export function attemptDetail(store: GraphStore, entry: AgentListEntry, snapshot
 		processState: lifecycle.label,
 		lifecycleDetail: lifecycle.detail,
 		acceptance: attempt.acceptance,
-		task: truncate(operation.task, TASK_LIMIT),
+		task: automatic ? '' : truncate(operation.task, TASK_LIMIT),
+		...(automatic ? { automatic } : {}),
 		liveOutput,
 		liveOutputNote,
 		...(draft.length ? { transcriptWidth: width } : {}),
@@ -258,18 +263,22 @@ export function listRows(store: GraphStore): AgentListRow[] {
 			const agent = attempt.agentId ? store.agents(entry.runId).find((row) => row.id === attempt.agentId) : undefined;
 			const lifecycle = snapshot(attempt);
 			let activity = lifecycle.detail;
+			const facts = store.automaticView?.(entry.runId, entry.operationId);
 			let progressLabel: string | undefined;
+			let sample;
 			if (lifecycle.timer) {
 				const live = liveViewForAgent(agent, entry.attemptKey, 1);
 				let independentReview = false;
 				try { independentReview = store.review(entry.runId) !== undefined; } catch { /* review identity unreadable */ }
 				const view = agent?.transport === 'headless' && agent.run_directory
 					? projectWorkerProgress(progressFactsFor(agent, attempt, independentReview, { supervisorSessionId: store.getRun(entry.runId).supervisor_session_id }), now) : undefined;
+				sample = view?.progress;
 				progressLabel = view?.compact;
-				const progress = view?.summary ?? live.lines.at(-1) ?? live.note ?? "(no output yet)";
+				const progress = view?.summary ?? (facts ? 'no progress reported' : live.lines.at(-1) ?? live.note ?? "(no output yet)");
 				activity = `${activity} | ${progress}`;
 			}
 			return {
+				automatic: automaticView(facts, sample),
 				number: entry.number, agentName: agent?.name ?? entry.operationId, node: store.getOperation(entry.operationId).node,
 				state: lifecycle.label, model: shortModel(agent?.selected_model ?? null), activity, compact: lifecycle.compact, progressLabel,
 				running: lifecycle.timer, visible: lifecycle.visible, refresh: lifecycle.refresh,
@@ -315,7 +324,8 @@ export function renderAgentList(rows: readonly AgentListRow[], pending: string, 
 		const identity = `${row.agentName} | ${row.node} | ${row.state} | ${row.model}`;
 		const priority = row.compact ?? row.progressLabel;
 		const text = `${prefix}${priority ? `${priority} | ` : ''}${identity} | ${row.activity}`;
-		lines.push(priority ? truncateToWidth(text, width) : text);
+		lines.push(priority || row.automatic ? truncateToWidth(text, width) : text);
+		if (row.automatic) lines.push(...wrapTextWithAnsi(row.automatic, width));
 	}
 	if (!showSettled) { const summary = renderSettledSummary(rows); if (summary) lines.push(`${mark({ kind: "summary" })}${summary}`); }
 	if (pending) lines.push(`selecting: ${pending}_ (Enter opens, Esc clears)`);
@@ -330,7 +340,7 @@ export function renderAgentDetail(detail: AgentDetail, confirmation: CancelConfi
 		`node ${detail.node} | role ${detail.role} | transport ${detail.transport} | model ${detail.model}`,
 		`process ${detail.processState} | acceptance ${detail.acceptance}`,
 		...(detail.lifecycleDetail.includes('\n') ? wrapTextWithAnsi(detail.lifecycleDetail, width) : [detail.lifecycleDetail]),
-		`task: ${detail.task}`,
+		...(detail.automatic ? wrapTextWithAnsi(detail.automatic, width) : [`task: ${detail.task}`]),
 		"live output:",
 	];
 	const append = (line: string) => {

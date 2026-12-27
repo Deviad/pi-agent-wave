@@ -40,7 +40,13 @@ Bind v2 inspection to the current assignment before launch and before each tool 
 
 As specified in `tasks/prd-agent-capability-platform.md` US-001–002, explicit `modelReadable: true` on named UTF-8 inputs opts new ordinary offline attempts into local v2 inspection. Workers can page approved inputs without spending guest checks and inspect retained output without rerunning checks. Unmarked files stay runtime-only. No web, workspace mutation, service or approval authority is added. Legacy attempts retain their limits.
 
-### Adaptive build steps (explicit opt-in; default off)
+### Automatic task decomposition (v2, staged activation)
+
+For `tasks/prd-automatic-adaptive-task-decomposition.md`, supersede opt-in, initial-implementation-only and no cross-attempt reuse **only for v2**. After offline qualification, a new compatible offline projection build defaults to automatic preparation. Operators can opt out or require it. Unsupported contexts get ordinary execution with a reason unless required. Missing proof, permission, scope or capacity blocks; it never grants an ordinary fallback. Keep the rollout switch closed until the matrix and package rehearsal pass. Rollback affects new preparations only. Historical runs and explicit v1 retain their contracts.
+
+Use Markdown or prose unchanged. Account for each selected obligation by source location and approved proof, or report pending human evidence. Show the compiled plan before a supervisor accepts it. Simple work stays one step. Preserve dependent edits together, existing controller limits, graph joins, review, test, audit and publication. Only an operator may approve novel checks. Only authorized replacements with explicit replay permission may reconstruct verified private edits and must recheck them in clean offline guests. Repairs start on their own authorized base. Display decisions, progress and remaining work without granting authority, increasing spend or treating telemetry as proof. Offline results do not authorize a live pilot.
+
+### Adaptive build steps v1 (explicit opt-in; default off)
 
 New offline projection repository builds may opt in at initialization to sequential, independently checked steps inside writable `implement` slices only. No change to historical runs, other workers, independent fan-out or review/test/audit. A live stream is not recoverable progress. Default thresholds are 70% warning, 85% checkpoint request, 95% immediate handoff and 100% hard stop. Only an approved smaller partition of unfinished criteria can activate, within the original time, ownership, model and resource limits. Private verified checkpoints survive stalls until evidence pruning; they grant no authority and cannot be published. Only complete work with a valid final answer can enter ordinary candidate settlement. Apply only to initial implementations. Repairs use ordinary dispatch. Global activation is not approved.
 

@@ -30,7 +30,7 @@ function fixture() {
 function settledAttempt(dbPath: string, repo: string) {
 	const store = new GraphStore({ dbPath });
 	try {
-		const runId = store.initRun('immutability', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo }).runId;
+		const runId = store.initRun('immutability', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, adaptiveBuild: { version: 2, mode: 'off' } }).runId;
 		const op = store.next(runId).operations[0]!;
 		const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: BUILD_GRAPH.nodes.find(n => n.name === op.node)!.role, modelAttempt: 0, transientAttempt: 0, selectedModel: MODEL, agent: 'codex' });
 		store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest });

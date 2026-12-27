@@ -67,7 +67,7 @@ function gitWorkspace(prefix: string): string {
 
 /** Accepts a one-slice plan whose declared ownership is exactly `ownedPaths`, leaving one pending `implement`. */
 async function implementOperation(tool: Record<string, any>, ownedPaths: string[], workspace: string): Promise<{ runId: string; operationId: string }> {
-	const init = parsed(await tool.execute("init", { op: "init", story: "owned-path-precondition", graph: "build", task: "Plan the change" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
+	const init = parsed(await tool.execute("init", { op: "init", story: "owned-path-precondition", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, task: "Plan the change" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
 	assert.equal(init.error, undefined, JSON.stringify(init));
 	const runId: string = init.state.runId;
 	const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });

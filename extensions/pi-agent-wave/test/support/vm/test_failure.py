@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -206,7 +207,14 @@ class FailureCause(unittest.TestCase):
                         patch.object(vm_broker, 'boot', side_effect=boot) as boots, \
                         patch.object(sys, 'stdin', io.StringIO(json.dumps(event))), patch.object(sys, 'stdout', stream), \
                         patch.object(vm_evidence, '_publish', side_effect=OSError if fault == 'writer' else vm_evidence._publish):
-                    vm_broker.serve(path)
+                    prior = set(threading.enumerate())
+                    try:
+                        vm_broker.serve(path)
+                    finally:
+                        # The broker's private progress writer can outlive serve().
+                        for thread in set(threading.enumerate()) - prior:
+                            thread.join(5)
+                            self.assertFalse(thread.is_alive(), thread.name)
                 message = 'VM execution failed: verification.guest-rejected'
                 self.assertEqual(json.loads(stream.getvalue())['error']['message'], message)
                 (path.parent / 'worker.stdout.ndjson').write_text(stream.getvalue())

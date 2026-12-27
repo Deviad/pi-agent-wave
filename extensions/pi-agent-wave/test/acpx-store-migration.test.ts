@@ -27,6 +27,29 @@ function fixture(): { directory: string; dbPath: string; store: GraphStore } {
 	return { directory, dbPath, store: new GraphStore({ dbPath }) };
 }
 
+test('v25: additive automatic bindings preserve unmarked definitions; no backfill on restart', () => {
+	const {store, dbPath} = fixture();
+	const {runId} = store.initRun('legacy', 'build', 'Plan');
+	store.close();
+	const db = new Database(dbPath);
+	try {
+		db.exec(`DROP TABLE IF EXISTS automatic_operations; DROP TABLE IF EXISTS automatic_runs;
+			DELETE FROM schema_version WHERE version>25;`);
+		const snapshot = () => JSON.stringify([db.query('SELECT * FROM runs').all(), db.query('SELECT * FROM graphs').all(),
+			db.query('SELECT * FROM operations').all()]);
+		const before = snapshot();
+		const reopened = new GraphStore({dbPath});
+		try {
+			assert.equal(db.query('SELECT MAX(version) AS v FROM schema_version').get()?.v, 26);
+			assert.equal(reopened.automaticView(runId), undefined);
+			assert.equal(db.query('SELECT * FROM automatic_runs').get(), undefined);
+			assert.equal(db.query('SELECT * FROM automatic_operations').get(), undefined);
+			assert.equal(snapshot(), before);
+			assert.deepEqual(db.query('PRAGMA foreign_key_check').all(), []);
+		} finally { reopened.close(); }
+	} finally { db.close(); }
+});
+
 test("v24 advice migration rolls back atomically and concurrent reopens preserve historical results and decisions", async () => {
 	const { store, dbPath } = fixture();
 	const { runId } = store.initRun("historical", "build", "Plan");
@@ -52,7 +75,7 @@ test("v24 advice migration rolls back atomically and concurrent reopens preserve
 			new GraphStore({dbPath: process.argv[1]}).close();`;
 		await Promise.all([1, 2].map(() => promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, dbPath])));
 		new GraphStore({ dbPath }).close();
-		assert.equal(db.query("SELECT MAX(version) AS v FROM schema_version").get()?.v, 25);
+		assert.equal(db.query("SELECT MAX(version) AS v FROM schema_version").get()?.v, CURRENT_SCHEMA_VERSION);
 		assert.equal(db.query("SELECT * FROM parked_advice").get(), undefined);
 		assert.equal(snapshot(), before);
 		assert.deepEqual(db.query("PRAGMA foreign_key_check").all(), []);
