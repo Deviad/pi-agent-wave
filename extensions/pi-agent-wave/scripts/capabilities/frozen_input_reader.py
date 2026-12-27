@@ -67,6 +67,12 @@ class FrozenInputReader:
             if raw is not None:
                 self._blobs[key] = (raw, encoded, identity['sha256'])
 
+    def resolved_range(self, args, count):
+        """Private comparison descriptor for an already validated page; byte units."""
+        key = args['key']
+        offset = 0 if args['cursor'] is None else self._cursors[args['cursor']][2]
+        return self._blobs[key][2], offset, count
+
     @property
     def remaining_bytes(self) -> int:
         return self._remaining

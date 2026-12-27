@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { renderStatus } from '../commands.ts';
 import { watchRun } from '../index.ts';
 import { readProgress, renderProgress } from '../lib/vm-progress.ts';
+import { projectWorkerProgress, progressFactsFor } from '../lib/worker-progress-projection.ts';
 import { draftControls, draftLines, draftViewport, updateDraftView } from '../lib/vm-draft.ts';
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -128,7 +129,8 @@ describe("headless live view", () => {
 			assert.match(renderProgress(view(), 16000), /last stream event 3s ago.*last progress 6s ago/);
 			assert.equal(view()?.sequence, 4);
 			sample(12000);
-			assert.equal(view()?.lastEventAt, 13000);
+			assert.equal(view()?.lastEventAt, undefined, 'regressing activity is unknown, never cached activity');
+			sample(13000);
 			const liveDetail = attemptDetail(store, { ...run, number: 1, attemptKey });
 			for (const text of [watchRun(store, run.runId).agents[0].lastActivity, liveDetail.liveOutputNote, renderStatus(store, run.runId)]) {
 				assert.match(text ?? '', /call 2.*last stream event/);
@@ -168,7 +170,8 @@ describe("headless live view", () => {
 			assert.doesNotMatch(JSON.stringify(row), /First line/);
 			const detail = attemptDetail(store, { ...run, number: 1, attemptKey });
 			for (const text of [row.lastActivity, detail.liveOutputNote, renderStatus(store, run.runId), renderProgress(view())]) {
-				assert.match(text ?? '', /running check .*8\/8 reads used, 1 repeated .*correction: used .*rejection: syntax/);
+				assert.match(text ?? '', /running check .*8 reads used, 1 repeated .*correction: used .*rejection: syntax/);
+				assert.doesNotMatch(text ?? '', /\/8 reads/, 'no legacy denominator without inspection evidence');
 			}
 			// Fresh viewer process: no access to the supervisor's in-memory cache.
 			const viewer = spawn(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../scripts/worker-view.ts')], {
@@ -180,7 +183,7 @@ describe("headless live view", () => {
 					viewer.once('error', reject);
 					viewer.once('exit', () => reject(new Error('viewer exited without a frame')));
 				});
-				assert.match(first, /running check .*8\/8 reads used, 1 repeated/);
+				assert.match(first, /running check .*8 reads used, 1 repeated/);
 				assert.match(first, /Live transcript .*call 2[\s\S]*First line 🌊/);
 				for (const surface of [first, `${detail.liveOutputNote}\n${show()}`]) {
 					assert.match(surface, /stream n\/a.*milestone/);
@@ -466,5 +469,36 @@ describe("headless live view", () => {
 		const show = () => draftLines(dir, 'test', key, progress, 80).join(' ');
 		write(1, 'last-safe'); assert.match(show(), /incomplete.*last-safe/);
 		write(2, 'late'); assert.match(show(), /incomplete.*last-safe/);
+	});
+
+	test('US-007: work detail and the dominant warning agree across watch, status and detail', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'live-work-')); dirs.push(dir);
+		const store = new GraphStore({ dbPath: join(dir, 'graph.db') });
+		try {
+			const run = newRun(store, 'work');
+			const runDir = join(dir, 'runs', 'delegate-graph-herdr-work');
+			const name = 'dg-liveview-thinker';
+			const folder = join(runDir, 'acpx', name);
+			mkdirSync(folder, { recursive: true });
+			const attemptKey = registerFor(store, dir, run.runId, run.operationId, join(folder, 'cancel-acpx.sh'), 'work', runDir);
+			const attempt = createHash('sha256').update(attemptKey).digest('hex');
+			const NOW = Date.now();
+			const realNow = Date.now;
+			Date.now = () => NOW;
+			try {
+				writeFileSync(join(folder, 'vm-progress.json'), JSON.stringify({ attempt, sequence: 4, phase: 'provider', at: NOW - 5000, calls: 2, snapshot: 'indexed', reads: 8, repeats: 1, correction: true, reason: 'syntax' }), { mode: 0o600 });
+				writeFileSync(join(folder, 'vm-activity.json'), JSON.stringify({ attempt, call: 2, lastEventAt: NOW - 3000 }), { mode: 0o600 });
+				writeFileSync(join(folder, 'vm-work.json'), JSON.stringify({ version: 1, attempt, sequence: 4, inspection: 'v2', lastWork: { at: NOW - 3000, kind: 'content_changed' }, active: null, tools: { workspaceEdit: { started: 2, ok: 2, blocked: 0, failed: 0, replayed: 0 } }, remaining: { readBytes: null, repositoryBytes: null, checks: 3, milliseconds: null, providerCalls: 5, outputTokens: null }, repeat: { kind: 'none', consecutive: 0, since: null }, adaptive: null }), { mode: 0o600 });
+				const agent = store.agents(run.runId).find(a => a.acpx_attempt_key === attemptKey);
+				const view = projectWorkerProgress(progressFactsFor(agent, store.runtimeAttempt(attemptKey), false), NOW);
+				assert.ok(view.work, 'the work detail joined the base sample');
+				assert.match(view.summary, /work 3s ago/);
+				assert.equal(watchRun(store, run.runId).agents[0].lastActivity, view.summary, 'watch formats the projection summary');
+				assert.ok(renderStatus(store, run.runId).includes(view.summary), 'status formats the projection summary');
+				const detail = attemptDetail(store, { ...run, number: 1, attemptKey });
+				assert.ok(detail.liveOutputNote?.includes('checks left 3'), 'detail expands the remaining checks');
+				assert.ok(detail.liveOutputNote?.includes('workspaceEdit 2/2'), 'detail expands the tool counters');
+			} finally { Date.now = realNow; }
+		} finally { store.close(); }
 	});
 });

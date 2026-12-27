@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import { GraphStore } from "../store.ts";
 import { Database } from "../sqlite.ts";
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 
 test("prepared run keeps its verified lease across selection changes and restart", () => {
@@ -171,6 +171,23 @@ else: raise AssertionError('accepted unowned binary overwrite')
 assert derive_delta(s,['note','image'],t,None,protected=protected)['owned']['image']==chr(0)+'/wA='`, join(import.meta.dirname, "../scripts"), git("rev-parse", "HEAD").toString().trim()], { cwd: root });
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+const vmTests = join(import.meta.dirname, 'support/vm');
+const isProgressSuite = (file: string) => /^test_(progress_\w+|adaptive_bridge|work_detail)\.py$/.test(file);
+const progressSuites = readdirSync(vmTests).filter(isProgressSuite).sort();
+test('VM progress: required Python suites are discovered', () => {
+	const required = ['test_progress_accumulator.py', 'test_progress_compat.py', 'test_progress_mailbox.py',
+		'test_progress_publish.py', 'test_adaptive_bridge.py', 'test_work_detail.py', 'test_progress_remediation.py'];
+	assert.deepEqual(required.filter(file => !progressSuites.includes(file)), []);
+	assert.ok(isProgressSuite('test_progress_remediation.py'), 'new progress suites must not require registration');
+});
+
+for (const file of progressSuites) {
+	test(`VM progress: ${file} without provider or boot`, () => {
+		execFileSync('python3', ['-I', '-B', '-m', 'unittest', 'discover', '-s', vmTests, '-p', file, '-v'],
+			{ stdio: 'inherit', timeout: 120_000 });
+	});
+}
 
 for (const [file, ...checks] of [
 	["test_attempt_policy.py", "AttemptPolicyTest"],

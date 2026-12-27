@@ -1,5 +1,5 @@
 import { describe, expect, test } from "./test-api.mjs";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -45,5 +45,15 @@ describe("package manifest", () => {
 
 	test("does not invent deferred public URLs", () => {
 		for (const field of ["repository", "homepage", "bugs"]) expect(manifest[field]).toBeUndefined();
+	});
+	test("packages the progress reliability readers through the whole-lib files pattern", () => {
+		// US-009 (tasks/prd-vm-progress-reliability.md): the anomaly classifier and episode ledger
+		// ship with the package; the forthcoming projection reader is covered by the same "lib" entry.
+		expect(manifest.files).toContain("lib");
+		for (const entry of ["lib/progress-anomaly.ts", "lib/progress-episodes.ts", "lib/worker-progress-projection.ts"]) {
+			expect(manifest.files.some((pattern: string) => entry === pattern || entry.startsWith(`${pattern}/`))).toBe(true);
+		}
+		expect(existsSync(join(ROOT, "lib/progress-anomaly.ts"))).toBe(true);
+		expect(existsSync(join(ROOT, "lib/progress-episodes.ts"))).toBe(true);
 	});
 });

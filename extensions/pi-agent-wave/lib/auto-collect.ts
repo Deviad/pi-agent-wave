@@ -1,4 +1,6 @@
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { boundaryName, boundaryLimit, type ProgressBoundary } from "./vm-progress.ts";
 import { dirname, join } from "node:path";
 import type { AgentRow, GraphStore } from "../store.ts";
 import type { CollectionNotificationTarget, RunStatus } from "../types.ts";
@@ -7,6 +9,9 @@ import { readProcessTable, workerLiveness, type Liveness } from "./liveness.ts";
 import { tryCollectionLock } from "./collection-lock.ts";
 import { presentFailure } from './proposal-diagnostic.ts';
 import type { SubmissionResult, SupervisorMessage, SupervisorMessageDetails } from "./supervisor-messages.ts";
+import { projectWorkerProgress } from "./worker-progress-projection.ts";
+import { initialAnomalyState, type AnomalyPolicy, type AnomalyState } from "./progress-anomaly.ts";
+import { EpisodeLedger, type NotificationSink } from "./progress-episodes.ts";
 
 /**
  * Automatic collection: the run owner captures a finished worker's result and wakes the supervisor,
@@ -50,6 +55,14 @@ export function collectDeadlineMs(env: NodeJS.ProcessEnv = process.env): number 
 	const configured = Number(env.PI_AUTO_COLLECT_DEADLINE_MS);
 	if (!Number.isFinite(configured) || configured <= 0) return AUTO_COLLECT_DEADLINE_MS;
 	return Math.trunc(configured);
+}
+
+/**
+ * Operator alert-disable switch (US-007), default on. Read only by the notification sink: disabling
+ * alerts suppresses anomaly notices but never base progress rendering or budget enforcement.
+ */
+export function progressAlertsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.PI_WAVE_PROGRESS_ALERTS === "1";
 }
 
 /** Observation outlives permission to advance a parked run. */
@@ -101,6 +114,24 @@ export interface CollectionLimits {
 	readonly timeoutMs: number;
 }
 
+/**
+ * The headless owner's progress observation, riding the existing sweep (US-007). The owner keeps one
+ * retained AnomalyState per attempt in memory and one EpisodeLedger per attempt directory, so a healthy
+ * running worker with no open tab is still observed and an anomaly is notified at most once. Display
+ * surfaces never claim episodes; only this trusted owner does. All ports are injectable for tests.
+ */
+export interface ProgressObservationPorts {
+	/** collectorOwnerOf(ctx).owner; the ledger refuses another owner's retained state. */
+	readonly owner: string;
+	/** In-session notification sink; the only place an anomaly notice is delivered. */
+	readonly sink: NotificationSink;
+	/** Retained classifier state keyed by attemptKey; lives in owner memory, not on disk. */
+	readonly states: Map<string, AnomalyState>;
+	/** Test override for the per-folder ledger; production constructs one with the sweep clock. */
+	readonly ledgerFor?: (folder: string) => EpisodeLedger;
+	readonly policy?: AnomalyPolicy;
+}
+
 export interface SweepDependencies {
 	readonly store: GraphStore;
 	/** The runs this supervisor owns; a run outside this set is never read. */
@@ -131,6 +162,8 @@ export interface SweepDependencies {
 	readonly maxAttempts?: number;
 	/** True when this owner has nothing left to collect, so the interval can stop until the next dispatch. */
 	readonly idle?: () => boolean;
+	/** Progress observation for the headless owner; absent means no observation (legacy behavior). */
+	readonly progress?: ProgressObservationPorts;
 }
 
 /** What one sweep did, attempt by attempt, so a caller or a test can assert convergence exactly. */
@@ -151,6 +184,128 @@ function attemptDirectoryOf(agent: AgentRow): string | null {
  */
 function isCompletionSignal(liveness: Liveness, hasResultFile: boolean): boolean {
 	return hasResultFile || liveness.state === "orphaned";
+}
+
+/** The per-folder episode ledger: the test override when present, else one built with the sweep clock. */
+function progressLedger(deps: SweepDependencies, folder: string, clock: () => number): EpisodeLedger | null {
+	const progress = deps.progress;
+	if (!progress) return null;
+	if (progress.ledgerFor) return progress.ledgerFor(folder);
+	return new EpisodeLedger({ folder, owner: progress.owner, sink: progress.sink, now: clock });
+}
+
+/** Only a serialized owner publishes the rejection fence. Never create an attempt directory. */
+function publishBoundary(folder: string, value: ProgressBoundary): void {
+	const bytes = Buffer.from(JSON.stringify(value));
+	if (bytes.length > boundaryLimit || !lstatSync(folder).isDirectory()) throw new Error('Invalid progress boundary');
+	const path = join(folder, boundaryName);
+	const temporary = `${path}.${randomUUID()}.tmp`;
+	writeFileSync(temporary, bytes, { mode: 0o600, flag: 'wx' });
+	try { renameSync(temporary, path); }
+	catch (error) { unlinkSync(temporary); throw error; }
+}
+
+/**
+ * Observe one live headless attempt at the sweep's captured instant. This is display-only bookkeeping:
+ * it reads the worker's private progress/work files, advances the retained classifier state and the
+ * episode ledger, and may deliver one in-session notice. It never touches collection eligibility, the
+ * interval, the deadline or result delivery, and a failure here never blocks a capture.
+ */
+function observeProgress(deps: SweepDependencies, attempt: RuntimeAttempt, agent: AgentRow, candidate: CollectionCandidate, independentReview: boolean, nowMs: number, clock: () => number): void {
+	const progress = deps.progress;
+	if (!progress || agent.transport !== "headless" || candidate.liveness.state !== "alive") return;
+	const { attemptDirectory, attemptKey } = candidate;
+	const eligible = () => {
+		if (deps.active?.() === false || !deps.runIds().includes(candidate.runId)) return false;
+		const owner = deps.store.getRun(candidate.runId).supervisor_session_id;
+		if (owner !== null && owner !== progress.owner) return false;
+		const current = deps.store.agents(candidate.runId).find(a => a.id === agent.id && a.acpx_attempt_key === attemptKey);
+		return !!current && current.status === "running" && current.transport === "headless" && current.name === agent.name &&
+			current.run_directory === agent.run_directory && attemptDirectoryOf(current) === attemptDirectory &&
+			workerLiveness(current, deps.processes ?? readProcessTable, nowMs).state === "alive" &&
+			!collectionInFlight(attemptKey) && currentCapture(deps, candidate) &&
+			deps.store.runtimeAttempt(attemptKey).processState === "running" &&
+			!lstatSync(join(attemptDirectory, "worker-result.json"), { throwIfNoEntry: false });
+	};
+	let unlock;
+	try {
+		unlock = tryCollectionLock(deps.store.dbPath, attemptKey);
+		if (!unlock || !eligible()) return;
+		const view = projectWorkerProgress({
+			directory: agent.run_directory, name: agent.name, attemptKey: attempt.attemptKey,
+			headless: true, running: attempt.processState === "running",
+			launchedAt: Date.parse(attempt.startedAt), independentReview,
+			supervisorSessionId: deps.store.getRun(candidate.runId).supervisor_session_id,
+			previous: progress.states.get(attempt.attemptKey) ?? initialAnomalyState,
+			policy: progress.policy,
+		}, nowMs);
+		if (view.boundary === 'invalid' || !eligible()) {
+			progress.states.delete(attemptKey);
+			return;
+		}
+		if (view.boundary) publishBoundary(attemptDirectory, view.boundary);
+		progress.states.set(attemptKey, view.diagnostic.state);
+		progressLedger(deps, attemptDirectory, clock)?.advance(attemptKey, view.diagnostic, eligible);
+	} catch { progress.states.delete(attemptKey); /* Do not confirm across a failed observation. */ }
+	finally { unlock?.(); }
+}
+
+/** Close an attempt's episode through the existing settled-attempt path; no new reaper. A removed
+ * directory already expired the episode with it, so only the retained memory state is cleared. */
+function finishProgress(deps: SweepDependencies, attemptKey: string, folder: string, clock: () => number): void {
+	const progress = deps.progress;
+	if (!progress) return;
+	progress.states.delete(attemptKey);
+	if (!existsSync(folder)) return;
+	try { progressLedger(deps, folder, clock)?.finish(attemptKey); } catch { /* cleanup never blocks */ }
+}
+
+/** Reconcile after asynchronous capture and delivery. A missing inventory entry can discard
+ * local confirmation, but only a verified terminal binding can change a private ledger. */
+function reconcileProgress(deps: SweepDependencies, clock: () => number): void {
+	const { progress, store } = deps;
+	if (!progress) return;
+	const keys = new Set(progress.states.keys());
+	// A restart has no in-memory state. Include retained ledgers even if their operation
+	// already left the running inventory. Never infer closure from a missing row.
+	try {
+		if (deps.active?.() !== false) for (const id of deps.runIds()) {
+			for (const agent of store.agents(id)) {
+				const folder = attemptDirectoryOf(agent);
+				if (agent.transport === "headless" && agent.acpx_attempt_key && folder &&
+					existsSync(join(folder, "vm-episodes.json"))) keys.add(agent.acpx_attempt_key);
+			}
+		}
+	} catch { /* Revalidate known bindings independently below. */ }
+	for (const key of keys) {
+		let unlock;
+		try {
+			const attempt = store.runtimeAttempt(key);
+			const { runId, operationId } = attempt;
+			const owned = () => deps.active?.() !== false && deps.runIds().includes(runId);
+			if (!owned()) { progress.states.delete(key); continue; }
+			const agent = store.agents(runId).find(a => a.id === attempt.agentId && a.acpx_attempt_key === key && a.transport === "headless");
+			const folder = agent && attemptDirectoryOf(agent);
+			if (!folder) { progress.states.delete(key); continue; }
+			const terminal = () => {
+				const current = store.runtimeAttempt(key);
+				const operation = store.operations(runId, true).find(op => op.id === operationId);
+				return !mayObserve(store.getRun(runId).status) || current.outcome || current.supersededAt || current.processState !== "running" ||
+					(operation && operation.status !== "running") || existsSync(join(folder, "worker-result.json"));
+			};
+			if (!terminal()) {
+				if (agent.status !== "running" || store.runtimeAttemptByOperation(operationId)?.attemptKey !== key || store.collectionState(key).failedAt ||
+					!store.operations(runId, true).some(op => op.id === operationId && op.agent_id === agent.id)) progress.states.delete(key);
+				continue;
+			}
+			progress.states.delete(key);
+			unlock = tryCollectionLock(store.dbPath, key);
+			if (unlock && owned() && terminal() && store.agents(runId).some(a => a.id === agent.id && a.acpx_attempt_key === key && attemptDirectoryOf(a) === folder)) {
+				finishProgress(deps, key, folder, clock);
+			}
+		} catch { progress.states.delete(key); }
+		finally { unlock?.(); }
+	}
 }
 
 /** Two collection calls for one attempt never overlap, whether they come from the sweep or from `op=collect`. */
@@ -260,26 +415,33 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 		owned.push(runId);
 		if (!mayObserve(status)) continue;
 		const agents = deps.store.agents(runId);
+		let independentReview = false;
+		if (deps.progress) { try { independentReview = deps.store.review(runId) !== undefined; } catch { /* review identity unreadable */ } }
 		for (const operation of deps.store.operations(runId, true)) {
 			if (operation.status !== "running") continue;
 			const attempt = deps.store.runtimeAttemptByOperation(operation.id);
-			if (!attempt || attempt.outcome || attempt.supersededAt) continue;
+			if (!attempt) continue;
 			const agent = agents.find(agent => agent.id === operation.agent_id && agent.id === attempt.agentId && agent.acpx_attempt_key === attempt.attemptKey);
-			if (!agent) continue;
-			const attemptDirectory = attemptDirectoryOf(agent);
-			if (!attemptDirectory) continue;
+			const attemptDirectory = agent ? attemptDirectoryOf(agent) : null;
+			if (attempt.outcome || attempt.supersededAt) continue;
+			if (!agent || !attemptDirectory) continue;
 			if (collectionInFlight(attempt.attemptKey)) {
 				// An earlier sweep or a manual op=collect still holds this attempt; it is not counted twice.
 				report.skipped.push({ attemptKey: attempt.attemptKey, reason: "collection-in-flight" });
 				continue;
 			}
 			const liveness = workerLiveness(agent, processes, nowMs);
-			const hasResultFile = existsSync(join(attemptDirectory, "worker-result.json"));
-			if (!isCompletionSignal(liveness, hasResultFile)) {
-				// A slow worker and a refused process table are both left running; the deadline counts from the
-				// first completion signal, never from dispatch, so a long turn is never mistaken for a stall.
-				report.skipped.push({ attemptKey: attempt.attemptKey, reason: `liveness-${liveness.state}` });
-				continue;
+			const marker = join(attemptDirectory, "worker-result.json");
+			let candidate: CollectionCandidate = { runId, operationId: operation.id, attemptKey: attempt.attemptKey, agentId: agent.id, agentName: agent.name, attemptDirectory, liveness, hasResultFile: existsSync(marker) };
+			if (!isCompletionSignal(liveness, candidate.hasResultFile)) {
+				observeProgress(deps, attempt, agent, candidate, independentReview, nowMs, clock);
+				// Publication is not serialized by the collector lock. Pick up a racing result this sweep.
+				if (!deps.progress || !existsSync(marker)) {
+					report.skipped.push({ attemptKey: attempt.attemptKey, reason: `liveness-${liveness.state}` });
+					continue;
+				}
+				if (!currentCapture(deps, candidate)) continue;
+				candidate = { ...candidate, hasResultFile: true };
 			}
 			const state = deps.store.observeCollectionCandidate(attempt.attemptKey);
 			if (state.failedAt) {
@@ -287,7 +449,6 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 				report.skipped.push({ attemptKey: attempt.attemptKey, reason: "collection-failed-awaiting-collect" });
 				continue;
 			}
-			const candidate: CollectionCandidate = { runId, operationId: operation.id, attemptKey: attempt.attemptKey, agentId: agent.id, agentName: agent.name, attemptDirectory, liveness, hasResultFile };
 			if (state.attempts >= maxAttempts || elapsed(nowMs, state.firstSeenAt) >= deadlineMs) {
 				finishExpired(deps, report, candidate, `collection deadline exceeded after ${state.attempts} attempts`, nowMs);
 				continue;
@@ -323,6 +484,7 @@ export async function sweepAutoCollection(deps: SweepDependencies): Promise<Swee
 		}
 		await Promise.all(deliveries);
 	}
+	reconcileProgress(deps, clock);
 	return report;
 }
 
@@ -347,6 +509,7 @@ async function captureCandidate(deps: SweepDependencies, report: SweepReport, ca
 	let counted;
 	try {
 		if (!currentCapture(deps, candidate)) return;
+		finishProgress(deps, attemptKey, candidate.attemptDirectory, bounds.clock);
 		const state = deps.store.collectionState(attemptKey);
 		if (state.attempts >= bounds.maxAttempts || elapsed(bounds.clock(), state.firstSeenAt) >= bounds.deadlineMs) {
 			return expireLocked(deps, report, candidate, "collection deadline exceeded", bounds.clock());

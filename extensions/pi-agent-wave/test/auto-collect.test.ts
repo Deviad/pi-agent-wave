@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { GraphStore } from "../store.ts";
 import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
+import type { AnomalyState } from "../lib/progress-anomaly.ts";
+import { EpisodeLedger, type NotificationSink } from "../lib/progress-episodes.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { stripVTControlCharacters } from 'node:util';
@@ -770,5 +772,117 @@ with subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, env={k:v for k,v 
 		const captured = captureMessage("run_1", "op_1", { attemptKey: "attempt_1", candidateId: "candidate_1", candidate: { kind: "research" }, processState: "exited", acceptance: "pending" } as never, { node: "thinker_plan", decide: { op: "decide", runId: "run_1", operationId: "op_1" } });
 		assert.match(captured, /decision=none/);
 		assert.ok(captured.includes('{"op":"decide","runId":"run_1","operationId":"op_1"}'));
+	});
+
+	for (const race of ['before', 'under-lock', 'after-claim', 'cancel', 'foreign', 'unknown', 'busy', 'supersede', 'agent', 'lost', 'unknown-after-claim']) {
+		test(`US-005: owner suppresses live notices: ${race}`, async () => {
+			const f = fixture();
+			const states = new Map<string, AnomalyState>();
+			let sends = 0;
+			let owned = true;
+			let armed = false;
+			let claimed = false;
+			const marker = () => writeFileSync(join(f.attemptDir, 'worker-result.json'), '{}');
+			const sink: NotificationSink = { deliver() { sends++; return 'accepted'; } };
+			class RacingLedger extends EpisodeLedger {
+				override claim(key: string, attempt?: string) {
+					const result = super.claim(key, attempt);
+					claimed = result;
+					if (race === 'after-claim') marker();
+					if (race === 'foreign') owned = false;
+					if (race === 'cancel' || race === 'supersede') f.store.settleRuntimeAttempt({ attemptKey: f.attemptKey, outcome: { kind: 'cancelled', signal: null } });
+					if (race === 'supersede' || race === 'agent') {
+						const db = new Database(f.store.dbPath);
+						try {
+							if (race === 'supersede') db.query('UPDATE runtime_attempts SET superseded_at=? WHERE attempt_key=?').run(REGISTERED_AT, f.attemptKey);
+							else db.query("UPDATE agents SET status='cancelled' WHERE acpx_attempt_key=?").run(f.attemptKey);
+						} finally { db.close(); }
+					}
+					return result;
+				}
+			}
+			const progress = { owner: SESSION, states, sink, ledgerFor: (folder: string) => new RacingLedger({ folder, owner: SESSION, sink, now: () => LATER }) };
+			const d = deps(f, { progress, active: () => race !== 'lost' || !claimed, runIds: () => owned ? [f.runId] : [], processes: () => {
+				if (claimed && race === 'unknown-after-claim') return null;
+				if (armed && race === 'under-lock' && collectionLockHolder(f.store.dbPath, f.attemptKey)) marker();
+				return armed && race === 'unknown' ? null : [`node ${f.attemptDir}/acpx-run`];
+			} });
+			await sweepAutoCollection(d);
+			assert.ok(states.has(f.attemptKey));
+			armed = true;
+			if (race === 'before') marker();
+			const unlock = race === 'busy' ? tryCollectionLock(f.store.dbPath, f.attemptKey) : null;
+			try { await sweepAutoCollection(d); } finally { unlock?.(); }
+			assert.equal(sends, 0);
+			assert.equal(claimed, ['after-claim', 'foreign', 'cancel', 'supersede', 'agent', 'lost', 'unknown-after-claim'].includes(race));
+			if (['before', 'under-lock', 'after-claim'].includes(race)) assert.deepEqual(d.collected, [f.attemptKey]);
+			if (!['unknown', 'busy', 'unknown-after-claim'].includes(race)) assert.equal(states.size, 0);
+			if (race === 'unknown-after-claim') {
+				const record = JSON.parse(readFileSync(join(f.attemptDir, 'vm-episodes.json'), 'utf8'));
+				assert.equal(record.active.deliveredAt, null);
+				assert.equal(record.finished, false);
+			}
+		});
+	}
+
+	for (const transition of ['foreign', 'cancelled', 'terminal', 'superseded', 'restart', 'operation']) test(`US-005: reconcile between sweeps: ${transition}`, async () => {
+		const f = fixture();
+		const states = new Map<string, AnomalyState>();
+		const progress = { owner: SESSION, states, sink: { deliver() { return 'accepted' as const; } } };
+		const d = deps(f, { progress, processes: () => [`node ${f.attemptDir}/acpx-run`] });
+		await sweepAutoCollection(d);
+		await sweepAutoCollection(d);
+		const file = join(f.attemptDir, 'vm-episodes.json');
+		const before = readFileSync(file, 'utf8');
+		assert.ok(JSON.parse(before).active);
+		if (transition === 'foreign') await sweepAutoCollection({ ...d, runIds: () => [] });
+		else {
+			if (transition === 'restart') states.clear();
+			if (transition === 'superseded') f.store.settleRuntimeAttempt({ attemptKey: f.attemptKey, outcome: { kind: 'cancelled', signal: null } });
+			const db = new Database(f.store.dbPath);
+			try {
+				if (transition === 'superseded') db.query('UPDATE runtime_attempts SET superseded_at=? WHERE attempt_key=?').run(REGISTERED_AT, f.attemptKey);
+				else if (transition === 'operation') db.query("UPDATE operations SET status='cancelled' WHERE id=?").run(f.operationId);
+				else db.query('UPDATE runs SET status=? WHERE id=?').run(transition === 'restart' ? 'cancelled' : transition, f.runId);
+			} finally { db.close(); }
+			await sweepAutoCollection(d);
+		}
+		assert.equal(states.size, 0);
+		if (transition === 'foreign') assert.equal(readFileSync(file, 'utf8'), before);
+		else assert.equal(JSON.parse(readFileSync(file, 'utf8')).active, null);
+	});
+
+	test('US-005: missed inventory removes local memory, not persisted delivery evidence', async () => {
+		const f = fixture();
+		const states = new Map<string, AnomalyState>();
+		let sends = 0;
+		const sink: NotificationSink = { deliver() { sends++; return 'accepted'; } };
+		const d = deps(f, { progress: { owner: SESSION, states, sink }, processes: () => [`node ${f.attemptDir}/acpx-run`] });
+		await sweepAutoCollection(d);
+		await sweepAutoCollection(d);
+		const file = join(f.attemptDir, 'vm-episodes.json');
+		const before = readFileSync(file, 'utf8');
+		await sweepAutoCollection({ ...d, runIds: () => [] });
+		assert.equal(states.size, 0);
+		assert.equal(readFileSync(file, 'utf8'), before);
+		await sweepAutoCollection(d);
+		await sweepAutoCollection(d);
+		assert.equal(sends, 1);
+	});
+
+	test("US-007: the observation pass watches a live worker without collecting it, and collection eligibility is unchanged", async () => {
+		const f = fixture();
+		const states = new Map<string, AnomalyState>();
+		const sink: NotificationSink = { deliver: () => {} };
+		const running = () => [`node ${f.attemptDir}/acpx-run`];
+		const progress = { owner: SESSION, sink, states };
+		const live = deps(f, { processes: running, progress });
+		await sweepAutoCollection(live);
+		assert.equal(live.collected.length, 0, "a live worker with no result is observed, not collected");
+		assert.ok(states.has(f.attemptKey), "the headless owner observed the running worker on the sweep");
+		writeFileSync(join(f.attemptDir, "worker-result.json"), "{\"ok\":true}\n", { mode: 0o600 });
+		const ready = deps(f, { processes: running, progress });
+		await sweepAutoCollection(ready);
+		assert.ok(ready.collected.includes(f.attemptKey), "a result still triggers collection exactly as before");
 	});
 });

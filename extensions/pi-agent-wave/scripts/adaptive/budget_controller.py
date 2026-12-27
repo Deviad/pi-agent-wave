@@ -70,6 +70,8 @@ class BudgetController:
                 self._stop = 'parent_tokens'
             else:
                 self._stop = 'step_time' if elapsed >= self._duration else 'step_tokens'
+        # Bridge record for the caller's projection; accounting and the returned action are unchanged.
+        self.last_stop = self._stop
         return dict(events=events, stop=self._stop)
 
     def pending(self):
@@ -78,11 +80,19 @@ class BudgetController:
     def delivered(self, instruction):
         if not instruction or instruction != self._pending:
             raise ValueError('adaptive_delivery_mismatch')
+        # The only delivery evidence the bridge may project: a matched acknowledgement.
+        self.last_delivery = instruction
         self._pending = None
         return 'instruction_delivered'
 
     def remaining(self):
-        now = self._time(self._clock())
+        return self._balances(self._time(self._clock()))
+
+    def observed_remaining(self):
+        """Last measured balances without sampling or advancing the controller clock."""
+        return self._balances(self._last)
+
+    def _balances(self, now):
         tokens = None if self._limit is None or self._used is None else max(0, self._limit - self._used)
         return dict(time_ns=max(0, self._start + self._duration - now),
                     parent_ns=max(0, self._parent_end - now), tokens=tokens)

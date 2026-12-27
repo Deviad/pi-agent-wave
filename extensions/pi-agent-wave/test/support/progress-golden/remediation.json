@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "attempt": "977fa7b43d3d992e1c789018bcc892824fc58dadd30d013ec3b92df3e89819c4",
+  "sequence": 88,
+  "inspection": "v2",
+  "completedCalls": 2,
+  "completedCallsAtLastWork": 2,
+  "offered": ["readInput", "runCheck"],
+  "lastWork": {"at": 1700000000000, "kind": "checkpoint_verified"},
+  "active": null,
+  "tools": {
+    "readInput": {"started": 1, "ok": 1, "blocked": 0, "failed": 0, "replayed": 0},
+    "runCheck": {"started": 2, "ok": 2, "blocked": 0, "failed": 0, "replayed": 0}
+  },
+  "exits": {
+    "runCheck": {"zero": 1, "nonzero": 1, "unknown": 0},
+    "workspaceRun": {"zero": 0, "nonzero": 0, "unknown": 0}
+  },
+  "remaining": {"readBytes": 42000, "repositoryBytes": 82000, "checks": 2, "milliseconds": 91000, "providerCalls": 4, "outputTokens": 91},
+  "repeat": {"kind": "none", "consecutive": 0, "since": null, "lastCompletedAt": null},
+  "adaptive": {
+    "step": "step-1", "ordinal": 1, "event": "step_verified", "verified": 1, "verifiedAt": 1700000000000,
+    "queued": null, "delivered": "checkpoint_requested", "callsLeft": 4, "timeLeft": 91000,
+    "thresholds": [60, 75, 90, 100], "crossed": ["warning", "checkpoint_requested"], "stop": null, "tokens": 91
+  }
+}

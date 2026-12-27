@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,8 @@ function fixtureDb(t: import('node:test').TestContext): { dbPath: string; dir: s
 	const db = new DatabaseSync(dbPath);
 	db.exec(`
 CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT, role TEXT, selected_model TEXT, current_task TEXT, run_directory TEXT, acpx_cancel_script TEXT, agentfs_session_id TEXT, last_activity_at TEXT, acpx_attempt_key TEXT, transport TEXT);
+CREATE TABLE runs (id TEXT PRIMARY KEY, supervisor_session_id TEXT);
+CREATE TABLE graphs (run_id TEXT PRIMARY KEY, definition_json TEXT);
 CREATE TABLE state (run_id TEXT PRIMARY KEY, status TEXT, current_node TEXT, round INTEGER, fix_iteration INTEGER);
 CREATE TABLE operations (id TEXT PRIMARY KEY, run_id TEXT, status TEXT, node TEXT, round INTEGER, fix_iteration INTEGER, classifier_reason TEXT, created_at TEXT, slice_id TEXT);
 CREATE TABLE runtime_attempts (attempt_key TEXT PRIMARY KEY, agent_id TEXT, run_id TEXT, operation_id TEXT, candidate_id TEXT, outcome_json TEXT, collection_failed_at TEXT, collection_notified_at TEXT, superseded_at TEXT, started_at TEXT);
@@ -31,6 +34,8 @@ function seedAttempt(dbPath: string, dir: string, options: { runStatus: string; 
 	const key = 'attempt-1';
 	db.prepare('INSERT INTO agents (id, name, role, selected_model, current_task, run_directory, acpx_cancel_script, agentfs_session_id, last_activity_at, acpx_attempt_key, transport) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
 		.run('agent-1', 'worker', 'implementer', 'provider/model', 'task', null, join(dir, 'cancel.sh'), null, new Date().toISOString(), key, 'headless');
+	db.prepare('INSERT INTO runs (id, supervisor_session_id) VALUES (?,?)').run('run-1', 'viewer-session');
+	db.prepare('INSERT INTO graphs (run_id, definition_json) VALUES (?,?)').run('run-1', '{}');
 	db.prepare('INSERT INTO state (run_id, status) VALUES (?,?)').run('run-1', options.runStatus);
 	db.prepare('INSERT INTO operations (id, run_id, status, node, round, fix_iteration, classifier_reason, created_at) VALUES (?,?,?,?,?,?,?,?)')
 		.run('op-1', 'run-1', options.operationStatus, 'implement', 1, 0, null, '2026-12-24T00:00:00.000Z');
@@ -133,10 +138,13 @@ test('viewer stays open for Running regardless of dismiss/stale grace and exits 
 	const { child, exited, getStdout } = await spawnViewer(t, dbPath, key, {
 		WAVE_VIEW_DISMISS_GRACE_MS: '100', WAVE_VIEW_STALE_GRACE_MS: '100',
 	});
-	await sleep(500);
+	// Measure the grace interval from the first rendered frame, not process startup.
+	if (!getStdout()) await Promise.race([once(child.stdout, 'data'), exited]);
+	assert.match(getStdout(), /Running/);
+	assert.equal(await within(exited, 500), null);
 	assert.equal(child.exitCode, null);
 	assert.equal(child.signalCode, null);
-	assert.match(getStdout(), /Closing in .*press Enter or q to close now|Running/);
+	assert.doesNotMatch(getStdout(), /Closing in/);
 	child.stdin.write('\n');
 	const result = await within(exited, 2000);
 	assert.ok(result, 'viewer did not exit within 2000ms after Enter');

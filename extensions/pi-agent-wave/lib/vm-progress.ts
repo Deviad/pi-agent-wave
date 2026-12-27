@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { AgentRow } from '../store.ts';
 import type { RuntimeAttempt } from './runtime-results.ts';
+import type { WorkSnapshot } from './vm-work.ts';
 
 const labels = new Map(Object.entries({
 	preparing: 'preparing request', inline: 'inline snapshot ready', indexed: 'snapshot indexed',
@@ -31,67 +32,151 @@ function adaptiveState(data: unknown) {
 	return { step, event, verified, verifiedAt, queued, callsLeft, timeLeft };
 }
 
-export function projectAdaptive(data: unknown, now: number, terminal = false): string {
+export function projectAdaptive(data: unknown, now: number, terminal = false, tokens?: number | null): string {
 	const state = adaptiveState(data);
 	if (!state) return '';
 	const { step, event, verified, verifiedAt, queued, callsLeft, timeLeft } = state;
 	const age = verifiedAt === null || verifiedAt > now ? 'age unknown' : `${Math.floor((now - verifiedAt) / 1000)}s ago`;
 	const label = queued ? `${queued.replaceAll('_', ' ')} queued` : event.replaceAll('_', ' ');
 	const action = terminal || event === 'recovery_blocked' ? 'inspect retained evidence' : 'await capture';
-	return `${step} · verified ${verified} (${age}) · ${label} · ${Math.ceil(timeLeft / 1000)}s at sample · ${callsLeft} calls left · tokens unknown · ${action}${terminal ? '' : ' · '}`;
+	return `${step} · verified ${verified} (${age}) · ${label} · ${Math.ceil(timeLeft / 1000)}s at sample · ${callsLeft} calls left · ${tokens == null ? 'tokens unknown' : `${tokens} tokens`} · ${action}${terminal ? '' : ' · '}`;
 }
 
 function parse(input: unknown, digest: string) {
 	if (!isRecord(input)) return;
 	const { attempt, sequence, at, phase, calls, snapshot, reads, repeats, correction, reason } = input;
 	if (attempt !== digest || typeof phase !== 'string' || !labels.has(phase) ||
-		!numberIn(sequence, 1, 96) || !numberIn(at, 1, Number.MAX_SAFE_INTEGER) || !numberIn(calls, 0, 16) ||
+		!numberIn(sequence, 1, Number.MAX_SAFE_INTEGER) || !numberIn(at, 1, Number.MAX_SAFE_INTEGER) || !numberIn(calls, 0, Number.MAX_SAFE_INTEGER) ||
 		!numberIn(reads, 0, 8) || !numberIn(repeats, 0, reads) || typeof correction !== 'boolean' ||
 		(snapshot !== 'inline' && snapshot !== 'indexed' && snapshot !== 'unknown') || (snapshot !== 'indexed' && reads !== 0) ||
 		(reason !== null && (typeof reason !== 'string' || !reasons.has(reason)))) return;
 	const adaptive = adaptiveState(input.adaptive);
-	return { sequence, at, phase, calls, snapshot, reads, repeats, correction, reason, ...(adaptive ? { adaptive } : {}) };
+	const { callStartedAt } = input;
+	if (callStartedAt !== undefined && (calls === 0 || !numberIn(callStartedAt, 1, at))) return;
+	return { sequence, at, phase, calls, snapshot, reads, repeats, correction, reason,
+		...(callStartedAt !== undefined ? { callStartedAt } : {}), ...(adaptive ? { adaptive } : {}) };
 }
 
 export type VmProgress = NonNullable<ReturnType<typeof parse>> & { readonly lastEventAt?: number | null };
-const latest = new Map<string, VmProgress>();
+type HighWater = { base: VmProgress; event?: number };
+const latest = new Map<string, HighWater>();
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+export const boundaryName = 'vm-progress-boundary.json';
+export const boundaryLimit = 2048;
 
-function readPrivateSnapshot(path: string): unknown {
+/** A rejection fence, not an alternate source of live samples or stream activity. */
+export interface ProgressBoundary {
+	version: 1;
+	owner: string;
+	attempt: string;
+	capturedAt: number;
+	base: VmProgress;
+	event: number | null;
+}
+
+function readBoundary(folder: string, attempt: string, owner: string, now: number): ProgressBoundary | 'invalid' | undefined {
+	const file = readPrivateJson(join(folder, boundaryName), boundaryLimit);
+	if (file.kind === 'absent') return;
+	if (file.kind !== 'ok' || !isRecord(file.value)) return 'invalid';
+	const { version, capturedAt, event, base: data } = file.value;
+	if (version !== 1 || file.value.attempt !== attempt || file.value.owner !== owner || Object.keys(file.value).length !== 6 ||
+		!numberIn(capturedAt, 1, now) || !isRecord(data)) return 'invalid';
+	const base = parse({ ...data, attempt }, attempt);
+	if (!base || base.at > capturedAt || JSON.stringify(base) !== JSON.stringify(data) ||
+		(event !== null && (!base.calls || !numberIn(event, base.callStartedAt ?? 1, capturedAt)))) return 'invalid';
+	return { version, capturedAt, owner, attempt, base, event };
+}
+
+export type PrivateJson = { kind: 'ok'; value: unknown } | { kind: 'absent' | 'invalid' | 'unavailable' };
+
+export function readPrivateJson(path: string, limit: number): PrivateJson {
 	try {
 		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		try {
 			const stat = fstatSync(fd);
-			if (!stat.isFile() || stat.size > 1024 || stat.mode & 0o077) return;
-			const bytes = Buffer.alloc(stat.size);
-			if (readSync(fd, bytes) === bytes.length) return JSON.parse(bytes.toString());
+			if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit || stat.mode & 0o077 ||
+				(process.getuid && stat.uid !== process.getuid())) return { kind: 'invalid' };
+			const bytes = Buffer.alloc(stat.size + 1);
+			if (readSync(fd, bytes) !== stat.size) return { kind: 'invalid' };
+			return { kind: 'ok', value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, stat.size))) };
 		} finally { closeSync(fd); }
-	} catch { return; }
+	} catch (error) {
+		if (isRecord(error) && error.code === 'ENOENT') return { kind: 'absent' };
+		if (error instanceof SyntaxError || error instanceof TypeError || (isRecord(error) && error.code === 'ELOOP')) return { kind: 'invalid' };
+		return { kind: 'unavailable' };
+	}
 }
 
-/** Each supervisor attempt has one private directory. No stream text is parsed as telemetry. */
-export function readProgress(directory: string, name: string, key: string): VmProgress | undefined {
-	if (!isAbsolute(directory) || !/^[\w-]+$/.test(name) || !key) return;
-	const digest = createHash('sha256').update(key).digest('hex');
-	const folder = join(directory, 'acpx', name);
-	let milestone = latest.get(digest);
-	const next = parse(readPrivateSnapshot(join(folder, 'vm-progress.json')), digest);
-	if (next && (!milestone || (milestone.sequence < next.sequence && !['finished', 'failed'].includes(milestone.phase)))) {
-		if (!milestone && latest.size >= 256) latest.delete(latest.keys().next().value ?? '');
-		milestone = next;
-		latest.set(digest, milestone);
-	}
-	if (milestone?.phase !== 'provider' || !milestone.calls) return milestone;
+export type ProgressCapture = (
+	| { kind: 'current'; sample: VmProgress }
+	| { kind: 'terminal'; sample?: VmProgress; lastKnown?: VmProgress }
+	| { kind: 'invalid' | 'stale' | 'not_yet_reported' | 'unavailable'; lastKnown?: VmProgress }
+) & { boundary?: ProgressBoundary | 'invalid' };
 
-	// Activity can advance while the same milestone is cached. Never advance the milestone clock with it.
-	const sample = readPrivateSnapshot(join(folder, 'vm-activity.json'));
-	if (!isRecord(sample) || Object.keys(sample).length !== 3 || sample.attempt !== digest || sample.call !== milestone.calls ||
-		(sample.lastEventAt !== null && !numberIn(sample.lastEventAt, milestone.at, Date.now()))) {
-		return { ...milestone, lastEventAt: undefined };
+/** A successful read, not a cache hit, establishes currency. Milestones are not heartbeats. */
+export function captureProgress(directory: string, name: string, key: string, now: number, waiting = false, session?: string | null): ProgressCapture {
+	if (!isAbsolute(directory) || !/^[\w-]+$/.test(name) || !key) return { kind: 'invalid' };
+	const digest = hash(key);
+	const folder = join(directory, 'acpx', name);
+	const owner = session === undefined ? undefined : hash(JSON.stringify(session));
+	const prior = owner ? readBoundary(folder, digest, owner, now) : undefined;
+	if (prior === 'invalid') return { kind: 'invalid', boundary: 'invalid' };
+	const cached = latest.get(digest);
+	const file = readPrivateJson(join(folder, 'vm-progress.json'), 1024);
+	const terminal = [prior, cached].find(mark => mark && (mark.base.phase === 'finished' || mark.base.phase === 'failed'));
+	if (terminal) {
+		// Freeze classification even after a failed refresh. Only the matching file can supply display data.
+		const base = terminal.base;
+		const current = file.kind === 'ok' && base.at <= now && JSON.stringify(parse(file.value, digest)) === JSON.stringify(base);
+		const result: ProgressCapture = current ? { kind: 'terminal', sample: base } : { kind: 'terminal', lastKnown: base };
+		if (owner && terminal !== prior && base.at <= now && (terminal.event ?? 0) <= now) {
+			result.boundary = { version: 1, owner, attempt: digest, capturedAt: now, base, event: terminal.event ?? null };
+		}
+		return result;
 	}
-	if (milestone.lastEventAt != null && (sample.lastEventAt === null || sample.lastEventAt <= milestone.lastEventAt)) return milestone;
-	const progress = { ...milestone, lastEventAt: sample.lastEventAt };
-	latest.set(digest, progress);
-	return progress;
+	const lastKnown = prior && prior.base.sequence >= (cached?.base.sequence ?? 0) ? prior.base : cached?.base;
+	if (file.kind === 'absent') return { kind: waiting && !lastKnown ? 'not_yet_reported' : 'unavailable', lastKnown };
+	if (file.kind !== 'ok') return { kind: file.kind, lastKnown };
+	const base = parse(file.value, digest);
+	if (!base) return { kind: 'invalid', lastKnown };
+	if (base.at > now || (lastKnown && (base.sequence < lastKnown.sequence || base.at < lastKnown.at || base.calls < lastKnown.calls))) {
+		return { kind: 'stale', lastKnown };
+	}
+	let event: number | undefined;
+	for (const mark of [prior, cached]) {
+		if (!mark) continue;
+		if (mark.base.sequence === base.sequence && JSON.stringify(mark.base) !== JSON.stringify(base)) return { kind: 'invalid', lastKnown };
+		if (mark.base.calls !== base.calls) continue;
+		if (mark.base.callStartedAt !== undefined && mark.base.callStartedAt !== base.callStartedAt) return { kind: 'invalid', lastKnown };
+		if (mark.event != null) event = Math.max(event ?? 0, mark.event);
+	}
+	if (!cached && latest.size >= 256) latest.delete(latest.keys().next().value ?? '');
+	const highWater = { base, event };
+	latest.set(digest, highWater);
+	const result = (sample: VmProgress): ProgressCapture => {
+		const kind = base.phase === 'finished' || base.phase === 'failed' ? 'terminal' : 'current';
+		const event = highWater.event ?? null;
+		if (!owner || (prior && prior.base.sequence === base.sequence && prior.event === event)) return { kind, sample };
+		return { kind, sample, boundary: { version: 1, owner, attempt: digest, capturedAt: now, base, event } };
+	};
+	if (base.phase !== 'provider' || !base.calls) return result(base);
+	const activity = readPrivateJson(join(folder, 'vm-activity.json'), 1024);
+	const data = activity.kind === 'ok' ? activity.value : null;
+	if (!isRecord(data) || Object.keys(data).length !== 3 || data.attempt !== digest || data.call !== base.calls ||
+		(data.lastEventAt !== null && !numberIn(data.lastEventAt, base.callStartedAt ?? base.at, now)) ||
+		(highWater.event !== undefined && (data.lastEventAt === null || data.lastEventAt < highWater.event))) {
+		return result(base);
+	}
+	highWater.event = data.lastEventAt ?? undefined;
+	return result({ ...base, lastEventAt: data.lastEventAt });
+}
+
+/** Compatibility for value-only consumers. Never classify this historical fallback. */
+export function readProgress(directory: string, name: string, key: string): VmProgress | undefined {
+	const capture = captureProgress(directory, name, key, Date.now());
+	if (capture.kind === 'current') return capture.sample;
+	if (capture.kind === 'terminal') return capture.sample ?? capture.lastKnown;
+	return capture.lastKnown;
 }
 
 export function activeProgress(agent: AgentRow | undefined, attempt: RuntimeAttempt | undefined) {
@@ -100,13 +185,18 @@ export function activeProgress(agent: AgentRow | undefined, attempt: RuntimeAtte
 	return readProgress(agent.run_directory, agent.name, attempt.attemptKey);
 }
 
-export function renderProgress(p: VmProgress | undefined, now = Date.now(), surface: 'summary' | 'detail' = 'summary'): string {
+export function renderProgress(p: VmProgress | undefined, now = Date.now(), surface: 'summary' | 'detail' = 'summary',
+	work?: Pick<WorkSnapshot, 'inspection'> & Partial<Pick<WorkSnapshot, 'adaptive' | 'remaining'>>): string {
 	if (!p) return 'no progress reported';
 	const age = Math.max(0, Math.floor((now - p.at) / 1000));
-	const snapshot = p.snapshot === 'indexed' ? `indexed, ${p.reads}/8 reads used, ${p.repeats} repeated` :
+	const snapshot = p.snapshot === 'indexed' ? `indexed, ${p.reads}${work?.inspection === 'legacy' ? '/8' : ''} reads used, ${p.repeats} repeated` :
 		p.snapshot === 'inline' ? 'inline; reads not offered' : 'unknown';
+	const adaptive = work?.adaptive ?? p.adaptive;
+	const bridge = work?.adaptive && 'ordinal' in work.adaptive ? work.adaptive : undefined;
+	const tokens = bridge?.tokens ?? work?.remaining?.outputTokens;
+	const policy = bridge ? `thresholds ${bridge.thresholds.join('/')}% · crossed ${bridge.crossed.map(event => event.replaceAll('_', ' ')).join(' → ') || 'none'} · queued ${bridge.queued?.replaceAll('_', ' ') ?? 'none'} · delivered ${bridge.delivered?.replaceAll('_', ' ') ?? 'none'} · stop ${bridge.stop ?? 'none'} · ` : '';
 	const detail = surface === 'detail';
 	const stream = p.phase !== 'provider' || (detail && !p.calls) ? (detail ? ' · stream n/a' : '') : p.lastEventAt === undefined ? ' · stream activity unknown' :
 		p.lastEventAt === null ? ' · no stream event yet' : ` · last stream event ${Math.max(0, Math.floor((now - p.lastEventAt) / 1000))}s ago`;
-	return `${projectAdaptive(p.adaptive, now)}${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · ${detail ? 'milestone' : 'last progress'} ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
+	return `${projectAdaptive(adaptive, now, false, tokens)}${policy}${labels.get(p.phase)}${p.calls ? ` (call ${p.calls})` : ''}${stream} · ${detail ? 'milestone' : 'last progress'} ${age}s ago · snapshot: ${snapshot} · correction: ${p.correction ? 'used' : 'unused'}${p.reason ? ` · rejection: ${p.reason}` : ''}`;
 }

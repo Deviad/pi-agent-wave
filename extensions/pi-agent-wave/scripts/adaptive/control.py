@@ -3,6 +3,8 @@ import time
 
 from .budget_controller import BudgetController
 
+_CROSSINGS = ('warning', 'checkpoint_requested', 'handoff_requested', 'budget_exhausted')
+
 
 class Control:
     def __init__(self, path, envelope, report, fits_context):
@@ -18,6 +20,10 @@ class Control:
         self.reader = None
         self.reserve = None
         self.step = None
+        self.ordinal = 0
+        self._crossed = []
+        self._delivered = None
+        self._stop = None
 
     def cancelled(self):
         return self.path.with_suffix('.cancel').exists()
@@ -37,13 +43,34 @@ class Control:
     def begin(self, step, ordinal):
         self.guard()
         self.step = step
+        # A step identity change resets step state only; operation totals persist.
+        self.ordinal = ordinal
+        self._crossed = []
+        self._delivered = None
+        self._stop = None
         self.budget.begin(step['id'], dict(deadline_ns=self.deadline))
         self.emit('step_started')
 
     def emit(self, event):
+        # Consume the controller's existing events; never re-derive budget state.
+        if event in _CROSSINGS:
+            self._crossed.append(event)
+        if event == 'instruction_delivered':
+            self._delivered = getattr(self.budget, 'last_delivery', None)
+        if event == 'budget_exhausted':
+            self._stop = getattr(self.budget, 'last_stop', None)
+        remaining = self.budget.remaining()
         self.report(dict(step=self.step['id'], event=event, verified=len(self.completed),
                          verifiedAt=self.verified_at, callsLeft=self.plan['maxProviderCalls'] - self.calls,
-                         queued=self.budget.pending(), timeLeft=self.budget.remaining()['time_ns'] // 1_000_000))
+                         queued=self.budget.pending(), timeLeft=remaining['time_ns'] // 1_000_000,
+                         ordinal=self.ordinal, thresholds=list(self.plan['thresholds']),
+                         crossed=list(self._crossed), delivered=self._delivered, stop=self._stop,
+                         tokens=remaining['tokens']))
+
+    def observed_balances(self):
+        remaining = self.budget.observed_remaining()
+        return dict(callsLeft=self.plan['maxProviderCalls'] - self.calls,
+                    timeLeft=remaining['time_ns'] // 1_000_000, tokens=remaining['tokens'])
 
     def extend(self, events):
         for event in events:

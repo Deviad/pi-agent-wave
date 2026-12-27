@@ -1,5 +1,7 @@
 # pi-agent-wave — Product Description
 
+Long-running workers keep accurate progress: status no longer disappears after call 16 or sequence 96, and telemetry never blocks or fails the worker. Status, watch, the agent list and worker tabs distinguish missing or historical evidence from current progress. They report observed completions, tool outcomes, remaining budgets and adaptive guidance without changing control. Anomaly notices are off by default; only the owning session may send a confirmed opening once per episode. A receipt means notifier acceptance, not that anyone read it. Without a notifier that orders acceptance with terminal publication, suppress notices even when opted in; the current Pi UI lacks this guarantee. Release and enabling notices are separate decisions (`tasks/prd-vm-progress-reliability-remediation.md`).
+
 Approved public website reads skip robots.txt entirely. This preference does not grant access to new domains or override site access controls.
 
 ### Staged Pi integration

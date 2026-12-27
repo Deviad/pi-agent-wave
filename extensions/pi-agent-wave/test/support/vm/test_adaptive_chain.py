@@ -32,15 +32,8 @@ class Chain(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
-        # Broker telemetry is asynchronous; drain fixture threads before removing their directory.
-        existing = set(threading.enumerate())
-
-        def drain():
-            for thread in set(threading.enumerate()) - existing:
-                thread.join(5)
-                self.assertFalse(thread.is_alive(), thread.name)
-
-        self.addCleanup(drain)
+        self.existing_threads = set(threading.enumerate())
+        self.addCleanup(self.drain_fixture_threads)
         self.root = Path(root.name)
         self.spec = dict(source={'a': '0', 'b': 'protected'}, owned=['a'], protected=['b'], inputs={'fixture': encoded('check')})
         self.check = dict(fixture='fixture', digest=hashlib.sha256(b'check').hexdigest(), expectedExit=0,
@@ -181,6 +174,11 @@ class Chain(unittest.TestCase):
                 broker.execute(path, spec, ['timer'])
         self.assertEqual(deadlines, [(now + 6_000_000_000) / 1e9])
 
+    def drain_fixture_threads(self):
+        for thread in set(threading.enumerate()) - self.existing_threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), thread.name)
+
     def test_broker_to_collection_and_binding(self):
         import vm_broker as broker
         import vm_dispatch as dispatch
@@ -224,7 +222,11 @@ class Chain(unittest.TestCase):
         with self.assertRaises(ValueError):
             dispatch.collect(dict(resource, vm_adaptive='wrong'))
         import delegate_core
+        # execute seals the mailbox without waiting for disk. Compare the archive
+        # to a stable terminal publication, not an earlier in-flight generation.
+        self.drain_fixture_threads()
         sample = path.with_name('vm-progress.json').read_bytes()
+        self.assertEqual(json.loads(sample)['phase'], 'finished')
         with patch.object(delegate_core, 'graph_db_path', return_value=self.root / 'graph.db'):
             with patch.object(Path, 'rename', side_effect=OSError('interrupted')):
                 self.assertTrue(delegate_core.retain_adaptive_chain(resource))

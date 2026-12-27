@@ -78,9 +78,12 @@ class OutputReader:
         for name, (metadata, texts) in prepared.items():
             result[name] = metadata
             remaining = sum(len(text.encode()) for text in texts)
-            pieces = [piece for text in texts for piece in _chunks(text)] or ['']
+            pieces = [(segment, piece) for segment, text in enumerate(texts) for piece in _chunks(text)] or [(0, '')]
             cursor = None
-            for index, piece in enumerate(pieces):
+            offset = 0
+            for index, (segment, piece) in enumerate(pieces):
+                if index and segment != pieces[index - 1][0]:
+                    offset = 0
                 following = secrets.token_urlsafe(24) if index + 1 < len(pieces) else None
                 count = len(piece.encode())
                 remaining -= count
@@ -90,9 +93,15 @@ class OutputReader:
                 if not metadata['binary']:
                     page['text'] = piece
                 # The attempt-local handle fixes immutable content; each cursor names one position.
-                self._pages[handle, name, cursor] = ('partial' if lost else 'ok', page, remaining)
+                self._pages[handle, name, cursor] = ('partial' if lost else 'ok', page, remaining, (segment, offset))
+                offset += count
                 cursor = following
         return result
+
+    def resolved_range(self, args, count):
+        """Position in sanitized retained bytes, never joining across omission."""
+        segment, offset = self._pages[args['handle'], args['stream'], args['cursor']][3]
+        return segment, offset, count
 
     def invoke(self, args) -> dict:
         request_id = args.get('id') if isinstance(args, dict) else None
@@ -120,5 +129,5 @@ class OutputReader:
         if request_id not in self._requests and len(self._requests) >= MAX_REQUESTS:
             return blocked('budget_exhausted', 'Output replay storage full.', 'Stop requesting output pages.')
         self._requests[request_id] = params
-        kind, page, remaining = self._pages[params]
+        kind, page, remaining, _ = self._pages[params]
         return dict(envelope, kind=kind, data=page.copy(), remaining={'outputBytes': remaining})

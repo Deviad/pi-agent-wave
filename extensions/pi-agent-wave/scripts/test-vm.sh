@@ -14,6 +14,9 @@ unset RUN_REAL_ACPX_MATRIX PI_CLAUDE_OAUTH_TOKEN_FILE PI_WAVE_VM_IMAGES PI_WAVE_
 npm run typecheck
 scripts/test-isolated.sh test/capability-workspace.test.ts test/capability-checkpoint-retry.test.ts \
     test/acpx-doctor.test.ts test/claude-vm-oauth.test.mjs test/vm-providers.test.ts test/vm-tools.test.ts test/vm-snapshot.test.ts test/vm-staging.test.ts test/vm-catalog.test.ts test/live-view.test.ts \
+    test/progress-discovery.test.ts test/progress-anomaly.test.ts test/progress-episodes.test.ts \
+    test/vm-progress-compat.test.ts test/vm-progress-limits.test.ts test/worker-progress-wiring.test.ts \
+    test/vm-work-adaptive.test.ts test/vm-work-detail.test.ts \
     test/dispatch-workspace-preparation.test.ts test/runtime-settle.test.ts \
     test/build-worktree.test.ts test/runtime-integration.test.ts test/auto-collect.test.ts
 python3 -I -B -m unittest discover -s test/support/vm -p test_service.py -v

@@ -3,13 +3,14 @@ import { dispatchPage } from "./lib/dispatch-actions.ts";
 import { createWebPolicyCommand } from "./lib/web-policy-command.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { isKeyRelease, matchesKey, parseKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, parseKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { parseRuntimeCandidate, parseRuntimeDecisionKind, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeAttempt, type RuntimeSettlementInput } from "./lib/runtime-results.ts";
 import { resolveAcpxPlan } from "./scripts/acpx-plan.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { failureDiagnostic, readPublishedRecord, rejectionHistory } from './lib/failure-diagnostic.ts';
-import { activeProgress, renderProgress, type VmProgress } from './lib/vm-progress.ts';
+import { type VmProgress } from './lib/vm-progress.ts';
+import { alarmLabel, projectWorkerProgress, progressFactsFor, type ProgressView } from './lib/worker-progress-projection.ts';
 import { liveViewFor, refreshLiveView, streamRunDirectory } from "./lib/live-stream.ts";
 import { openWorkerViewer } from "./lib/worker-view.ts";
 import { paneLines } from "./lib/pane-read.ts";
@@ -33,7 +34,9 @@ import routePicker from "./route-picker.ts";
 import { requireRuntime } from "./require-runtime.ts";
 import { FreshRunRequiredError, GraphStore, roleForNode } from "./store.ts";
 import { attemptDetail, closeAgentList, decodePrefix, isKeyRepeat, noteRegisteredAttempt, refreshAgentList, restoreAgentList, renderAgentDetail, renderCancelConfirmation, reopenAgentList, runningWorkerNames, type AgentListActions, type CancelConfirmation } from "./agent-list.ts";
-import { collectDeadlineMs, collectIntervalMs, needsSweep, serializeCollection, WAKE_ACK_TIMEOUT_MS, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import { collectDeadlineMs, collectIntervalMs, needsSweep, progressAlertsEnabled, serializeCollection, WAKE_ACK_TIMEOUT_MS, WAKE_RETRY_FLOOR_MS, WorkerCollector, type CollectionCandidate, type CollectionLimits } from "./lib/auto-collect.ts";
+import type { AnomalyState } from "./lib/progress-anomaly.ts";
+import type { EpisodeNotice, NotificationSink } from "./lib/progress-episodes.ts";
 import { currentMessage, deliverParked } from './lib/parked-delivery.ts';
 import { lifecycleFor } from './lib/worker-lifecycle.ts';
 import { commandDetails, renderSupervisorMessage, SUPERVISOR_MESSAGE_TYPE, SupervisorMessenger, summaryLine, type SupervisorMessage } from "./lib/supervisor-messages.ts";
@@ -520,6 +523,12 @@ export interface WatchedAgent {
 	readonly paneId: string | null;
 	readonly lastActivity: string | null;
 	readonly vmProgress?: VmProgress;
+	readonly work?: ProgressView['work'];
+	readonly diagnostic?: ProgressView['diagnostic'];
+	readonly validity?: ProgressView['validity'];
+	readonly detailState?: ProgressView['detailState'];
+	readonly capturedAt?: number;
+	readonly progressLabel?: string;
 	readonly recent: readonly string[];
 }
 
@@ -548,6 +557,10 @@ export function watchRun(graphStore: GraphStore, runId: string, audience: 'displ
 	const state = graphStore.getState(runId);
 	const agents = graphStore.agents(runId);
 	const liveness = runLiveness(graphStore, runId);
+	const now = Date.now();
+	let independentReview = false;
+	try { independentReview = graphStore.review(runId) !== undefined; } catch { /* review identity unreadable */ }
+	const supervisorSessionId = graphStore.getRun(runId).supervisor_session_id;
 	const rows: WatchedAgent[] = [];
 	for (const operation of graphStore.operations(runId, true)) {
 		const agent = agents.find((candidate) => candidate.id === operation.agent_id);
@@ -557,9 +570,13 @@ export function watchRun(graphStore: GraphStore, runId: string, audience: 'displ
 		const paneId = agent?.herdr_pane_id ?? null;
 		const rendered = attempt?.outcome ? null : paneId ? paneLines(paneId, WATCH_PANE_LINES) : liveViewFor(attempt?.attemptKey ?? '')?.lines ?? null;
 		const processState = lifecycle?.label ?? 'Unknown';
-		const vmProgress = lifecycle?.timer ? activeProgress(agent, attempt) : undefined;
-		const lastActivity = vmProgress ? renderProgress(vmProgress) : rendered?.at(-1) ?? null;
-		rows.push({ operationId: operation.id, node: operation.node, agentName: agent?.name ?? null, transport: agent?.transport ?? null, processState, detail: lifecycle?.detail, refresh: lifecycle?.refresh, acceptance: attempt?.acceptance ?? null, paneId, lastActivity, recent: rendered ?? [], ...(vmProgress ? { vmProgress } : {}) });
+		const view = lifecycle?.timer && agent?.transport === 'headless' && agent.run_directory
+			? projectWorkerProgress(progressFactsFor(agent, attempt, independentReview, { supervisorSessionId }), now) : undefined;
+		const vmProgress = view?.progress;
+		const lastActivity = view?.summary ?? rendered?.at(-1) ?? null;
+		const observation = view && { capturedAt: view.capturedAt, validity: view.validity, progressLabel: view.compact,
+			detailState: view.detailState, ...(view.work ? { work: view.work } : {}), diagnostic: view.diagnostic };
+		rows.push({ operationId: operation.id, node: operation.node, agentName: agent?.name ?? null, transport: agent?.transport ?? null, processState, detail: lifecycle?.detail, refresh: lifecycle?.refresh, acceptance: attempt?.acceptance ?? null, paneId, lastActivity, recent: rendered ?? [], ...observation, ...(vmProgress ? { vmProgress } : {}) });
 	}
 	return { runId, status: state.status, node: state.currentNode, agents: rows };
 }
@@ -628,7 +645,9 @@ export function renderFollow(view: WatchView, pending = "", confirmation: Cancel
 	if (!view.agents.length) lines.push(view.status === "active" ? "(no running workers; dispatch pending operations to see them here)" : `(run is ${view.status}; nothing is running)`);
 	view.agents.forEach((agent, index) => {
 		const mark = cursorIndex === null ? "" : cursorIndex === index ? "\u203a " : "  ";
-		lines.push(`${mark}${index + 1}. ${agent.agentName ?? agent.operationId} | ${agent.node} | ${agent.processState ?? "unregistered"} | ${agent.lastActivity ?? (agent.paneId ? "(no output yet)" : "(no live output yet)")}`);
+		const priority = agent.progressLabel ? `${agent.progressLabel} | ` : '';
+		const row = `${mark}${index + 1}. ${priority}${agent.agentName ?? agent.operationId} | ${agent.node} | ${agent.processState ?? "unregistered"} | ${agent.lastActivity ?? (agent.paneId ? "(no output yet)" : "(no live output yet)")}`;
+		lines.push(priority ? truncateToWidth(row, width) : row);
 		if (agent.detail) lines.push(...(agent.detail.includes('\n') ? wrapTextWithAnsi(agent.detail, width) : [`     ${agent.detail}`]));
 		for (const recent of agent.recent.slice(-3, -1)) lines.push(`     ${recent}`);
 	});
@@ -1046,12 +1065,32 @@ export function stopAutoCollector(): void {
 	autoCollectorOwns = null;
 }
 
-/**
- * Starts (or reuses) the collector for the calling supervisor. An identified session owns exactly the runs
- * recorded for it; a supervisor without an identity owns the unrecorded runs this process created. Anything
- * else is never read, so two supervisors, or two sessions of one process, never collect one worker.
- */
-export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | undefined, store: () => GraphStore, replaceFailed?: (runId: string) => Promise<void>): WorkerCollector | null {
+/** Check eligibility inside the publication barrier, immediately before accepting a notice. */
+type OrderedProgressNotify = (text: string, eligible: () => boolean) => 'accepted' | 'suppressed' | 'failed';
+
+export function progressNotificationSink(notify: ((text: string, eligible: () => boolean) => ReturnType<NotificationSink['deliver']>) | undefined, env: NodeJS.ProcessEnv = process.env): NotificationSink {
+	return {
+		deliver(notice, eligible) {
+			if (!progressAlertsEnabled(env) || !notify) return 'suppressed';
+			try {
+				return notify(progressNoticeText(notice), eligible) ?? 'suppressed';
+			} catch { return 'failed'; }
+		},
+	};
+}
+
+/** Render observed guidance, never issue a second instruction. */
+function progressNoticeText(notice: EpisodeNotice): string {
+	const label = alarmLabel(notice.anomaly);
+	const verb = notice.kind === "recovery" ? "recovered" : notice.kind === "escalation" ? "escalated" : "needs attention";
+	const { queued, delivered, stop } = notice.adaptive;
+	const guidance = [queued && `queued ${queued}`, delivered && `delivered ${delivered}`, stop && `stop ${stop}`].filter(Boolean).join(' · ');
+	return `worker progress ${verb}: ${label}${guidance ? ` · ${guidance}` : ''}`;
+}
+
+/** Start or reuse a collector only for runs owned by this session (or this identityless process). */
+export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | undefined, store: () => GraphStore,
+	replaceFailed?: (runId: string) => Promise<void>, orderedProgressNotify?: OrderedProgressNotify): WorkerCollector | null {
 	const { sessionId, owner } = collectorOwnerOf(ctx);
 	if (autoCollector && autoCollectorOwner === owner) { autoCollector.start(); return autoCollector; }
 	stopAutoCollector();
@@ -1068,6 +1107,13 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 		}
 		return runIds;
 	};
+	// US-007: the headless owner observes progress on the existing sweep. Classifier state lives in owner
+	// memory; the on-disk episode ledger dedupes notices across views and restarts. The sink is in-session
+	// only (never a synthetic worker result) and is the sole reader of the alert-disable switch.
+	const progressStates = new Map<string, AnomalyState>();
+	// Pi's void ui.notify cannot acknowledge acceptance or serialize with the worker's result rename.
+	// Never fall back to it. An ordered handoff must decline if publication won the race.
+	const progressSink = progressNotificationSink(orderedProgressNotify);
 	const collector = new WorkerCollector({
 		store: store(),
 		runIds: owned,
@@ -1096,6 +1142,7 @@ export function ensureAutoCollector(pi: ExtensionAPI, ctx: ExtensionContext | un
 		active: () => collectorOwnerOf(ctx).owner === owner,
 		idle: () => owned().every((runId) => { try { return !needsSweep(store(), runId); } catch { return true; } }),
 		deadlineMs: collectDeadlineMs(),
+		progress: { owner, sink: progressSink, states: progressStates },
 	}, collectIntervalMs());
 	autoCollector = collector;
 	autoCollectorOwner = owner;
@@ -1501,7 +1548,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					// itself stays synchronous and this is the only place the tool waits.
 					await refreshWatchLiveViews(graphStore, runId);
 					const view = watchRun(graphStore, runId, 'model');
-					progress("watch", { runId, status: view.status, node: view.node, agents: view.agents.map((agent) => ({ agentName: agent.agentName, node: agent.node, processState: agent.processState, detail: agent.detail, lastActivity: agent.lastActivity })) });
+					progress("watch", { runId, status: view.status, node: view.node, agents: view.agents.map(agent => ({
+						agentName: agent.agentName, node: agent.node, processState: agent.processState, detail: agent.detail, lastActivity: agent.lastActivity,
+						capturedAt: agent.capturedAt, validity: agent.validity, detailState: agent.detailState, work: agent.work, diagnostic: agent.diagnostic,
+					})) });
 					return textResult(view);
 				}
 				if (params.op === "dispatch") {

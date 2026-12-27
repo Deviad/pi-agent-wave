@@ -961,8 +961,11 @@ class MandatoryVM(unittest.TestCase):
                     progress.mark('check_return')
                 self.assertTrue(finished.wait(2))
             sequences.append(milestones)
-        self.assertEqual(sequences[0], sequences[1])
-        self.assertEqual(sequences[0], sequences[2])
+        # Coalescing may skip intermediate writes; the terminal cumulative state must not differ.
+        for captured in sequences:
+            self.assertEqual(captured[-1], (6, 'finished', 1))
+            self.assertEqual([s for s, _, _ in captured], sorted({s for s, _, _ in captured}))
+            self.assertTrue(all(a[0] < b[0] for a, b in zip(captured, captured[1:])))
 
     def test_progress_counters_and_slow_or_broken_observer(self):
         import threading
@@ -998,9 +1001,16 @@ class MandatoryVM(unittest.TestCase):
                 resume.set()
                 self.assertTrue(done.wait(2))
             self.assertNotIn(secret, json.dumps(events))
-            self.assertEqual([e['phase'] for e in events], ['preparing', 'indexed', 'rejected', 'correcting',
-                             'reads', 'service', 'service_return', 'check', 'check_return', 'submitted', 'finished'])
+            # Latest-value delivery: intermediate phases may coalesce, but order, terminal
+            # bypass and the cumulative counters survive skipped sequence numbers (M03).
+            order = ['preparing', 'indexed', 'rejected', 'correcting', 'reads', 'service',
+                     'service_return', 'check', 'check_return', 'submitted', 'finished']
+            phases = [e['phase'] for e in events]
+            self.assertEqual(phases[-1], 'finished')
+            self.assertEqual(phases, [p for p in order if p in phases])
+            self.assertTrue(all(a['sequence'] < b['sequence'] for a, b in zip(events, events[1:])))
             final = events[-1]
+            self.assertEqual(final['sequence'], 11)
             self.assertEqual((final['reason'], final['correction'], final['reads'], final['repeats']),
                              ('syntax', True, 8, 1))
         self.assertEqual(*histories)
@@ -1019,7 +1029,12 @@ class MandatoryVM(unittest.TestCase):
                 progress.mark('provider')
                 raise TimeoutError('secret')
             self.assertTrue(done.wait(2))
-        self.assertEqual([e['phase'] for e in events], ['preparing', 'provider', 'failed'])
+        # The terminal failure always reaches disk; coalesced intermediates keep order and counts.
+        phases = [e['phase'] for e in events]
+        self.assertEqual(phases[-1], 'failed')
+        self.assertNotIn('returned', phases)
+        self.assertEqual(phases, [p for p in ['preparing', 'provider', 'failed'] if p in phases])
+        self.assertEqual(events[-1]['sequence'], 3)
         self.assertNotIn('secret', json.dumps(events))
 
     def test_provider_diagnostic_only_accepts_a_fixed_category_or_http_status(self):

@@ -11,10 +11,12 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { GraphStore } from "../store.ts";
 import { Database } from "../sqlite.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
+import { createHash } from "node:crypto";
+import { projectWorkerProgress, progressFactsFor } from "../lib/worker-progress-projection.ts";
 import { setPaneReaderForTests, type PaneReader } from "../lib/pane-read.ts";
 import { renderFollow, renderWatch, watchRun } from "../index.ts";
 import { AGENT_LIST_WIDGET, reopenAgentList, agentListState, attemptDetail, noteRegisteredAttempt, refreshAgentListLiveViews, resetAgentListForTests, type AgentListActions, type CancelRunReport } from "../agent-list.ts";
-import { LIVE_VIEW_UNAVAILABLE, resetLiveViewsForTests } from "../lib/live-stream.ts";
+import { liveViewFor, LIVE_VIEW_UNAVAILABLE, resetLiveViewsForTests } from "../lib/live-stream.ts";
 import { cancelRunWorkers } from "../index.ts";
 import { renderStatus } from "../commands.ts";
 
@@ -387,10 +389,12 @@ test("agent list opens on registered dispatch only", async t => {
 		assert.equal(agentListState().open, true);
 		assert.deepEqual(agentListState().entries.map((e) => [e.number, e.attemptKey]), [[1, planned.attemptKey]]);
 		assert.match(tui.last()![0]!, /^agents \(1\) \| keys: Enter opens the running worker or focuses the list, up\/down move, number then Enter opens by number, s shows or hides settled, r refresh, q close, Esc cancels the run's workers$/);
-		// A headless worker registers no pane, so the row's activity comes from its published stream; this
-		// fixture publishes none, so the row says so rather than naming a capture file.
-		await until(() => tui.last()?.[1]?.includes("no live stream") ?? false);
-		assert.match(tui.last()![1]!, /^1\. worker-1 \| thinker_split \| Running \| local \| run=active \| blocker=unknown \| summary=none \| \(no live stream:/, "a worker that publishes nothing says so in its row");
+		// The compact row prioritizes the missing milestone over the separate stream status.
+		const key = planned.attemptKey;
+		await until(() => liveViewFor(key)?.note === LIVE_VIEW_UNAVAILABLE);
+		assert.equal(liveViewFor(key)?.note, LIVE_VIEW_UNAVAILABLE);
+		assert.match(tui.last()![1]!, /^1\. (?:telemetry unavailable|not_yet_reported) \| worker-1 \| thinker_split \| Running \| local/);
+		assert.doesNotMatch(tui.last()![1]!, /runtime-output|\.ndjson/);
 	} finally { process.env = originalEnv; }
 });
 
@@ -405,6 +409,34 @@ test("a dedicated viewer leaves the inline list available on demand", () => {
 	assert.equal(agentListState().entries[0]?.attemptKey, attemptKey);
 	assert.equal(reopenAgentList(store, tui.ctx, 60, actions), true);
 	assert.equal(agentListState().open, true);
+});
+
+test("US-007: watch formats the shared projection summary with work detail for a headless worker", () => {
+	const dir = mkdtempSync(join(tmpdir(), "watch-work-")); dirs.push(dir);
+	const store = new GraphStore({ dbPath: join(dir, "graph.db") });
+	const { runId, operationId } = newRun(store, "watch-work");
+	const operation = store.getOperation(operationId);
+	const name = "worker-work";
+	const runDir = join(dir, "runs", "delegate-graph-herdr-watch-work");
+	const attemptDir = join(runDir, "acpx", name); mkdirSync(attemptDir, { recursive: true });
+	const cancelScript = join(attemptDir, "cancel-acpx.sh"); writeFileSync(cancelScript, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId, role: roleOf(operation.node), modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel: "openai-codex/gpt-5.6-sol", agent: "codex" });
+	const agentId = store.registerAgent({ runId, runDirectory: runDir, name, node: operation.node, role: roleOf(operation.node), transport: "headless", selectedModel: "openai-codex/gpt-5.6-sol", modelAttempt: operation.model_attempt, acpAgent: "codex", acpxRecordId: identity.sessionName, acpxSessionId: identity.sessionName, acpxState: "alive", acpxAttemptKey: identity.attemptKey, agentFsSessionId: identity.agentFsSession, agentFsDbPath: join(attemptDir, "delta.db"), acpxCancelScript: cancelScript, currentTask: operation.task });
+	store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(runId).digest, agentId });
+	const attemptKey = identity.attemptKey;
+	const attempt = createHash("sha256").update(attemptKey).digest("hex");
+	const NOW = Date.now();
+	const realNow = Date.now;
+	Date.now = () => NOW;
+	try {
+		writeFileSync(join(attemptDir, "vm-progress.json"), JSON.stringify({ attempt, sequence: 4, phase: "provider", at: NOW - 5000, calls: 2, snapshot: "indexed", reads: 8, repeats: 1, correction: true, reason: "syntax" }), { mode: 0o600 });
+		writeFileSync(join(attemptDir, "vm-work.json"), JSON.stringify({ version: 1, attempt, sequence: 4, inspection: "v2", lastWork: { at: NOW - 3000, kind: "content_changed" }, active: null, tools: { workspaceEdit: { started: 2, ok: 2, blocked: 0, failed: 0, replayed: 0 } }, remaining: { readBytes: null, repositoryBytes: null, checks: 3, milliseconds: null, providerCalls: 5, outputTokens: null }, repeat: { kind: "none", consecutive: 0, since: null }, adaptive: null }), { mode: 0o600 });
+		const agent = store.agents(runId).find(a => a.acpx_attempt_key === attemptKey);
+		const view = projectWorkerProgress(progressFactsFor(agent, store.runtimeAttempt(attemptKey), false), NOW);
+		assert.ok(view.work, "the work detail joined");
+		assert.match(view.summary, /work 3s ago/);
+		assert.equal(watchRun(store, runId).agents[0].lastActivity, view.summary, "watch formats the shared projection summary");
+	} finally { Date.now = realNow; store.close(); }
 });
 
 test("registered attempts append without renumbering or replacing selection", async () => {

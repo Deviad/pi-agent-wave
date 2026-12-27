@@ -1,4 +1,4 @@
-import { activeProgress, renderProgress } from './lib/vm-progress.ts';
+import { projectWorkerProgress, progressFactsFor } from './lib/worker-progress-projection.ts';
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -122,8 +122,12 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 	const state = store.getState(runId);
 	const frozen = store.policy(runId);
 	const policy = modelPolicyLabel(frozen.input);
-	const workspace = store.getRun(runId).workspace_root;
+	const { workspace_root: workspace, supervisor_session_id: supervisorSessionId } = store.getRun(runId);
 	const agents = store.agents(runId);
+	// One captured instant per draw so every progress line ages the same snapshot identically.
+	const now = Date.now();
+	let independentReview = false;
+	try { independentReview = store.review(runId) !== undefined; } catch { /* review identity unreadable */ }
 	const operations = store.next(runId).operations;
 	const liveness = runLiveness(store, runId, options.processes ?? readProcessTable);
 	const originalBlocker = blockerFor(store, runId);
@@ -169,8 +173,8 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 					liveness: evidence, advice: store.parkedAdvice(attempt.attemptKey), blocker: originalBlocker, diagnosis: attemptDiagnosis(store.dbPath, attempt, options.audience) });
 				byOperation.set(operation.id, lifecycle.label);
 				if (attempt.agentId) byAgent.set(attempt.agentId, lifecycle.label);
-				if (worker?.run_directory && lifecycle.timer) {
-					lines.push(`${operation.id} | ${renderProgress(activeProgress(worker, attempt))}`);
+				if (worker?.transport === 'headless' && worker.run_directory && lifecycle.timer) {
+					lines.push(`${operation.id} | ${projectWorkerProgress(progressFactsFor(worker, attempt, independentReview, { supervisorSessionId }), now).summary}`);
 				}
 				lines.push(`${operation.id} | process=${lifecycle.label} | acceptance=${attempt.acceptance}${lifecycle.compact ? '\n' : ' | '}${lifecycle.detail} | cleanup=${attempt.cleanup} | candidate=${attempt.candidateId ?? "-"} | capture=${attempt.observation?.captureStatus ?? "-"} | notify=${collection.notifiedAt ?? "-"} | collect=${collection.attempts} | session=${attempt.observation?.sessionOrigin ?? "-"} | decision=${attempt.decision?.decision ?? "-"}`);
 			}

@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vm_diagnostic import DETAIL_HINTS, HINTS, PROVIDER_FAILURE, broker_code
-from vm_progress import activity, mark, tracking, provider_call
+from vm_progress import activity, mark, tracking, provider_call, work_begin, work_complete, work_inspection, work_offered
 from vm_draft import begin, preview, publish
 from vm_proposal_facts import ProposalFacts
 from vm_proposal import CatalogFailure, ProposalDeadline, Rejection, schema, decode
@@ -83,6 +83,17 @@ class AdaptiveStop(Exception):
     """Host control flow only. Never parsed from model text."""
 
 
+def offered_tools(policy):
+    """Work-detail subset of the effective vm-tools.mjs catalog."""
+    methods = [method for method, flag in (('readInput', 'readInput'), ('readFiles', 'reads'),
+               ('readOutput', 'readOutput'), ('runCheck', 'check')) if policy.get(flag)]
+    if policy.get('workspace') and policy.get('inspectionV2') and policy.get('readOnly') is False:
+        methods.extend(('workspaceRead', 'workspaceEdit'))
+        if policy.get('check'):
+            methods.append('workspaceRun')
+    return methods
+
+
 def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=None, events=None):
     provider, model = spec['model'].split('/', 1)
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'PI_CODING_AGENT_DIR') if key in os.environ}
@@ -131,7 +142,9 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ProposalDeadline()
-    mark('provider')
+    if instruction == 'handoff_requested':
+        work_offered(offered_tools(policy))
+    mark('provider', controller=events)
     draft = begin(provider_call(), native, env)
     try:
         request_value = json.loads(payload)
@@ -160,7 +173,7 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
         message = result.stderr.removesuffix('\n')
         raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
     result.check_returncode()
-    mark('returned')
+    mark('returned', controller=events)
     try:
         message = assistant_message(result.stdout, provider, model)
     except Rejection:
@@ -399,6 +412,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                                 workspace=workspace, retain=retain)
         if workspace is not None:
             payload.update(workspaceReplies=[])
+    if not preview:
+        work_inspection('v2' if inspection is not None else 'legacy')
     seen = set()
     if not preview:
         mark('indexed' if indexed else 'inline')
@@ -454,6 +469,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 if policy['readInput']:
                     instructions += (' Use read_input for inputInventory keys without spending checks.'
                                      ' Start with cursor=null; use nextCursor and a fresh id for each page.')
+            if not preview:
+                work_offered(offered_tools(policy), inspection.balances() if inspection else None)
             calls += 1
             if control:
                 instructions += (' Only the current step is authorized. parentContext supplies constraints, not scope. Do not implement deferredCriteria. '
@@ -499,25 +516,37 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             if workspace is not None:
                 pages.update(dict.fromkeys(('workspaceRead', 'workspaceEdit', 'workspaceRun'), 'workspaceReplies'))
             if method in pages:
-                if guard:
-                    guard(method)
-                limit = spec.get('workflow', {}).get('inputBudget')
-                if limit is not None:
-                    # Reserve the next tool catalog, delivery instructions and a blocked
-                    # reply before a check starts or a reader commits any bytes.
-                    catalog = json.dumps(schema(spec, deadline, policy=policy)).encode()
-                    headroom = limit - len(request.encode()) - len(instructions.encode()) - len(catalog) - 4096
-                    required = inspection.delivery_bound(method, arguments)
-                    context_full = required > 0 and headroom < required
-                if context_full:
-                    reply = dict(version=2, id=arguments['id'], kind='blocked', code='budget_exhausted',
-                                 resource='providerContext', nextStep='Finish with existing evidence and report gaps.')
-                else:
+                invoked = False
+                try:
                     if guard:
                         guard(method)
-                    reply = inspection.invoke(method, arguments)
-                    if workspace is not None:
-                        guard(method)
+                    limit = spec.get('workflow', {}).get('inputBudget')
+                    if limit is not None:
+                        # Reserve the next tool catalog, delivery instructions and a blocked
+                        # reply before a check starts or a reader commits any bytes.
+                        catalog = json.dumps(schema(spec, deadline, policy=policy)).encode()
+                        headroom = limit - len(request.encode()) - len(instructions.encode()) - len(catalog) - 4096
+                        required = inspection.delivery_bound(method, arguments)
+                        context_full = required > 0 and headroom < required
+                    if context_full:
+                        reply = dict(version=2, id=arguments['id'], kind='blocked', code='budget_exhausted',
+                                     resource='providerContext', nextStep='Finish with existing evidence and report gaps.')
+                        work_begin(method, deadline_at=inspection.deadline_at())
+                        work_complete(method, 'blocked', None, inspection.balances())
+                    else:
+                        if guard:
+                            guard(method)
+                        invoked = True
+                        reply = inspection.invoke(method, arguments)
+                        if workspace is not None:
+                            guard(method)
+                except Exception:
+                    # A denial before invoke is still one blocked dispatch; invoke
+                    # records its own outcome, and the exception always propagates.
+                    if not invoked:
+                        work_begin(method, deadline_at=inspection.deadline_at())
+                        work_complete(method, 'blocked', None, inspection.balances())
+                    raise
                 history = payload[pages[method]]
                 if reply not in history:
                     history.append(reply)
@@ -540,6 +569,9 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     append_slice(item, source, pending, keys)
             except ValueError as error:
                 reason = broker_code(error)
+                if not inspection:
+                    key = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+                    work_complete('readFiles', 'blocked', dict(key=key, reason=reason), {})
                 if reason not in ('snapshot.unknown-key', 'snapshot.invalid-offset'):
                     raise
                 namespace = None
@@ -563,6 +595,11 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 else:
                     hint += HINTS[reason] if remaining_reads else 'No reads remain. Use the existing payload.'
                 continue
+            if not inspection:
+                items = [(hashlib.sha256(item['read'].encode()).hexdigest(),
+                          (item['offset'], len(source[item['read']][item['offset']:item['offset'] + 8192])))
+                         for item in content]
+                work_complete('readFiles', 'ok', dict(signal='ranges', items=items), {})
             duplicates = len(content) - (len(pending) - len(slices))
             slices[:] = pending
             seen = keys
@@ -589,8 +626,21 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 raise ValueError('invalid or exhausted check')
             mark('check')
             publish('check', program)
-            observation = check(program)
+            def balances():
+                return dict(checks=3 - len(checks), milliseconds=max(0, int((deadline - time.monotonic()) * 1000)))
+
+            work_begin('runCheck')
+            try:
+                observation = check(program)
+            except Exception:
+                work_complete('runCheck', 'failed', None, balances())
+                raise
             checks.append(dict(observation, program=program))
+            status = observation.get('status')
+            work_complete('runCheck', 'ok', dict(signal='check', revision=0,
+                          key=hashlib.sha256(('runCheck:' + program).encode()).hexdigest(),
+                          **{'class': 'zero' if type(status) is int and status == 0 else 'nonzero' if type(status) is int else 'unknown'}),
+                          balances())
             publish('check_return', json.dumps(observation))
             mark('check_return')
             continue

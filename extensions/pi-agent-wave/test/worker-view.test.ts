@@ -1,7 +1,8 @@
 import test from 'node:test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,6 +63,44 @@ test('read-only viewer follows publication until capture; status agrees without 
 	store.decideRuntimeCandidate({ attemptKey, decision: 'rejected', reason: 'sensitive-canary' });
 	assert.equal(blockerFor(store, runId), `rejected ${operation.id}`);
 	assert.doesNotMatch(renderStatus(store, runId), /sensitive-canary/);
+});
+
+test('US-007: the viewer renders the projection work detail and warning, and never claims an episode', { timeout: 15000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), 'wave-view-work-'));
+	const dbPath = join(root, 'graph.db');
+	const store = new GraphStore({ dbPath });
+	t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+	const model = 'openai-codex/gpt-5.6-sol';
+	const { runId } = store.initRun('viewer-work', 'build', 'Plan', {
+		input: { kind: 'model', model, reason: 'test' },
+		routes: [{ role: 'thinker', tier: 'exact', chain: [model], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null }],
+	});
+	const operation = store.next(runId).operations[0];
+	const identity = createHeadlessAcpxAttemptIdentity({ runId, operationId: operation.id, role: 'thinker', modelAttempt: 0, transientAttempt: 0, selectedModel: model, agent: 'codex' });
+	const attemptKey = identity.attemptKey;
+	const runDir = join(root, 'runs', 'delegate-graph-herdr-work');
+	const folder = join(runDir, 'acpx', 'planner');
+	mkdirSync(folder, { recursive: true });
+	const agentId = store.registerAgent({ runId, runDirectory: runDir, name: 'planner', node: operation.node, role: 'thinker', transport: 'headless', currentTask: operation.task,
+		acpAgent: identity.agent, acpxRecordId: 'record', acpxSessionId: 'session', acpxState: 'alive', acpxAttemptKey: attemptKey,
+		agentFsSessionId: 'session', agentFsDbPath: join(root, 'delta.db'), acpxCancelScript: join(folder, 'cancel.sh') });
+	store.beginRuntimeAttempt({ identity, sessionId: 'session', requestId: null, policyDigest: store.policy(runId).digest, agentId });
+	const attempt = createHash('sha256').update(attemptKey).digest('hex');
+	const now = Date.now();
+	writeFileSync(join(folder, 'vm-progress.json'), JSON.stringify({ attempt, sequence: 4, phase: 'provider', at: now - 5000, calls: 2, snapshot: 'indexed', reads: 8, repeats: 1, correction: true, reason: 'syntax' }), { mode: 0o600 });
+	writeFileSync(join(folder, 'vm-work.json'), JSON.stringify({ version: 1, attempt, sequence: 4, inspection: 'v2', lastWork: { at: now - 3000, kind: 'content_changed' }, active: null, tools: { workspaceEdit: { started: 2, ok: 2, blocked: 0, failed: 0, replayed: 0 } }, remaining: { readBytes: null, repositoryBytes: null, checks: 3, milliseconds: null, providerCalls: 5, outputTokens: null }, repeat: { kind: 'none', consecutive: 0, since: null }, adaptive: null }), { mode: 0o600 });
+	const viewer = spawn(process.execPath, ['--experimental-strip-types', fileURLToPath(new URL('../scripts/worker-view.ts', import.meta.url))], {
+		env: { WAVE_VIEW_DB: dbPath, WAVE_VIEW_KEY: attemptKey },
+	});
+	t.after(() => { if (viewer.exitCode === null) viewer.kill(); });
+	let out = '', saw = false;
+	for await (const chunk of viewer.stdout.setEncoding('utf8')) {
+		out += chunk;
+		if (/call 2/.test(out) && /checks left 3/.test(out)) { saw = true; break; }
+	}
+	viewer.kill();
+	assert.ok(saw, 'the viewer renders the projection work detail from the same shared projection');
+	assert.doesNotMatch(out, /episode claimed|notification delivered/, 'the viewer never claims episodes or notifies');
 });
 
 test('viewer starts unfocused once across resume, never passes task or identity into shell', async () => {
