@@ -30,6 +30,17 @@ def latest_transcript_with(states, kind, attempts=200):
     raise AssertionError(f'{kind} never became visible in the latest transcript snapshot')
 
 
+def wait_for_finished_progress(folder):
+    """Keep the fixture alive until the asynchronous writer replaces its terminal base."""
+    import time
+    milestone = folder / 'vm-progress.json'
+    for _ in range(200):
+        if milestone.exists() and json.loads(milestone.read_bytes())['phase'] == 'finished':
+            return
+        time.sleep(0.01)
+    raise AssertionError('missing final progress snapshot before teardown')
+
+
 def transcript_boundary(folder, digest):
     """Keep every atomic publication for the TS reader, including intermediate redactions."""
     import io
@@ -906,14 +917,7 @@ class MandatoryVM(unittest.TestCase):
                 with self.assertRaises(OSError):
                     os.get_blocking(writers[-1])
 
-            # tracking() queues the final write without waiting for it. Keep the fixture alive.
-            milestone = path.with_name('vm-progress.json')
-            for _ in range(200):
-                if milestone.exists() and json.loads(milestone.read_bytes())['phase'] == 'finished':
-                    break
-                time.sleep(0.01)
-            else:
-                self.fail('missing final progress snapshot before teardown')
+            wait_for_finished_progress(path.parent)
 
     def test_activity_discards_stale_calls_and_retains_only_latest(self):
         import vm_progress as progress
@@ -2073,6 +2077,7 @@ raise SystemExit(7)'''
             self.assertIn('node-check', check['output'])
             self.assertIn('shell-check', check['output'])
             self.assertIn('checks', json.loads((root / 'vm.execution').read_bytes()))
+            wait_for_finished_progress(root)
 
     def test_applied_review(self):
         self.run_attempt(True, applied=True)
