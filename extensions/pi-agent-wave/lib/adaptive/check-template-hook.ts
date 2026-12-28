@@ -33,6 +33,10 @@ sys.exit(status)
 `;
 const mutant = reference.replace('sys.exit(status)', 'sys.exit(0)');
 
+// Canonical RED sample and GREEN reference embedded by catalog obligation facts.
+export const hookTestSource = sample;
+export const hookReferenceSource = reference;
+
 // Exercise the submitted test only in a guest scratch tree. Never import project code into the verifier.
 const common = `import sys
 sys.path = [p for p in sys.path if p.startswith('/usr/')]

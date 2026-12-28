@@ -1,5 +1,6 @@
 import { materialize } from '../adaptive/check-catalog.ts';
 import { timerTestSource } from '../adaptive/check-template-timer.ts';
+import { hookReferenceSource, hookTestSource } from '../adaptive/check-template-hook.ts';
 import { fixtureDigest } from '../adaptive/approval-proposal.ts';
 import type { PlanAuthority, TemplateProof } from '../adaptive/automatic-contract.ts';
 import { canonical } from '../runtime-results.ts';
@@ -38,22 +39,22 @@ const timerFacts: Record<string, TemplateFacts> = {
 	},
 	'hook-red': {
 		kind: 'test', symbol: 'test_hook_command_timer', action: 'create',
-		required: 'Define test_hook_command_timer(tmp_path) exercising exit codes 0 and 37 of scripts/time-hook-command.py --lane base --output PATH -- CMD',
+		required: `Write tests/architecture/test_hook_command_timer.py with this exact canonical test source (each literal \\n below means a newline; exact argv order --output PATH --lane base -- CMD: ${hookTestSource.trim().replace(/\n/g, '\\n')}`,
 		cases: [
-			{ id: 'codes-0-37', input: 'time-hook-command.py invoked with child exiting 0 and child exiting 37', expect: 'returncode equals 0 and 37 respectively' },
-			{ id: 'red-when-absent', input: 'scripts/time-hook-command.py missing from repository', expect: 'test invokes target and fails (proof exits 1)' },
+			{ id: 'codes-0-37', input: 'argv [sys.executable, str(script), "--output", str(tmp_path / str(code)), "--lane", "base", "--", sys.executable, "-c", f"raise SystemExit({code})"] for code in (0, 37)', expect: 'assert result.returncode == code (returncode equals 0 and 37 respectively)' },
+			{ id: 'red-when-absent', input: 'scripts/time-hook-command.py missing from repository; run subprocess without pre-checking existence or skipping', expect: 'subprocess runs then assert raises AssertionError after script launch attempt (proof audit sees script and exits 42; proof itself exits 1)' },
 		],
-		exclusions: ['scripts/time-hook-command.py implementation (owned by the lasting unit)', 'External packages and network access'],
+		exclusions: ['scripts/time-hook-command.py implementation (owned by the lasting unit)', 'External packages, network access or --lane before --output order'],
 	},
 	'hook-green': {
 		kind: 'implementation', symbol: 'main', action: 'create',
-		required: 'Preserve literal argv, cwd, environment, stdio and status; write exclusive 0600 JSON (lane, elapsed_ns, exit_code); refuse existing and in-repository outputs before launch',
+		required: `Implement scripts/time-hook-command.py with this exact reference contract (each literal \\n below means a newline; exact CLI order --output PATH --lane base -- COMMAND with sys.argv[1]="--output", sys.argv[2]=output path, sys.argv[3]="--lane", sys.argv[4]=lane, sys.argv[5]="--", sys.argv[6:]=child argv): ${hookReferenceSource.trim().replace(/\n/g, '\\n')}`,
 		cases: [
-			{ id: 'literal-boundary', input: 'argv containing spaces, $HOME, globs and special characters after --', expect: 'child receives exact literal argv, cwd and environment; status preserved' },
-			{ id: 'private-json', input: 'valid --output outside repository', expect: 'exclusive 0600 JSON with lane, elapsed_ns and exit_code matching child' },
-			{ id: 'refuse-unsafe-output', input: '--output already exists or is inside repository', expect: 'refuse before child execution without overwriting existing bytes' },
+			{ id: 'literal-boundary', input: 'hook invoked as --output <out> --lane base -- <child argv> with child argv containing "", "a b", "$HOME", "*", "--"', expect: 'child receives exact argv, cwd, env and stdin; stdout/stderr pass through unchanged; hook exits with child status' },
+			{ id: 'private-json', input: '--output PATH --lane base -- CMD with PATH outside repository root Path(__file__).resolve().parents[1] and not existing', expect: 'exclusive 0600 regular JSON file <=512 bytes with only lane ("base"), elapsed_ns (int from time.monotonic_ns before/after child) and exit_code (int), no duplicate keys' },
+			{ id: 'refuse-unsafe-output', input: '--output PATH --lane base -- CMD where PATH already exists or resolves inside repository root', expect: 'exit code > 0 before launching child; empty stdout; stderr with no Traceback or private/canary text; existing bytes/mode and nonexistence of internal path unchanged' },
 		],
-		exclusions: ['Editing tests/architecture/test_hook_command_timer.py (owned by the RED unit)', 'Host shell evaluation or non-stdlib dependencies'],
+		exclusions: ['Editing tests/architecture/test_hook_command_timer.py (owned by the RED unit)', 'Shell evaluation or putting --lane before --output'],
 	},
 };
 
