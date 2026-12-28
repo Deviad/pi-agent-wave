@@ -14,9 +14,11 @@ import { renderCapsule, sourceObservation, workflowOwnership, type SourceOutputs
 import { freezeWindows } from './lib/workflow-window.ts';
 import { acceptedPlans } from './lib/adaptive/step-plan-validator.ts';
 import type { AdaptiveBuild } from './lib/adaptive/build-policy-resolver.ts';
-import { environmentDigest, initializeAutomatic, proposalFor, validateAuthority } from './lib/adaptive/automatic-init.ts';
-import { acceptedPayload, automaticSchemaSql, bindOperation, compileRetained, frozenDecision, verifyOperation } from './lib/adaptive/automatic-graph.ts';
-import type { CompiledSlice, ProofUnit } from './lib/adaptive/automatic-contract.ts';
+import { environmentDigest, initializeAutomatic, proposalFor, sealedLedger, validateAuthority } from './lib/adaptive/automatic-init.ts';
+import { findingUnits, markedRepairSelectionText } from './lib/implementation-spec/repair.ts';
+import { acceptedPayload, retainedDesign, automaticSchemaSql, bindOperation, compileRetained, frozenDecision, verifyOperation } from './lib/adaptive/automatic-graph.ts';
+import type { Obligation } from './lib/implementation-spec/obligations.ts';
+import type { CompiledSlice, PlanAuthority, ProofUnit } from './lib/adaptive/automatic-contract.ts';
 import { automaticView, projectionScope, type AutomaticFacts } from './lib/adaptive/automatic-view.ts';
 import { captureReplayPin, requireReplacement, verifyUnlaunched } from './lib/adaptive/replay-grant.ts';
 import { preflightRepair, repairAssignment, selectRepairProofs } from './lib/adaptive/repair-plan.ts';
@@ -88,7 +90,16 @@ interface ParkedAdvice {
 	reason: AdviceReason | null;
 }
 
+import { correctPlan } from './lib/implementation-spec/correction.ts';
+import { compileInitialV1, initialV1Envelope } from './lib/implementation-spec/dispatch.ts';
+import { compileSlices, readOrdinary } from './lib/implementation-spec/ordinary.ts';
+import { catalogObligations } from './lib/implementation-spec/catalog-obligations.ts';
+
 export interface StoreOptions {
+	/** Private offline rehearsal only; never read from tool parameters. */
+	prepareSpecifications?: true;
+	v1Manifests?: Record<string,unknown>;
+	specificationCatalog?: (authority: PlanAuthority) => readonly Obligation[];
 	dbPath?: string;
 	now?: () => Date;
 	random?: () => number;
@@ -442,7 +453,13 @@ export class GraphStore {
 		return new GraphStore({ dbPath }, VIEWING);
 	}
 
+	private readonly prepareSpecifications: boolean;
+	private readonly v1Manifests: StoreOptions['v1Manifests'];
+	private readonly specificationCatalog: StoreOptions['specificationCatalog'];
 	constructor(options: StoreOptions = {}, mode?: typeof RECONCILIATION | typeof VIEWING) {
+		this.prepareSpecifications = options.prepareSpecifications === true;
+		this.v1Manifests = structuredClone(options.v1Manifests);
+		this.specificationCatalog = options.specificationCatalog;
 		this.dbPath = options.dbPath ?? process.env.DELEGATE_GRAPH_DB ?? DEFAULT_DB_PATH;
 		this.now = options.now ?? (() => new Date());
 		this.random = options.random ?? Math.random;
@@ -1538,14 +1555,19 @@ export class GraphStore {
 
 	previewBuild(story: string, task: string, policy: ResolvedPolicy, options: RunInitializationOptions) {
 		const {root,dispatchRoot} = this.validateRunInitialization(story, 'build', task, policy, undefined, options);
-		const {decision} = initializeAutomatic({dbPath:this.dbPath, root:root ? null : dispatchRoot, graph:'build', options,
+		const {decision, adaptiveBuild} = initializeAutomatic({dbPath:this.dbPath, root:root ? null : dispatchRoot, graph:'build', options,
 			story, task, inputs:parseRunInputs(options.inputs ?? []), policyDigest:policyDigest(policy),
 			windows:options.reviewPaths ? {} : freezeWindows(policy.routes.flatMap(route => route.chain)),
 			chain:policy.routes.find(route => route.role === 'implementer')?.chain ?? []}, false);
 		const {mode,sealed} = decision;
 		const display = automaticView({mode:mode.effectiveMode, reason:mode.reason, storyId:sealed?.authority.units[0]?.storyId,
 			steps:[], pending:sealed?.pending.length ?? 0, recovery:mode.recovery ? 'allowed' : 'off'});
-		return {status:'ready',display,mode,preparationId:sealed?.id,
+		const obligations = decision.sealed && options.implementationSpec !== false && options.workspaceModel !== 'branch' ?
+			this.specificationCatalog ? undefined : catalogObligations(decision.sealed.authority) : undefined;
+		const implementationSpec = (sealed?.implementationSpecVersion === 1 || obligations) ? 'automatic' : adaptiveBuild ?
+			(adaptiveBuild.version === 1 && options.implementationSpec !== false && (options.v1Manifests || this.v1Manifests) && options.workspaceModel !== 'branch' ? 'v1' : undefined) :
+			(options.implementationSpec !== false && !options.reviewPaths && !adaptiveBuild ? 'ordinary' : undefined);
+		return {status:'ready',display,mode,implementationSpec,preparationId:sealed?.id,
 			obligations:sealed?.criteria.map(({id,storyId,start,end,kind}) => ({id,storyId,start,end,kind}))};
 	}
 
@@ -1571,6 +1593,25 @@ export class GraphStore {
 		const {decision, adaptiveBuild, inputs} = initializeAutomatic({dbPath:this.dbPath, root:root ? null : dispatchRoot,
 			graph, options, task, story, inputs:declared, policyDigest:policyDigest(policy), windows:resources?.windows ?? {},
 			chain:policy.routes.find(route => route.role === 'implementer')?.chain ?? []}, true);
+		if (this.specificationCatalog && options.implementationSpec !== false) {
+			if (!decision.sealed || this.prepareSpecifications) throw new Error('SPEC_UNSUPPORTED_MODE');
+			const obligations = this.specificationCatalog(structuredClone(decision.sealed.authority));
+			decision.sealed = {...decision.sealed,implementationSpecVersion:1,obligations:structuredClone(obligations)};
+			sealedLedger(decision.sealed);
+		} else if (decision.sealed && options.implementationSpec !== false && options.workspaceModel !== 'branch') {
+			const obligations = catalogObligations(decision.sealed.authority);
+			if (obligations) {
+				const base = decision.sealed;
+				try {
+					const candidate = {...base,implementationSpecVersion:1 as const,obligations:structuredClone(obligations)};
+					sealedLedger(candidate);
+					decision.sealed = candidate;
+				} catch (error) {
+					decision.sealed = base;
+					if (options.implementationSpecRequired ?? options.implementationSpec === true) throw error;
+				}
+			}
+		}
 		if (adaptiveBuild && !inputs.length) throw new Error('[adaptive_build] Freeze named check fixtures at initialization');
 		if (!options.reviewPaths && (options.previousRunId !== undefined || options.evidenceOnly !== undefined)) throw new Error("review options require reviewPaths");
 		if (options.reviewPaths && (graph !== "build" || root || !dispatchRoot)) throw new Error("independent review requires repository build mode");
@@ -1628,7 +1669,29 @@ export class GraphStore {
 				}
 				validateAuthority(decision.sealed);
 			}
-			const marker = decision.sealed ? {automaticDigest:runtimeDigest(decision)} : {};
+			if (this.prepareSpecifications && (!workspace.buildTree || !resources || adaptiveBuild || options.hostServices?.length ||
+				(process.env.PI_WAVE_VM_NETWORK ?? 'offline') !== 'offline')) throw new Error('SPEC_UNSUPPORTED_MODE');
+			let marker: Record<string, unknown> = decision.sealed ? {automaticDigest:runtimeDigest(decision)} : {};
+			const requiredSpec = options.implementationSpecRequired ?? options.implementationSpec === true;
+			const manifests = options.v1Manifests ?? this.v1Manifests;
+			const validManifests = Boolean(manifests && typeof manifests === 'object' && !Array.isArray(manifests) && Object.keys(manifests).length);
+			if (decision.sealed) {
+				if (sealedLedger(decision.sealed)) {
+					if (workspace.workspaceModel !== 'projection') throw new Error('SPEC_UNSUPPORTED_MODE');
+				} else if (requiredSpec) throw new Error('SPEC_UNSUPPORTED_MODE');
+			} else if (adaptiveBuild) {
+				if (options.implementationSpec !== false) {
+					if (workspace.buildTree && workspace.workspaceModel === 'projection' && resources && !review && adaptiveBuild.version === 1 && validManifests) {
+						marker = {v1SpecVersion:1,v1Manifests:structuredClone(manifests)};
+					} else if (requiredSpec) throw new Error('SPEC_UNSUPPORTED_MODE');
+				}
+			} else if (options.implementationSpec !== false && workspace.buildTree && resources && !review) {
+				marker = {ordinarySpecVersion:1};
+			} else if (requiredSpec || this.prepareSpecifications && (!workspace.buildTree || !resources || Boolean(review))) {
+				throw new Error('SPEC_UNSUPPORTED_MODE');
+			} else if (this.prepareSpecifications) {
+				marker = {ordinarySpecVersion:1};
+			}
 			const frozen = { ...definition, ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
@@ -1676,9 +1739,143 @@ export class GraphStore {
 			pending:sealed?.pending.length ?? 0, recovery:repair ? 'repair' : replay ? 'reverify' : mode.recovery ? 'allowed' : 'off'};
 	}
 
+	private specificationGraph(runId: string) {
+		const row = this.db.query<{definition_json:string;sha256:string},[string]>('SELECT definition_json,sha256 FROM graphs WHERE run_id=?').get(runId);
+		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) throw new Error('SPEC_BINDING_STALE');
+		const graph: {ordinarySpecVersion?:number;v1SpecVersion?:number;v1Manifests?:Record<string,unknown>;buildTree?:BuildTree;autonomousWorkflow?:unknown;adaptiveBuild?:AdaptiveBuild;review?:Review} = JSON.parse(row.definition_json);
+		return graph;
+	}
+
+	v1Specifications(runId: string) {
+		const graph = this.specificationGraph(runId);
+		if (!Object.hasOwn(graph,'v1SpecVersion') && !Object.hasOwn(graph,'v1Manifests')) return;
+		if (graph.v1SpecVersion !== 1 || !graph.v1Manifests || !graph.adaptiveBuild || graph.review || !graph.buildTree ||
+			!graph.autonomousWorkflow || graph.buildTree.branch || frozenDecision(this.db,runId)?.sealed) throw new Error('SPEC_BINDING_STALE');
+		return graph.v1Manifests;
+	}
+
+	previewV1(attemptKey: string) {
+		const attempt = this.runtimeAttempt(attemptKey);
+		const {runId,candidateId} = attempt;
+		const answer = attempt.candidate?.answer;
+		const manifests = this.v1Specifications(runId);
+		const policy = this.adaptiveBuild(runId);
+		if (!manifests || !policy || !answer || !candidateId || attempt.supersededAt || this.getOperation(attempt.operationId).node !== 'thinker_plan') throw new Error('SPEC_BINDING_STALE');
+		return compileInitialV1(new RuntimeContentStore(this.dbPath).read(answer,128*1024).toString('utf8'),candidateId,manifests,policy,this.runInputs(runId));
+	}
+
+	private v1Binding(op: OperationRow) {
+		if (op.node !== 'implement' || op.round !== 1 || op.fix_iteration !== 0 || !this.v1Specifications(op.run_id)) return;
+		const row = this.retainedPlanner(op.run_id);
+		const plan = this.previewV1(row.attempt_key);
+		const binding = plan.bindings.find(b => b.request.slice.id === op.slice_id);
+		if (!binding || canonical(plan.payload) !== canonical(JSON.parse(row.payload_json)) || op.task !== binding.request.slice.task ||
+			canonical(binding.request.slice.ownedPaths) !== canonical(JSON.parse(op.owned_paths_json))) throw new Error('SPEC_BINDING_STALE');
+		return binding;
+	}
+
+	v1Envelope(op: OperationRow, model: string) {
+		const binding = this.v1Binding(op);
+		return binding && initialV1Envelope(binding.request,binding.digest,model);
+	}
+
+	ordinaryMarked(runId: string) {
+		const graph = this.specificationGraph(runId);
+		if (!Object.hasOwn(graph,'ordinarySpecVersion')) return false;
+		if (graph.ordinarySpecVersion !== 1 || !graph.buildTree || !graph.autonomousWorkflow || graph.adaptiveBuild || graph.review) throw new Error('SPEC_UNSUPPORTED_MODE');
+		return true;
+	}
+
+	previewOrdinary(attemptKey: string) {
+		const attempt = this.runtimeAttempt(attemptKey);
+		const {runId,candidateId} = attempt;
+		const answer = attempt.candidate?.answer;
+		if (!this.ordinaryMarked(runId) || !answer || !candidateId || attempt.supersededAt || this.getOperation(attempt.operationId).node !== 'thinker_plan') throw new Error('SPEC_BINDING_STALE');
+		const text = new RuntimeContentStore(this.dbPath).read(answer,128*1024).toString('utf8');
+		const proposal = readOrdinary(text);
+		const slices = slicesFromPayload(proposal);
+		assertDisjointOwnership(slices);
+		const plan = compileSlices({mode:this.workspaceModel(runId),candidateId,baseline:runtimeDigest(this.buildTree(runId)),
+			source:this.getRun(runId).task,slices},proposal.design);
+		return {...plan,slices:proposal.slices};
+	}
+
+	private verifyCodingScope(op: OperationRow) {
+		if (op.node !== 'implement') return;
+		this.scopedOperation(op);
+		this.v1Binding(op);
+		const sealed = frozenDecision(this.db,op.run_id)?.sealed;
+		if (sealed && sealedLedger(sealed)) this.automaticOperation(op);
+	}
+
+	private retainedPlanner(runId: string) {
+		const rows = this.db.query<{attempt_key:string;payload_json:string},[string]>(`SELECT a.attempt_key,d.payload_json FROM runtime_decisions d
+			JOIN runtime_attempts a ON a.attempt_key=d.attempt_key AND a.candidate_id=d.candidate_id
+			JOIN operations o ON o.id=a.operation_id AND o.run_id=a.run_id
+			WHERE o.run_id=? AND o.node='thinker_plan' AND d.decision='accepted'`).all(runId);
+		if (rows.length !== 1) throw new Error('SPEC_BINDING_STALE');
+		return rows[0]!;
+	}
+
+	scopedOperation(op: OperationRow) {
+		if (op.node !== 'implement' || !this.ordinaryMarked(op.run_id)) return;
+		const row = this.retainedPlanner(op.run_id);
+		const plan = this.previewOrdinary(row.attempt_key);
+		const slice = plan.bounds.slices.find(s => s.id === op.slice_id);
+		const recipe = plan.recipes.find(r => r.unitId === op.slice_id);
+		if (!slice || !recipe || canonical(JSON.parse(row.payload_json)) !== canonical({slices:plan.slices,digest:plan.digest}) ||
+			canonical(slice.ownedPaths) !== canonical(JSON.parse(op.owned_paths_json))) throw new Error('SPEC_BINDING_STALE');
+		let task = slice.task;
+		const findings: string[] = [];
+		if (op.round > 1 || op.fix_iteration > 0) {
+			const reports = this.db.query<{payload_json:string},[string]>(`SELECT d.payload_json FROM runtime_decisions d JOIN runtime_attempts a
+				ON a.attempt_key=d.attempt_key AND a.candidate_id=d.candidate_id WHERE a.run_id=? AND d.decision='accepted'
+				AND d.verdict IN ('FAIL','NOT_OK') ORDER BY d.rowid`).all(op.run_id);
+			for (const report of reports) {
+				const feedback = JSON.parse(report.payload_json ?? 'null')?.feedback;
+				if (typeof feedback !== 'string' || !feedback.trim()) throw new Error('SPEC_SOURCE_AMBIGUOUS');
+				findings.push(feedback);
+				task += `\n\nRequired feedback:\n${feedback}`;
+				if (task === op.task) break;
+			}
+			if (!findings.length) throw new Error('SPEC_SOURCE_AMBIGUOUS');
+		}
+		if (task !== op.task) throw new Error('SPEC_BINDING_STALE');
+		const bytes = Buffer.from(plan.bounds.source);
+		const context = plan.spans.filter(s => s.shared || recipe.obligations.includes(s.id)).map(s => bytes.subarray(s.start,s.end).toString());
+		return {recipe,context,findings,digest:plan.digest};
+	}
+
 	automaticProposal(runId: string) {
 		const sealed = frozenDecision(this.db,runId)?.sealed;
 		return sealed && proposalFor(sealed);
+	}
+
+	automaticSpecificationLedger(runId: string) {
+		const sealed = frozenDecision(this.db,runId)?.sealed;
+		return sealed && sealedLedger(sealed);
+	}
+
+	/** Offline same-turn adapter. A result here is neither a retained candidate nor a decision. */
+	rehearsePlannerCorrection(attemptKey: string, proposal: unknown, budget: Parameters<typeof correctPlan>[0]['budget'],
+		respond: Parameters<typeof correctPlan>[2]) {
+		const {runId,operationId} = this.runtimeAttempt(attemptKey);
+		const sealed = frozenDecision(this.db,runId)?.sealed;
+		const ledger = sealed && sealedLedger(sealed);
+		const policy = this.adaptiveBuild(runId);
+		if (!sealed || !ledger || !policy || this.getOperation(operationId).node !== 'thinker_plan') throw new Error('SPEC_UNSUPPORTED_MODE');
+		const state = () => {
+			const attempt = this.runtimeAttempt(attemptKey);
+			const current = this.getState(runId);
+			if (current.status !== 'active' || current.currentNode !== 'thinker_plan' || attempt.supersededAt || attempt.processState !== 'running') return 'cancelled';
+			validateAuthority(sealed);
+			return 'available';
+		};
+		if (state() !== 'available') throw new Error('SPEC_CORRECTION_UNCERTAIN');
+		const directory = join(realpathSync(dirname(this.dbPath)),'evidence',runId);
+		mkdirSync(directory,{recursive:true,mode:0o700});
+		if (realpathSync(directory) !== directory || (statSync(directory).mode & 0o077)) throw new Error('SPEC_CORRECTION_UNCERTAIN');
+		return correctPlan({runId,operationId,ledger,policy,directory,budget,state},proposal,respond);
 	}
 
 	previewAutomaticPlan(attemptKey: string) {
@@ -1712,14 +1909,19 @@ export class GraphStore {
 	adaptivePlan(runId: string, sliceId: string) {
 		const policy = this.adaptiveBuild(runId);
 		if (!policy) return undefined;
-		const rows = this.db.query<{ payload_json: string }, [string]>(`SELECT d.payload_json FROM runtime_decisions d
+		const rows = this.db.query<{ payload_json: string; attempt_key: string }, [string]>(`SELECT d.payload_json,a.attempt_key FROM runtime_decisions d
 			JOIN runtime_attempts a ON a.attempt_key=d.attempt_key AND a.candidate_id=d.candidate_id
 			JOIN operations o ON o.id=a.operation_id AND o.run_id=a.run_id
 			WHERE o.run_id=? AND o.node='thinker_plan' AND d.decision='accepted'`).all(runId);
 		if (rows.length !== 1) throw new Error('[adaptive_plan] missing or ambiguous decision');
-		const plan = acceptedPlans(JSON.parse(rows[0]!.payload_json), policy, this.runInputs(runId)).find(p => p.slice.id === sliceId);
+		const row = rows[0]!;
+		const payload = JSON.parse(row.payload_json);
+		const decision = frozenDecision(this.db,runId);
+		const marked = decision?.sealed && sealedLedger(decision.sealed);
+		const design = marked ? retainedDesign(compileRetained(this.dbPath,this.runtimeAttempt(row.attempt_key),decision,policy), payload) : undefined;
+		const plan = acceptedPlans(payload, policy, this.runInputs(runId)).find(p => p.slice.id === sliceId);
 		if (!plan) throw new Error('[adaptive_plan] unknown slice');
-		return plan;
+		return { ...plan, ...(design ? { design } : {}) };
 	}
 	/** Later review rounds must not replace the report bound to an earlier assignment. */
 	private repairFindings(operation: OperationRow, slice: CompiledSlice): string {
@@ -2671,6 +2873,7 @@ export class GraphStore {
 
 	private prepareIntegration(attemptKey: string, manifestReference: RuntimeContent, historicalRollback: boolean, overrideReason?: string): IntegrationStatus {
 		const attempt = this.runtimeAttempt(attemptKey);
+		if (!historicalRollback) this.verifyCodingScope(this.getOperation(attempt.operationId));
 		if (attempt.supersededAt && !historicalRollback) throw new Error("integration refused: the attempt was superseded by a replacement; only rollback remains available");
 		const override = overrideReason?.trim();
 		if (overrideReason !== undefined && !override) throw new Error("an integration override requires a reason");
@@ -2849,7 +3052,13 @@ export class GraphStore {
 			if (decision === 'accepted' && this.getOperation(attempt.operationId).node === 'thinker_plan') {
 				const automatic = frozenDecision(this.db,attempt.runId);
 				if (automatic?.sealed) payload = acceptedPayload(automatic,this.previewAutomaticPlan(input.attemptKey)!,payload);
+				if (this.v1Specifications(attempt.runId) && canonical(this.previewV1(input.attemptKey).payload) !== canonical(payload ?? {})) throw new Error('SPEC_BINDING_STALE');
+				if (this.ordinaryMarked(attempt.runId)) {
+					const plan = this.previewOrdinary(input.attemptKey);
+					if (canonical(payload ?? {}) !== canonical({slices:plan.slices,digest:plan.digest})) throw new Error('SPEC_BINDING_STALE');
+				}
 			}
+			if (decision === 'accepted') this.verifyCodingScope(this.getOperation(attempt.operationId));
 			if (attempt.decision) {
 				if (attempt.decision.decision !== decision || attempt.decision.reason !== reason || attempt.decision.verdict !== verdict) throw new Error("conflicting runtime decision");
 				return result();
@@ -3264,8 +3473,11 @@ export class GraphStore {
 				if (automatic && compiled && feedback) {
 					const policy = this.adaptiveBuild(state.runId);
 					if (!policy) throw new Error('[adaptive_plan] policy missing');
-					preflightRepair({slice: compiled.slice, manifest: compiled.manifest, authority: automatic.authority,
-						policy, inputs: this.runInputs(state.runId), assignment: task, findings: feedback});
+					const repair = preflightRepair({slice: compiled.slice, manifest: compiled.manifest, authority: automatic.authority,
+						policy, inputs: this.runInputs(state.runId), assignment: task,
+						findings: compiled.design ? markedRepairSelectionText(compiled.design, slice.id, feedback) : feedback});
+					if (compiled.design && canonical(findingUnits(compiled.design, slice.id, feedback)) !== canonical(repair.invalidated))
+						throw new Error('SPEC_SOURCE_AMBIGUOUS');
 				}
 				const id = this.insertOperation(state.runId, nextNode, task, round, fixIteration, slice.id, slice.ownedPaths);
 				if (automatic) {

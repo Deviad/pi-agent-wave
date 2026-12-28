@@ -31,8 +31,8 @@ class AutomaticResults(unittest.TestCase):
     def test_only_exact_status_and_structured_assertions_count(self):
         proofs = catalog()
         self.assertEqual([p['templateId'] for p in proofs],
-                         ['timer-red', 'timer-green', 'default-locale', 'default-locale'] + ['json-property'] * 4)
-        for proof in proofs[4:]:
+                         ['timer-red', 'timer-green', 'default-locale', 'default-locale', 'hook-red', 'hook-green'] + ['json-property'] * 4)
+        for proof in proofs[6:]:
             path, = proof['paths']
             good, bad = (json.loads(proof['controls'][case][path]) for case in ('good', 'bad'))
             key = proof['parameters']['property']
@@ -93,8 +93,21 @@ class AutomaticBoot(unittest.TestCase):
                 source = proof['controls']['good']
                 _proof(manifest(proof), self.probe(proof, source), source)
                 reason = {'timer-red': 'target-present', 'timer-green': 'status-test', 'default-locale': 'locale',
-                          'json-property': 'property'}
+                          'hook-red': 'target-present', 'hook-green': 'status-test', 'json-property': 'property'}
                 self.reject(proof, proof['controls']['bad'], reason[proof['templateId']])
+
+    def test_hook_timer(self):
+        red, green = self.proofs[4:6]
+        for proof in (red, green):
+            good = proof['controls']['good']
+            _proof(manifest(proof), self.probe(proof, good), good)
+            self.reject(proof, proof['controls']['bad'])
+        self.reject(red, {red['paths'][0]: 'def test_hook_command_timer(tmp_path): pass'})
+        path, = green['paths']
+        for before, after in [('0o600', '0o644'), ('time.monotonic_ns() - start', '1'),
+                              ('dict(lane=', 'dict(leak="secret",lane='), ('if dest.is_relative_to(root):', 'if False:')]:
+            self.assertIn(before, good[path])
+            self.reject(green, {**good, path: good[path].replace(before, after)})
 
     def test_missing_target_alone_and_fabricated_output_never_prove_red(self):
         red = self.proofs[0]
@@ -128,7 +141,7 @@ raise SystemExit(7)'''
                 self.reject(green, {**good, 'timer.py': target}, reason)
 
     def test_novel_properties_require_exact_types_and_unambiguous_json(self):
-        string, boolean, integer, null = self.proofs[4:]
+        string, boolean, integer, null = self.proofs[6:]
         for proof in (string, boolean, integer, null):
             self.reject(proof, {})
             self.reject(proof, {'format.json': '{}'}, 'property')

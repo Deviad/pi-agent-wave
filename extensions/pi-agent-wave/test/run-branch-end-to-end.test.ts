@@ -85,7 +85,7 @@ test('US-016: end-to-end branch build — dirty baseline, parallel work, failed 
 	const store = new GraphStore({ dbPath, now });
 	let runId = ''; let tree = ''; let branch = '';
 	try {
-		({ runId } = store.initRun('e2e-branch', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }));
+		({ runId } = store.initRun('e2e-branch', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}));
 		tree = store.buildWorkspace(runId)!;
 		branch = git(tree, 'symbolic-ref', '--short', 'HEAD');
 		// The baseline adopted both the dirty tracked file and the untracked input.

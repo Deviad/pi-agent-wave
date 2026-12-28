@@ -65,7 +65,7 @@ test('parallel disjoint writers share one branch: acceptances commit in sequence
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('parallel-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('parallel-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');
@@ -97,7 +97,7 @@ test('the overlap gate refuses an overlapping parallel write before launch', () 
 	const { dir, repo, dbPath } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('overlap-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('overlap-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		store.buildWorkspace(runId);
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');
 		store.decideRuntimeCandidate({ attemptKey: thinker, decision: 'accepted', reason: 'planned', payload: { slices: [
@@ -119,7 +119,7 @@ test('a verdict goes stale when the tip advances past its examined revision; pub
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('stale-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('stale-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');
 		store.decideRuntimeCandidate({ attemptKey: thinker, decision: 'accepted', reason: 'planned', payload: { slices: [{ id: 'one', name: 'edit', task: 'edit', ownedPaths: ['code'] }] } });

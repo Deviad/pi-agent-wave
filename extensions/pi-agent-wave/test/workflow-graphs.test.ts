@@ -55,7 +55,7 @@ for (const scenario of ['repair', 'missing prerequisite', 'ambiguous launch', 'p
 		writeFileSync(join(dir, 'SKILL.md'), text);
 		const skill = { name: 'testing', description: 'Boundary checks', nodes: ['implement'], documents: [{ key: 'main', file: 'SKILL.md', sha256: digest(text) }] };
 		writeFileSync(join(agent, 'wave-workflow-skills.json'), JSON.stringify({ version: 1, skills: [skill] }), { mode: 0o600 });
-		const { runId } = store.initRun('quantity', 'build', 'Reject zero quantities; keep positive quantities valid.', policy, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('quantity', 'build', 'Reject zero quantities; keep positive quantities valid.', policy, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch', implementationSpec: false });
 		rmSync(dir, { recursive: true });
 		const tree = store.buildWorkspace(runId)!;
 		const seen = new Set<string>();

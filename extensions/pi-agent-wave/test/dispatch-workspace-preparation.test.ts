@@ -97,7 +97,7 @@ async function fixture(parent?: string, requireApprovedRecipe = false, interrupt
 	assert.ok(tool);
 	const execute = async (params: Record<string, unknown>, signal?: AbortSignal) => parsed(await tool!.execute("fixture", params, signal, () => {}, { cwd: fx.workspace, mode: "headless", sessionManager: session ? { getSessionId: () => session } : undefined, ui: { notify() {} } } as unknown as ExtensionContext));
 	const init = async (graph = "build", extra: Record<string, unknown> = {}) => {
-		const result = await execute({ op: "init", story: "preparation", graph, task: "prepare local change", ...(graph === 'build' ? { adaptiveBuild: { version: 2, mode: 'off' } } : {}), ...extra });
+		const result = await execute({ op: "init", story: "preparation", graph, task: "prepare local change", ...(graph === 'build' ? { adaptiveBuild: { version: 2, mode: 'off' }, implementationSpec: false } : {}), ...extra });
 		assert.equal(result.error, undefined, JSON.stringify(result));
 		const runId = String(record(result.state).runId);
 		const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });

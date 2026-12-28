@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+**Implementation specifications:** New supported repository builds plan per-unit recipes at Thinker time and give each coding worker only its own objective and artifact scope; the test step never owns or implements the later script. Pass `implementationSpec: false` at `init` to opt out. Historical and non-repository runs are unchanged. See the [package reference](extensions/pi-agent-wave/README.md#implementation-specifications).
+
 **Offline capability rehearsal:** Browser rendering, form submissions, selected MCP tools and evidence sharing are internal contracts, not enabled worker tools. Web read approval never authorizes a submission. If a submission outcome is `unknown`, stop and reconcile with the recipient before starting a new intent. See the [package recovery notes](extensions/pi-agent-wave/README.md#offline-capability-recovery).
 
 Run `/wave-web rehearse` to check the gateway locally with synthetic requests. It cannot reach the network or grant access.
@@ -8,7 +10,7 @@ Use `/wave-web status` in the local terminal to inspect persistent web preferenc
 
 Direct model reads of named inputs use an attempt-specific offline grant. A retry gets a fresh grant, not the previous worker’s session. No web access is implied.
 
-**Automatic build planning:** compatible new offline repository projections use checked steps by default. Try `delegate_graph` with `op: "preview"`, `story: "locale"` and `task: "Set the default locale in settings.json to en-GB."` before initializing. A simple requirement gets one step. Unclear requirements and missing verification stop preparation; Wave never runs commands copied from a PRD. The built-in catalog covers a timer and locale settings, not arbitrary software tests. Choose `/delegate --adaptive off <task>` or `adaptiveBuild: {version: 2, mode: "off"}` up front for ordinary work. The v1 interface and existing runs keep their original rules. [Approval, recovery and rollback](extensions/pi-agent-wave/README.md#automatic-build-planning).
+**Automatic build planning:** compatible new offline repository projections use checked steps by default. Try `delegate_graph` with `op: "preview"`, `story: "locale"` and `task: "Set the default locale in settings.json to en-GB."` before initializing. A simple requirement gets one step. Unclear requirements and missing verification stop preparation; Wave never runs commands copied from a PRD. The built-in catalog covers the generic timer, a separate legal-assistant hook timer and locale settings, not arbitrary software tests. Choose `/delegate --adaptive off <task>` or `adaptiveBuild: {version: 2, mode: "off"}` up front for ordinary work. The v1 interface and existing runs keep their original rules. [Approval, recovery and rollback](extensions/pi-agent-wave/README.md#automatic-build-planning).
 
 `Invalid proposal: text + toolCall; correction rejected` is a synthetic example. Expand the notice to see the calls. A correction is the single opportunity within an attempt, not a graph retry. `Earlier history` does not explain a later timeout. Missing detail cannot establish what the provider returned.
 

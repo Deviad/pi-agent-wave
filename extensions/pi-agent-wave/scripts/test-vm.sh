@@ -12,7 +12,8 @@ for file in "$WAVE_TEST_IMAGE_DIR/Image" "$WAVE_TEST_IMAGE_DIR/noble-server-clou
 done
 unset RUN_REAL_ACPX_MATRIX PI_CLAUDE_OAUTH_TOKEN_FILE PI_WAVE_VM_IMAGES PI_WAVE_VM_NETWORK PI_WAVE_VM_DNS WAVE_TEST_ONLINE_IMAGES
 npm run typecheck
-scripts/test-isolated.sh test/capability-workspace.test.ts test/capability-checkpoint-retry.test.ts \
+scripts/test-isolated.sh test/implementation-spec.test.ts test/implementation-spec-ordinary.test.ts test/spec-experiment.test.ts \
+    test/capability-workspace.test.ts test/capability-checkpoint-retry.test.ts \
     test/acpx-doctor.test.ts test/claude-vm-oauth.test.mjs test/vm-providers.test.ts test/vm-tools.test.ts test/vm-snapshot.test.ts test/vm-staging.test.ts test/vm-catalog.test.ts test/live-view.test.ts \
     test/progress-discovery.test.ts test/progress-anomaly.test.ts test/progress-episodes.test.ts \
     test/vm-progress-compat.test.ts test/vm-progress-limits.test.ts test/worker-progress-wiring.test.ts \

@@ -57,6 +57,7 @@ export function classifyFailure(message: string, semanticVerdict = false): Failu
 	if (OWNERSHIP_FAILURE.test(message)) return { kind: "permanent", reason: "unclassified" };
 	if (APPROVAL_BLOCK_PATTERN.test(message)) return { kind: "permanent", reason: "approval-block" };
 	if (isProposalDeadline(message)) return { kind: "transient", reason: "timeout" };
+	if (/VM execution failed: spec\.[a-z-]+/.test(message)) return { kind: "permanent", reason: "specification-block" };
 	if (isInvalidProposal(message)) return { kind: "transient", reason: "provider-proposal-invalid" };
 	for (const [pattern, reason] of TRANSIENT_PATTERNS) {
 		if (pattern.test(message)) return { kind: "transient", reason };

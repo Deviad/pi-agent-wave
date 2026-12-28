@@ -39,6 +39,14 @@ class ProposalFacts(unittest.TestCase):
         self.resource = dict(vm_request=str(self.path), attempt_dir=str(self.root), run_dir=str(self.root),
                              run_id='run', operation_id='op', acpx_attempt_key='attempt')
 
+    def test_marked_planner_never_spends_an_attempt_local_correction(self):
+        self.spec.update(graphNode='thinker_plan', workflow=dict(graph='build', inputBudget=32000,
+                         adaptive=dict(version=2, implementationSpecVersion=1)))
+        with patch.object(broker, 'ask', side_effect=broker.Rejection('blocks', BAD)) as ask:
+            with self.assertRaisesRegex(ValueError, 'SPEC_CORRECTION_UNCERTAIN'):
+                broker.proposal(self.spec, [], evidence_path=self.path)
+            self.assertEqual(ask.call_count, 1)
+
     def test_shapes(self):
         def decode(content, native=True):
             return broker.decode({}, time.monotonic()+10, dict(readOnly=True), dict(content=content, stopReason='stop'), native)

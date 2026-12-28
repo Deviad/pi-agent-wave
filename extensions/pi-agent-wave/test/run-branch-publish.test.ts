@@ -79,7 +79,7 @@ test('publication fast-forwards main to the audited tip and reconciles the adopt
 		writeFileSync(join(repo, 'local'), 'private');
 		writeFileSync(join(repo, 'ignored.log'), 'never swept in');
 		const operatorHead = git(repo, 'rev-parse', 'HEAD');
-		const { runId } = store.initRun('publish-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('publish-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		planAndImplement(store, runId, tree, git, { feature: 'done' }, ['feature']);
 		gates(store, runId);
@@ -114,7 +114,7 @@ test('US-001: a tracked file matched by an ignore rule survives init, the VM sou
 		git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'force-track output');
 		writeFileSync(join(repo, 'gen/keep.txt'), 'operator edit');
 		writeFileSync(join(repo, 'gen/scratch.log'), 'ignored untracked');
-		const { runId } = store.initRun('tracked-ignored-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('tracked-ignored-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		assert.equal(readFileSync(join(tree, 'gen/keep.txt'), 'utf8'), 'operator edit', 'the VM source carries the edited tracked output');
 		assert.equal(readFileSync(join(tree, 'gen/unchanged.txt'), 'utf8'), 'untouched output', 'unchanged tracked output survives too');
@@ -148,7 +148,7 @@ test('US-002: a personally ignored private file stays out of the worker input an
 		writeFileSync(join(repo, '.env.local'), 'SECRET-DO-NOT-LEAK');
 		writeFileSync(join(repo, 'neighbor.txt'), 'public neighbor');
 		assert.equal(git(repo, 'status', '--porcelain', '--untracked-files=all').includes('.env.local'), false, 'ordinary Git ignores it under this HOME');
-		const { runId } = store.initRun('personal-excludes-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('personal-excludes-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		assert.equal(existsSync(join(tree, '.env.local')), false, 'the worker input never holds the private file');
 		planAndImplement(store, runId, tree, git, { feature: 'done' }, ['feature']);
@@ -172,7 +172,7 @@ test('a non-fast-forward publication parks for the operator and never forces', (
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('park-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('park-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		planAndImplement(store, runId, tree, git, { feature: 'done' }, ['feature']);
 		gates(store, runId);
@@ -192,7 +192,7 @@ test('a non-fast-forward publication parks for the operator and never forces', (
 
 /** A completed, gated run whose publication has not happened yet: the operator then moves their checkout. */
 function gatedRun(store: GraphStore, repo: string, dbPath: string, git: (root: string, ...args: string[]) => string, story: string) {
-	const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+	const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 	const tree = store.buildWorkspace(runId)!;
 	planAndImplement(store, runId, tree, git, { feature: 'done' }, ['feature']);
 	gates(store, runId);
@@ -272,7 +272,7 @@ test('US-003: a non-main source branch is the only publication target, and detac
 		assert.equal(git(repo, 'rev-parse', 'trunk'), tip, 'the frozen source branch publishes');
 		assert.equal(git(repo, 'rev-parse', 'main'), mainBefore, 'main is never touched');
 		git(repo, 'checkout', '-q', '--detach');
-		assert.throws(() => store.initRun('detached-init', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }), /detached/i);
+		assert.throws(() => store.initRun('detached-init', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}), /detached/i);
 	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -295,7 +295,7 @@ test('an unaccepted candidate on the branch refuses publication', () => {
 	const store = new GraphStore({ dbPath });
 	try {
 		const operatorHead = git(repo, 'rev-parse', 'HEAD');
-		const { runId } = store.initRun('unaccepted-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('unaccepted-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const treePath = store.buildWorkspace(runId)!;
 		const baseline = git(treePath, 'rev-parse', 'HEAD');
 		const tree = { source: repo, path: treePath, revision: baseline, branch: git(treePath, 'symbolic-ref', '--short', 'HEAD'), sourceRef: git(repo, 'symbolic-ref', '-q', 'HEAD'), sourceRevision: git(repo, 'rev-parse', 'HEAD') };
@@ -318,7 +318,7 @@ test('rolling back an applied branch acceptance removes its commit from the tip'
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('rollback-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('rollback-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const thinker = settleResearch(store, runId, 'thinker_plan');
@@ -374,7 +374,7 @@ test('US-003: a branch switch injected after the first validation cannot authori
  */
 function adoptedRun(repo: string, dbPath: string, git: (root: string, ...args: string[]) => string, edits: Record<string, string>, ownedPaths: string[], story: string) {
 	const store = new GraphStore({ dbPath });
-	const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+	const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 	const tree = store.buildWorkspace(runId)!;
 	const thinker = settleResearch(store, runId, 'thinker_plan');
 	store.decideRuntimeCandidate({ attemptKey: thinker, decision: 'accepted', reason: 'planned', payload: { slices: [{ id: 'one', name: 'edit', task: 'edit', ownedPaths }] } });

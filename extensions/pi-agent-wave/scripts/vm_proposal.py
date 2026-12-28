@@ -1,6 +1,7 @@
 """Validate one provider message against the broker's trusted capability set."""
 import json
 import os
+import re
 import time
 from pathlib import Path
 from subprocess import SubprocessError, TimeoutExpired, run
@@ -13,8 +14,10 @@ class ProposalDeadline(TimeoutError):
 
 
 class Rejection(ValueError):
-    def __init__(self, reason, blocks=None, *, detail=None):
+    def __init__(self, reason, blocks=None, *, detail=None, spec_code=None, unit_id=None):
         self.detail = detail if reason == 'schema-policy' and detail in DETAIL_HINTS else None
+        self.spec_code = spec_code if isinstance(spec_code, str) and re.fullmatch(r'SPEC_[A-Z_]+', spec_code) else None
+        self.unit_id = unit_id if isinstance(unit_id, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', unit_id) else None
         self.shape = self.count = self.kinds = None
         if blocks is not None:
             self.count = len(blocks) if len(blocks) <= 255 else '256+'
@@ -58,7 +61,12 @@ def schema(spec, deadline, **request):
         raise Rejection('schema-policy')
     elif isinstance(value, dict) and 'rejected' in value:
         tag = value['rejected']
-        if len(value) != 1 or not isinstance(tag, str) or (tag != 'schema-policy' and tag not in DETAIL_HINTS):
+        if not isinstance(tag, str):
+            raise Rejection('validator-failure')
+        if tag == 'schema-policy' and set(value) in ({'rejected', 'specCode'}, {'rejected', 'specCode', 'unitId'}) \
+                and isinstance(value.get('specCode'), str) and re.fullmatch(r'SPEC_[A-Z_]+', value['specCode']):
+            raise Rejection('schema-policy', spec_code=value['specCode'], unit_id=value.get('unitId'))
+        if len(value) != 1 or (tag != 'schema-policy' and tag not in DETAIL_HINTS):
             raise Rejection('validator-failure')
         raise Rejection('schema-policy', detail=tag)
     elif not normalized(request['call'], value):

@@ -261,12 +261,63 @@ ROLE_ACTIONS = {
 }
 
 
+CORRECTABLE_SPEC_ISSUES = ('SPEC_FIELD_MISSING', 'SPEC_PHASE_MISMATCH', 'SPEC_CASE_MISSING', 'SPEC_REFERENCE_INVALID')
+SPEC_HINTS = {
+    'SPEC_FIELD_MISSING': 'Supply every required field in schema shape and non-empty string limits.',
+    'SPEC_PHASE_MISMATCH': 'Match the step phase vocabulary and recipe kind to its proof unit.',
+    'SPEC_CASE_MISSING': 'Supply non-empty cases covering expected behavior and failure handling.',
+    'SPEC_REFERENCE_INVALID': 'Reference only valid unit, artifact, obligation and proof IDs in valid order.',
+    'SPEC_CAPACITY': 'Stay within 8192 canonical bytes per recipe and 32 entries per list.',
+    'SPEC_CORRECTION_EXHAUSTED': 'Correction allowance exhausted.',
+    'SPEC_CORRECTION_UNCERTAIN': 'Correction allowance is not confirmed available.',
+}
+
+
+def marked_correction_hint(issues):
+    parts = []
+    for item in issues[:8]:
+        code = item['code']
+        unit = item.get('unitId') if item.get('unitId') and item['unitId'] != 'plan' else None
+        parts.append(f"{code}{f' ({unit})' if unit else ''}: {SPEC_HINTS.get(code, 'Preserve frozen bindings and exact schema. ')}")
+    return ' Correct your previous plan only for these bounded issues; never repeat rejected content or text. Issues: ' + ' | '.join(parts)
+
+
+def marked_correction_claim(spec, state, issues, request, instructions, deadline):
+    correction = spec.get('workflow', {}).get('specificationCorrection') or {}
+    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+    budget = {'calls': 1, 'remainingMs': remaining_ms, 'requiredMs': min(1000, remaining_ms)}
+    limit = spec.get('workflow', {}).get('inputBudget')
+    if isinstance(limit, int) and limit > 0:
+        headroom = limit - len(request.encode('utf-8')) - len(instructions.encode('utf-8')) - 4096
+        budget['tokens'] = max(1, headroom)
+        budget['requiredTokens'] = min(4096, headroom) if headroom > 0 else 2
+    else:
+        budget['tokens'], budget['requiredTokens'] = 65536, 4096
+    payload = json.dumps(dict(directory=correction.get('directory', ''), runId=correction.get('runId', ''),
+                              operationId=correction.get('operationId', ''), scope=correction.get('scope', ''),
+                              state=state, issues=issues, budget=budget))
+    if not correction.get('directory'):
+        return {'action': 'block', 'code': 'SPEC_CORRECTION_UNCERTAIN'}
+    try:
+        result = subprocess.run([spec.get('schemaNode', 'node'), str(Path(__file__).with_name('spec-correction-claim.mjs'))],
+                                input=payload, text=True, capture_output=True,
+                                timeout=min(10, max(1, remaining_ms / 1000)), check=True,
+                                env={'PATH': os.environ.get('PATH', '')})
+        value = json.loads(result.stdout)
+    except Exception:
+        return {'action': 'block', 'code': 'SPEC_CORRECTION_UNCERTAIN'}
+    return value if isinstance(value, dict) and value.get('action') in ('correct', 'block') else {'action': 'block', 'code': 'SPEC_CORRECTION_UNCERTAIN'}
+
+
 def workflow_system(spec, policy, checks, exchanges, check_guide):
     role = f"{spec['workflow']['graph']}/{policy['node']}"
     if role not in ROLE_ACTIONS:
         raise ValueError('unsupported workflow role')
-    automatic = role == 'build/thinker_plan' and policy.get('adaptive') == {'version': 2}
-    action = 'Assign goals to the supplied proof units. The compiler chooses workers and steps.' if automatic else ROLE_ACTIONS[role]
+    design = (role == 'build/thinker_plan' and isinstance(policy.get('adaptive'), dict)
+              and policy['adaptive'].get('version') == 2 and policy['adaptive'].get('implementationSpecVersion') == 1)
+    automatic = design or (role == 'build/thinker_plan' and isinstance(policy.get('adaptive'), dict)
+                           and policy['adaptive'].get('version') == 2)
+    action = 'Propose version 1 implementation recipes for the frozen proof units. The compiler chooses workers and steps.' if design else ('Assign goals to the supplied proof units. The compiler chooses workers and steps.' if automatic else ROLE_ACTIONS[role])
     text = [f'{role}: {action}', TASK,
             'Respect owned paths and readOnly. Report evidence and limitations. Blocked: name the prerequisite, evidence, remaining work and smallest needed decision. Never claim an unavailable check passed.']
     if 'buildInput' in spec:
@@ -276,12 +327,44 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
     elif automatic:
         text.append('submit_plan: preserve sourceDigest and every ordered unit with its id, paths, after and checks. '
                     'Describe the work in goal. No new paths, checks, commands or slices.')
+        if design:
+            ledger = policy['adaptive'].get('ledger') or {}
+            text.append('Supply one version 1 recipe per unit in the ledger order, preserving exact id, paths, after, '
+                        'checks and sourceDigest from the proposal. Bind each recipe to its obligation: exact kind, '
+                        'artifacts, collaborators, cases and exclusions; required decisions only from source/fixture '
+                        'basis, suggested otherwise. done.proofRefs must list the unit check ID with predicate '
+                        'all-authorized-proofs-match. Steps use the kind phase vocabulary (test: arrange/exercise/assert; '
+                        'configuration: configure/validate; implementation/refactor: define/delegate/validate/return), '
+                        'local artifact target indices covering every artifact, and non-empty cases. No code blocks. '
+                        'Max 32 entries per list, 1024 UTF-8 bytes per string and 8192 canonical bytes per recipe. '
+                        'Use request_clarification only for an unresolved product choice.')
+            units = ledger.get('criteria') or []
+            summary = [{'id': u.get('id'), 'criterion': u.get('text')} for u in units]
+            if summary:
+                text.append('Criteria IDs: ' + json.dumps(summary, ensure_ascii=True))
+    elif 'implementationSpecVersion' in policy:
+        byte_length = len(spec['workflow']['specificationSource'].encode('utf-8')) if 'specificationSource' in spec['workflow'] else None
+        text.append('submit_plan: supply slices and design. Partition the complete run task'
+                    + (f' ({byte_length} UTF-8 bytes, equal to the task field)' if byte_length is not None else '')
+                    + ' into contiguous non-overlapping UTF-8 byte spans (start inclusive, end exclusive, from 0 to total '
+                    'byte length on code-point boundaries), marking shared context separately. Assign every nonshared '
+                    'span ID exactly once to recipe obligations. Supply one ordered recipe per slice with unitId equal '
+                    'to the slice id, artifact paths exactly equal to the slice ownedPaths, steps with local artifact '
+                    'indices covering every artifact, kind phase vocabulary (test: arrange/exercise/assert; '
+                    'configuration: configure/validate; implementation/refactor: define/delegate/validate/return), '
+                    'non-empty cases, non-empty exclusions, suggested-only decisions (empty basis or convention/design), '
+                    'no required collaborator edges, and done {proofRefs: [], predicate: existing-review-and-test-gates}. '
+                    'Lowercase slug span IDs matching ^[a-z0-9][a-z0-9-]{0,63}$. Use request_clarification for unresolved choices.')
     elif 'adaptive' in policy:
+        if 'implementationSpecVersion' in policy['adaptive']:
+            text.append('Include recipes in slice then criterion order, one per criterion. Use the criterion ID as '
+                        'unitId and only its frozen proofRefs. Never submit manifests or executable checks. '
+                        'Use request_clarification for an unresolved product choice.')
         text.append('submit_plan: each slice needs id, name, task, ownedPaths and serial steps. '
                     'Use lowercase slug IDs. Each step needs id, goal, after (earlier siblings), paths, '
                     'criteria, checks (IDs only), fallback (empty or strictly smaller exhaustive partition). '
                     'Narrow steps cover one criterion. Keep shared paths in one slice. Limits: '
-                    + json.dumps(policy['adaptive']))
+                    + json.dumps({k: v for k, v in policy['adaptive'].items() if k not in ('manifests', 'ledger', 'policy')}))
     elif policy['node'] in ('thinker_plan', 'thinker_split'):
         ownership = ',"ownedPaths":["<path>"]' if policy['node'] == 'thinker_plan' else ''
         text.append('Example: submit_plan with {"slices":[{"id":"one","name":"<name>","task":"<task and checks>"' + ownership + '}]}')
@@ -307,6 +390,29 @@ def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, gua
     finally:
         facts.finish('interrupted')
         facts.publish(final=True)
+
+
+def _scope_assignment(spec, control, payload):
+    step = control.step
+    plan = control.plan
+    assignment = plan.get('specifications', {}).get(step['id'])
+    repair = 'repair' in spec.get('adaptive', {}).get('automatic', {})
+    if (type(plan['implementationSpecVersion']) is not int or plan['implementationSpecVersion'] != 1 or not assignment
+            or assignment.get('implementationSpecVersion') != 1
+            or not plan.get('acceptedDigest') or assignment.get('acceptedDigest') != plan['acceptedDigest']
+            or assignment.get('stepId') != step['id'] or assignment.get('paths') != step['paths']
+            or ('findingsDigest' in assignment['parentContext']) != repair
+            or not spec['workflow'].get('inputBudget')):
+        raise ValueError('SPEC_BINDING_STALE')
+    units = [r['unitId'] for r in assignment['recipes']]
+    if repair:
+        paths = {a['path'] for r in assignment['recipes'] for a in r['artifacts']}
+        if (not spec['workflow'].get('pagesDigest') or step['id'] not in units or paths != set(step['paths'])
+                or len(set(units)) != len(units) or any(r['done']['proofRefs'] != step['checks'] for r in assignment['recipes'])):
+            raise ValueError('SPEC_BINDING_STALE')
+    elif units != step['criteria']:
+        raise ValueError('SPEC_BINDING_STALE')
+    payload.update(owned=step['paths'], parentContext=assignment['parentContext'], recipes=assignment['recipes'])
 
 
 def _preview_repair(spec, source, slices, control):
@@ -349,6 +455,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         payload.update(task=[control.step['goal']], parentContext=prompt, deferredCriteria=deferred,
                        currentStep={k: v for k, v in control.step.items() if k != 'fallback'},
                        verifiedCriteria=control.completed, remainingCalls=control.plan['maxProviderCalls'] - control.calls)
+        if 'implementationSpecVersion' in control.plan:
+            _scope_assignment(spec, control, payload)
     if 'buildInput' in spec:
         payload['buildInput'] = spec['buildInput']
     if spec.get('workflow', {}).get('graph') == 'research' and spec.get('revision') not in (None, 'vm-create-only'):
@@ -373,6 +481,19 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         pages = json.loads(raw)
         if not isinstance(pages, dict) or any(k in spec['source'] or not k.startswith('@wave/') or not isinstance(v, str) for k, v in pages.items()):
             raise ValueError('workflow_pages_integrity')
+        if control and 'implementationSpecVersion' in control.plan:
+            # Accepted reports contain the full mixed-phase planner answer. Only
+            # the explicitly bound repair report is data for the current step.
+            pages = ({'@wave/report-repair': pages.get('@wave/report-repair', 'null')}
+                     if 'repair' in spec['adaptive'].get('automatic', {}) else {})
+        if control and 'implementationSpecVersion' in control.plan and pages:
+            report = json.loads(pages['@wave/report-repair'])
+            if not isinstance(report, dict) or not isinstance(report.get('answer'), str):
+                raise ValueError('SPEC_BINDING_STALE')
+            facts_to_check = dict(text=report['answer'], units=[r['unitId'] for r in payload['recipes']])
+            encoded = json.dumps(facts_to_check, ensure_ascii=False, separators=(',', ':')).encode()
+            if hashlib.sha256(encoded).hexdigest() != payload['parentContext']['findingsDigest']:
+                raise ValueError('SPEC_BINDING_STALE')
         source.update(pages)
     indexed = bool(digest) or len(json.dumps(source)) > 48000
     slices = []
@@ -439,6 +560,9 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         mark('indexed' if indexed else 'inline')
     remaining_reads = (8 - (control.reads if control else 0)) if indexed else 0
     repeats = 0
+    marked_planner = spec.get('graphNode') == 'thinker_plan' and (
+        'implementationSpecVersion' in spec.get('workflow', {}) or
+        'implementationSpecVersion' in spec.get('workflow', {}).get('adaptive', {}))
     corrected = None
     calls = 0
     hint = ''
@@ -459,6 +583,13 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 guide = check_guide.partition('\n')[2]
                 if 'adaptive' in spec['workflow']:
                     policy['adaptive'] = spec['workflow']['adaptive']
+                if 'implementationSpecVersion' in spec['workflow']:
+                    if (spec['workflow']['implementationSpecVersion'] != 1 or 'adaptive' in policy
+                            or spec['workflow']['graph'] != 'build' or policy['node'] != 'thinker_plan'):
+                        raise ValueError('SPEC_UNSUPPORTED_MODE')
+                    policy['implementationSpecVersion'] = 1
+                if 'specificationSource' in spec['workflow']:
+                    policy['specificationSource'] = spec['workflow']['specificationSource']
                 instructions = workflow_system(spec, policy, len(checks), len(exchanges), guide)
                 if reader.remaining:
                     policy['skills'] = True
@@ -520,6 +651,29 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             facts.observe(reason, error, catalog=call is None)
             record_rejection(evidence_path, spec.get('attempt'), call, reason, detail=error.detail, shape=error.shape)
             mark('rejected', reason=reason)
+            if marked_planner:
+                if reason in ('stop', 'validator-failure'):
+                    raise ProviderFailure(f'VM provider invalid proposal ({reason})') from None
+                spec_code = error.spec_code
+                issues = [{'code': spec_code, 'unitId': error.unit_id or 'plan', 'field': 'proposal',
+                           'relatedIds': [error.unit_id or 'plan'],
+                           'correctable': spec_code in CORRECTABLE_SPEC_ISSUES}] if spec_code else [{
+                               'code': 'SPEC_FIELD_MISSING', 'unitId': 'plan', 'field': 'proposal',
+                               'relatedIds': ['plan'], 'correctable': True}]
+                permanent = next((item for item in issues if not item['correctable']), None)
+                if permanent:
+                    raise ValueError(permanent['code']) from None
+                claim = marked_correction_claim(spec, 'format-used' if corrected is not None else 'available',
+                                                issues, request, instructions, deadline)
+                if claim.get('action') != 'correct':
+                    code = claim.get('code', 'SPEC_CORRECTION_UNCERTAIN')
+                    raise ValueError(code if isinstance(code, str) and code.startswith('SPEC_') else 'SPEC_CORRECTION_UNCERTAIN') from None
+                if corrected is None:
+                    corrected = reason
+                    facts.schedule(reason)
+                mark('correcting')
+                hint = marked_correction_hint(issues)
+                continue
             if corrected or not HINTS[reason]:
                 reasons = f'{corrected} then {reason}' if corrected else reason
                 raise ProviderFailure(f'VM provider invalid proposal ({reasons})') from None
@@ -602,6 +756,20 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 facts.observe(reason)
                 record_rejection(evidence_path, spec.get('attempt'), calls, reason, namespace=namespace)
                 mark('rejected', reason=reason, reads=8 - remaining_reads, repeats=repeats)
+                if marked_planner:
+                    if corrected:
+                        raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+                    issues = [{'code': 'SPEC_REFERENCE_INVALID', 'unitId': 'plan', 'field': 'reads',
+                               'relatedIds': ['plan'], 'correctable': True}]
+                    claim = marked_correction_claim(spec, 'available' if corrected is None else 'format-used',
+                                                    issues, request, instructions, deadline)
+                    if claim.get('action') != 'correct':
+                        raise ValueError(claim.get('code', 'SPEC_CORRECTION_UNCERTAIN')) from None
+                    corrected = reason
+                    facts.schedule(reason)
+                    mark('correcting')
+                    hint = f' Read batch rejected ({reason}). Issue a corrected read batch or submit the plan. '
+                    continue
                 if corrected:
                     raise
                 if control:

@@ -224,11 +224,26 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     spec['graphNode'] = config['node']
     if 'workflow' in config:
         workflow = config['workflow']
-        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation'} != {'version', 'graph', 'inputBudget'}
+        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation', 'implementationSpecVersion', 'specificationSource', 'specificationCorrection'} != {'version', 'graph', 'inputBudget'}
                 or type(workflow['inputBudget']) is not int or workflow['inputBudget'] <= 0
                 or type(workflow['version']) is not int or workflow['version'] != 1
                 or workflow['graph'] not in ('build', 'research', 'operations')):
             raise ValueError('invalid VM workflow')
+        if 'specificationSource' in workflow and (not isinstance(workflow['specificationSource'], str) or 'implementationSpecVersion' not in workflow):
+            raise ValueError('SPEC_UNSUPPORTED_MODE')
+        if 'specificationCorrection' in workflow:
+            correction = workflow['specificationCorrection']
+            if (not isinstance(correction, dict) or set(correction) != {'directory', 'runId', 'operationId', 'scope'}
+                    or not isinstance(correction['directory'], str) or not os.path.isabs(correction['directory'])
+                    or not isinstance(correction['runId'], str) or not correction['runId']
+                    or not isinstance(correction['operationId'], str) or not correction['operationId']
+                    or not isinstance(correction['scope'], str) or not re.fullmatch(r'[a-f0-9]{64}', correction['scope'])):
+                raise ValueError('SPEC_UNSUPPORTED_MODE')
+        if 'implementationSpecVersion' in workflow and (
+                type(workflow['implementationSpecVersion']) is not int or workflow['implementationSpecVersion'] != 1
+                or workflow['graph'] != 'build' or config['node'] != 'thinker_plan' or not resource['read_only']
+                or 'adaptive' in workflow or 'implementation' in workflow):
+            raise ValueError('SPEC_UNSUPPORTED_MODE')
         if 'adaptive' in workflow and (workflow['graph'] != 'build' or config['node'] != 'thinker_plan'
                                        or not isinstance(workflow['adaptive'], dict)):
             raise ValueError('invalid adaptive planner scope')

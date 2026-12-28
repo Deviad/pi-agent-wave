@@ -90,7 +90,7 @@ test('US-009: an out-of-order rollback refuses before any journal, index or chec
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('rollback-order', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('rollback-order', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const { front, back } = twoAcceptances(store, runId, tree, git);
 		writeFileSync(join(tree, 'operator-notes.txt'), 'private');
@@ -122,7 +122,7 @@ test('US-009: rolling back newest first succeeds and repeating it changes nothin
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('rollback-ordered', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('rollback-ordered', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const { baseline, first, front, back } = twoAcceptances(store, runId, tree, git);
 		writeFileSync(join(tree, 'operator-notes.txt'), 'private');
@@ -153,7 +153,7 @@ test('US-009: an interruption after the journal completes is finished on reopen,
 	const store = new GraphStore({ dbPath });
 	let runId = ''; let tree = ''; let front: ReturnType<typeof implementOp> | undefined; let baseline = '';
 	try {
-		runId = store.initRun('rollback-interrupted', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }).runId;
+		runId = store.initRun('rollback-interrupted', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}).runId;
 		tree = store.buildWorkspace(runId)!;
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');
 		store.decideRuntimeCandidate({ attemptKey: thinker, decision: 'accepted', reason: 'planned', payload: { slices: [{ id: 'front', name: 'frontend', task: 'frontend', ownedPaths: ['frontend'] }] } });
@@ -201,7 +201,7 @@ test('US-009: an interruption before the journal completes parks without removin
 	const store = new GraphStore({ dbPath });
 	let tree = '';
 	try {
-		const { runId } = store.initRun('rollback-conflict', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('rollback-conflict', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		tree = store.buildWorkspace(runId)!;
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');
 		store.decideRuntimeCandidate({ attemptKey: thinker, decision: 'accepted', reason: 'planned', payload: { slices: [{ id: 'front', name: 'frontend', task: 'frontend', ownedPaths: ['frontend'] }] } });

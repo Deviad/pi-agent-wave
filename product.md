@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+## Implementation-ready specifications
+
+[Work order](tasks/prd-implementation-specifications.md): review the complete source and design together, but give each coding step only its own objective and applicable constraints. Specifications are enabled by default for supported new repository coding builds (automatic v2 projection on catalog-backed criteria, ordinary projection and branch builds, and explicit adaptive v1 builds). Operators opt out per run with `implementationSpec: false` at `init`, or require support with `implementationSpec: true`. Unmarked historical runs and non-repository/noncoding flows (research, operations, home mode, independent review) keep their existing protocol unchanged. One bounded correction per planning decision is shared between format and recipe errors and recorded durably under the run's evidence. On a marked review/test failure, repair binds to the retained report, selects affected units conservatively (never failing a gate decision on report phrasing), and directs the repair step to read the full report via `read_files`. No latency benefit is assumed; live latency experiments require separate approval.
+
 Long-running workers keep accurate progress: status no longer disappears after call 16 or sequence 96, and telemetry never blocks or fails the worker. Status, watch, the agent list and worker tabs distinguish missing or historical evidence from current progress. They report observed completions, tool outcomes, remaining budgets and adaptive guidance without changing control. Anomaly notices are off by default; only the owning session may send a confirmed opening once per episode. A receipt means notifier acceptance, not that anyone read it. Without a notifier that orders acceptance with terminal publication, suppress notices even when opted in; the current Pi UI lacks this guarantee. Release and enabling notices are separate decisions (`tasks/prd-vm-progress-reliability-remediation.md`).
 
 Approved public website reads skip robots.txt entirely. This preference does not grant access to new domains or override site access controls.
@@ -41,6 +45,8 @@ Bind v2 inspection to the current assignment before launch and before each tool 
 As specified in `tasks/prd-agent-capability-platform.md` US-001–002, explicit `modelReadable: true` on named UTF-8 inputs opts new ordinary offline attempts into local v2 inspection. Workers can page approved inputs without spending guest checks and inspect retained output without rerunning checks. Unmarked files stay runtime-only. No web, workspace mutation, service or approval authority is added. Legacy attempts retain their limits.
 
 ### Automatic task decomposition (v2, staged activation)
+
+Support a separate legal-assistant hook timer microtask with offline red/green proofs. Keep the generic timer unchanged. Never treat passing timer probes as a performance result or completion of US-001.
 
 For `tasks/prd-automatic-adaptive-task-decomposition.md`, supersede opt-in, initial-implementation-only and no cross-attempt reuse **only for v2**. After offline qualification, a new compatible offline projection build defaults to automatic preparation. Operators can opt out or require it. Unsupported contexts get ordinary execution with a reason unless required. Missing proof, permission, scope or capacity blocks; it never grants an ordinary fallback. Keep the rollout switch closed until the matrix and package rehearsal pass. Rollback affects new preparations only. Historical runs and explicit v1 retain their contracts.
 

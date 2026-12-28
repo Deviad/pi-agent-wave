@@ -210,7 +210,7 @@ try {
 		const commandCwd = join(root, "operational-workspace"); mkdirSync(commandCwd);
 		for (const graph of [BUILD_GRAPH, RESEARCH_GRAPH, OPERATIONS_GRAPH]) {
 			writeFileSync(source, "frozen archive bytes");
-			const init = await call({ op: "init", story: graph.name, graph: graph.name, ...(graph.name === 'build' ? { adaptiveBuild: { version: 2, mode: 'off' } } : {}), task: "Read declared input archive. Required service browser.", inputs: [{ name: "archive", path: source }], ...(graph.name === "operations" ? { commands: [{ id: "source", name: "Read archive", command: { executable: "true", args: [], cwd: commandCwd }, ownedPaths: ["checkpoint"] }] } : {}) });
+			const init = await call({ op: "init", story: graph.name, graph: graph.name, ...(graph.name === 'build' ? { adaptiveBuild: { version: 2, mode: 'off' }, implementationSpec: false } : {}), task: "Read declared input archive. Required service browser.", inputs: [{ name: "archive", path: source }], ...(graph.name === "operations" ? { commands: [{ id: "source", name: "Read archive", command: { executable: "true", args: [], cwd: commandCwd }, ownedPaths: ["checkpoint"] }] } : {}) });
 			assert.ok(!init.error, JSON.stringify(init));
 			writeFileSync(source, "changed source"); rmSync(source);
 			const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });

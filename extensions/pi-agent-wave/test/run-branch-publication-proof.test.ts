@@ -72,7 +72,7 @@ function gate(store: GraphStore, runId: string, tree: string, node: 'review' | '
 
 /** Drive a branch build to terminal audit PASS without publishing. */
 function terminalRun(store: GraphStore, repo: string) {
-	const { runId } = store.initRun('pubproof', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+	const { runId } = store.initRun('pubproof', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 	const tree = store.buildWorkspace(runId)!;
 	plan(store, runId);
 	implement(store, runId, tree, 'done');

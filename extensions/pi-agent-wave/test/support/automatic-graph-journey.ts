@@ -72,7 +72,7 @@ export async function runGraphJourney(fixture: Fixture, mode: 'auto' | 'off', si
 	try {
 		const automatic = mode === 'auto';
 		const { runId } = store.initRun(fixture.name, 'build', 'Implement tasks.md', policy, undefined, {
-			dispatchWorkspaceRoot: repo, supervisorSessionId: 'owner', adaptiveBuild: automatic ? undefined : { version: 2, mode: 'off' },
+			dispatchWorkspaceRoot: repo, supervisorSessionId: 'owner', adaptiveBuild: automatic ? undefined : { version: 2, mode: 'off' }, implementationSpec: false,
 		});
 		assert.equal(store.automaticView(runId)?.mode, automatic ? 'auto' : 'ordinary');
 		const tree = store.buildWorkspace(runId)!;

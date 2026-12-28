@@ -91,7 +91,7 @@ test('US-004: two disjoint accepted slices publish together, in either acceptanc
 		const { dir, repo, dbPath, git } = fixture();
 		const store = new GraphStore({ dbPath });
 		try {
-			const { runId } = store.initRun(`two-slices-${order[0]}`, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+			const { runId } = store.initRun(`two-slices-${order[0]}`, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 			const tree = store.buildWorkspace(runId)!;
 			const baseline = git(tree, 'rev-parse', 'HEAD');
 			const thinker = settleResearchAt(store, runId, 'thinker_plan');
@@ -123,7 +123,7 @@ test('US-004: a trailer-less commit below a valid acceptance cannot ride along',
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('smuggled-below', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('smuggled-below', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const impl = singleSlice(store, runId, tree, git);
@@ -146,7 +146,7 @@ test('US-004: a duplicate acceptance commit for one candidate parks', () => {
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('duplicate-candidate', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('duplicate-candidate', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const impl = singleSlice(store, runId, tree, git);
 		operatorCommit(git, tree, `Wave acceptance ${impl.candidateId}\n\nWave-Run: ${runId}\nWave-Candidate: ${impl.candidateId}\nWave-Attempt: ${impl.attemptKey}`, { extra: 'twice' });
@@ -162,7 +162,7 @@ test('US-004: a merge commit on the run branch parks', () => {
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('merged-branch', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('merged-branch', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		singleSlice(store, runId, tree, git);
@@ -182,7 +182,7 @@ test('US-004: an acceptance naming another run parks', () => {
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('foreign-run', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('foreign-run', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const impl = singleSlice(store, runId, tree, git);
@@ -200,7 +200,7 @@ test('US-004: trailer text quoted in a commit body is not authorization', () => 
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('quoted-trailer', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('quoted-trailer', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const impl = singleSlice(store, runId, tree, git);
@@ -220,7 +220,7 @@ test('US-004: an accepted candidate whose commit is absent parks', () => {
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('missing-commit', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('missing-commit', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');
@@ -247,7 +247,7 @@ test('US-004: a later fix to the same file after a failed gate publishes the fin
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('fix-after-fail', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('fix-after-fail', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		const thinker = settleResearchAt(store, runId, 'thinker_plan');

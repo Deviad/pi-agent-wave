@@ -75,7 +75,7 @@ test('US-007: authorized ignored output and normal file commit together; unrelat
 	const { dir, repo, dbPath, git } = fixture('dist/\n');
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('ignored-output', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('ignored-output', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		plan(store, runId, ['ok', 'dist/out.js']);
 		const impl = implement(store, runId, tree, git, { ok: 'ok', 'dist/out.js': 'built' }, ['ok', 'dist/out.js']);
@@ -96,7 +96,7 @@ test('US-007: an ignored authorized output alone reaches the tip and publication
 	const { dir, repo, dbPath, git } = fixture('dist/\n');
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('ignored-only', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('ignored-only', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		plan(store, runId, ['dist/out.js']);
 		accept(store, implement(store, runId, tree, git, { 'dist/out.js': 'only' }, ['dist/out.js']));
@@ -112,7 +112,7 @@ test('US-007: binary postimages commit byte-exactly', () => {
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('binary', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('binary', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		plan(store, runId, ['blob.bin']);
 		const bytes = Buffer.from([0, 1, 2, 255, 254, 0, 7]);
@@ -133,7 +133,7 @@ test('US-007: repository-local signing cannot make init or acceptance invoke a s
 	git(repo, 'config', 'gpg.program', sentinel);
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('signing', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('signing', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		plan(store, runId, ['ok']);
 		accept(store, implement(store, runId, tree, git, { ok: 'ok' }, ['ok']));

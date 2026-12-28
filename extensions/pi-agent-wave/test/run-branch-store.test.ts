@@ -59,7 +59,7 @@ test('branch build prune: a cancelled run loses its worktree and branch, the sto
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('prune-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('prune-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const branch = git(tree, 'symbolic-ref', '--short', 'HEAD');
 		// Accepted work on the branch: a cancelled run's private branch is still disposable.
@@ -85,7 +85,7 @@ test('branch build prune refuses a terminal run whose accepted work is unpublish
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('guard-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('guard-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const thinker = settleResearch(store, runId, 'thinker_plan');
 		store.decideRuntimeCandidate({ attemptKey: thinker, decision: 'accepted', reason: 'planned', payload: { slices: [{ id: 'one', name: 'edit', task: 'edit', ownedPaths: ['code'] }] } });
@@ -115,7 +115,7 @@ test('branch build: whole-tree baseline, commit-on-acceptance, tip as successor 
 		writeFileSync(join(repo, 'local'), 'private');
 		writeFileSync(join(repo, 'ignored.log'), 'never swept in');
 		const operatorHead = git(repo, 'rev-parse', 'HEAD');
-		const { runId } = store.initRun('branch-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('branch-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		assert.notEqual(tree, repo);
 		const branch = git(tree, 'symbolic-ref', '--short', 'HEAD');
@@ -177,7 +177,7 @@ test('a seeded v19 store migrates to the current schema preserving rows and immu
 	const store = new GraphStore({ dbPath });
 	let runId: string; let attemptKey: string;
 	try {
-		runId = store.initRun('seeded-v19', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }).runId;
+		runId = store.initRun('seeded-v19', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}).runId;
 		store.buildWorkspace(runId);
 		attemptKey = settleResearch(store, runId, 'thinker_plan');
 	} finally { store.close(); }

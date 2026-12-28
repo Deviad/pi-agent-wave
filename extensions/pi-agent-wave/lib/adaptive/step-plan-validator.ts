@@ -11,8 +11,8 @@ const text = Type.String({ pattern: '\\S', maxLength: 8192 });
 const ids = Type.Array(id, { minItems: 1, uniqueItems: true });
 const paths = Type.Array(text, { minItems: 1, uniqueItems: true });
 const fields = { id, goal: text, criteria: ids, checks: ids, paths, after: Type.Array(id, { uniqueItems: true }) };
-const step = Type.Object({ ...fields, fallback: Type.Array(Type.Unknown()) }, strict);
-const sliceSchema = Type.Object({ id, name: text, task: text, ownedPaths: paths, steps: Type.Array(step, { minItems: 1 }) }, strict);
+export const adaptiveStepSchema = Type.Object({ ...fields, fallback: Type.Array(Type.Unknown()) }, strict);
+const sliceSchema = Type.Object({ id, name: text, task: text, ownedPaths: paths, steps: Type.Array(adaptiveStepSchema, { minItems: 1 }) }, strict);
 const check = Type.Object({ fixture: text, digest: Type.String({ pattern: '^[a-f0-9]{64}$' }),
 	expectedExit: Type.Union([Type.Literal(0), Type.Literal(1)]),
 	assertions: Type.Array(Type.Object({ key: id, equals: text }, strict), { minItems: 1 }) }, strict);
@@ -37,7 +37,7 @@ export function validateTree(value: unknown, limits: AdaptiveBuild['defaults'], 
 		const criteria: string[] = [];
 		const checks = new Set<string>();
 		for (const node of nodes) {
-			requirePlan(Value.Check(step, node) && !names.has(node.id) && names.size < limits.maxSteps);
+			requirePlan(Value.Check(adaptiveStepSchema, node) && !names.has(node.id) && names.size < limits.maxSteps);
 			requirePlan(node.after.every(key => prior.has(key)));
 			requirePlan(node.paths.every(path => guestPathSupported(path) && parent.some(p => path === p || path.startsWith(`${p}/`))));
 			if (expected && depth > 0) requirePlan(node.criteria.length < expected.length);

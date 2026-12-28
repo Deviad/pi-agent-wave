@@ -43,7 +43,7 @@ test('US-014: a colliding parent ref names both refs and the remedy, and creates
 		const operatorHead = git(repo, 'rev-parse', 'HEAD');
 		const operatorRefs = git(repo, 'for-each-ref', '--format=%(refname)');
 		assert.throws(
-			() => store.initRun('collision-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }),
+			() => store.initRun('collision-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}),
 			(error: unknown) => {
 				const message = error instanceof Error ? error.message : String(error);
 				assert.match(message, /refs\/heads\/feature/, 'names the colliding ref');
@@ -71,11 +71,11 @@ test('US-014: a collision on the exact run ref is also named, and a renamed pare
 		// parent form is the realistic collision; verify the helper's naming and then the clean path.
 		assert.match(branch, /^feature\/exact-collision-[0-9a-f]{8}$/);
 		git(repo, 'branch', 'feature');
-		assert.throws(() => store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }), /refs\/heads\/feature/);
+		assert.throws(() => store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}), /refs\/heads\/feature/);
 		assert.equal(runCount(dbPath), 0);
 		// The operator applies the named remedy: rename the blocking ref.
 		git(repo, 'branch', '-m', 'feature', 'feature-archive');
-		const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		assert.equal(git(tree, 'symbolic-ref', '--short', 'HEAD'), runBranchName(runId, story), 'ordinary init succeeds without the collision');
 		assert.equal(git(repo, 'branch', '--list', 'feature-archive').length > 0, true, 'the renamed operator branch is preserved');
@@ -88,7 +88,7 @@ test('US-014: a branch whose name is a prefix of the run branch does not collide
 	try {
 		// `feature-x` is a sibling, not a parent directory of `feature/...`, so it must not block.
 		git(repo, 'branch', 'feature-x');
-		const { runId } = store.initRun('sibling-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('sibling-story', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		assert.equal(git(tree, 'symbolic-ref', '--short', 'HEAD'), runBranchName(runId, 'sibling-story'));
 		assert.equal(git(repo, 'branch', '--list', 'feature-x').length > 0, true);

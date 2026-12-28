@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "unitId": "timer-red",
+  "kind": "test",
+  "obligations": ["timer-test"],
+  "artifacts": [{"path": "tests/architecture/test_hook_command_timer.py", "action": "create", "symbol": "test_hook_command_timer(tmp_path: Path) -> None"}],
+  "collaborators": [{"ref": "scripts/time-hook-command.py", "relation": "invoke"}],
+  "decisions": [{"choice": "Use one stdlib function and a child process as a probe", "basis": "fixture", "strength": "required"}],
+  "steps": [
+    {"op": "arrange", "target": 0, "detail": "Resolve the script relative to the test file and create a separate working directory."},
+    {"op": "exercise", "target": 0, "detail": "Run both status cases and assert actual exit before opening each report."},
+    {"op": "assert", "target": 0, "detail": "Check forwarding, report contents, permissions and both refusal cases."}
+  ],
+  "cases": [
+    {"id": "ok", "input": "child exit 0", "expect": "status 0 and matching report"},
+    {"id": "failure", "input": "child exit 37", "expect": "status 37 and matching report"},
+    {"id": "exists", "input": "pre-existing report", "expect": "positive exit, original bytes intact, child not run"},
+    {"id": "local", "input": "absent repository-local report", "expect": "positive exit, report absent, child not run"}
+  ],
+  "exclusions": ["production-write", "dependency-change"],
+  "done": {"proofRefs": ["timer-red-proof"], "predicate": "all-authorized-proofs-match"}
+}

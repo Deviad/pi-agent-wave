@@ -30,7 +30,7 @@ function fixture(t: TestContext, workspaceModel: 'projection' | 'branch' = 'proj
 	const { runId } = store.initRun('checkpoint', 'build', 'Implement', {
 		input: { kind: 'model', model, reason: 'offline' },
 		routes: BUILD_GRAPH.nodes.map(({ role }) => ({ role, tier: 'exact', chain: [model], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null })),
-	}, undefined, { dispatchWorkspaceRoot: repo, workspaceModel, inputs, adaptiveBuild: { version: 2, mode: 'off' } });
+	}, undefined, { dispatchWorkspaceRoot: repo, workspaceModel, inputs, adaptiveBuild: { version: 2, mode: 'off' }, implementationSpec: false });
 	store.buildWorkspace(runId);
 	function register(operationId: string) {
 		const op = store.getOperation(operationId);

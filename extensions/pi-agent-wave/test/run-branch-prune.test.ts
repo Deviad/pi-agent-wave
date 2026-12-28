@@ -69,7 +69,7 @@ function gate(store: GraphStore, runId: string, tree: string, node: 'review' | '
 }
 
 function terminalRun(store: GraphStore, repo: string, story: string) {
-	const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+	const { runId } = store.initRun(story, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 	const tree = store.buildWorkspace(runId)!;
 	plan(store, runId);
 	implement(store, runId, tree, 'done');
@@ -92,7 +92,7 @@ test('US-013: prune reclaims only identified published work and leaves unrelated
 		assert.equal(store.publishBuild(published.runId)!.state, 'applied');
 
 		// A cancelled run with no accepted work: reclaimable.
-		const { runId: cancelledId } = store.initRun('cancelled', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId: cancelledId } = store.initRun('cancelled', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const cancelledTree = store.buildWorkspace(cancelledId)!;
 		const cancelledBranch = git(cancelledTree, 'symbolic-ref', '--short', 'HEAD');
 		store.cancelRunningOperations(cancelledId, 'operator stopped');

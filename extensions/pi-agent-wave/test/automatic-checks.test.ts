@@ -6,16 +6,27 @@ import { catalogDigest, matchTemplate, materialize } from '../lib/adaptive/check
 import type { Criterion } from '../lib/adaptive/automatic-contract.ts';
 
 const timer = 'Preserve command status and report private elapsed time in timer.py with a failing test in tests/test_timer.py.';
+const hook = 'Add stdlib test_hook_command_timer(tmp_path) in tests/architecture/test_hook_command_timer.py for success and exit 37, then implement scripts/time-hook-command.py --output PATH --lane base -- COMMAND preserving literal argv, cwd, environment, stdio and status with exclusive 0600 JSON (lane, elapsed_ns, exit_code); refuse existing and in-repository outputs before execution.';
 const locale = 'Set the default locale in settings.json to en-GB.';
 function criterion(text: string): Criterion {
 	return { text, id: 'a', title: 'example', storyId: 'us-001', document: 'spec.md', digest: runtimeDigest(text),
 		start: 0, end: text.length, after: [], kind: 'automatic' };
 }
 
+test('hook timer is a separate exact contract with narrow ownership', () => {
+	const pair = matchTemplate(criterion(hook));
+	assert.deepEqual(pair.map(p => [p.paths, p.kind, p.expectedExit]), [
+		[['tests/architecture/test_hook_command_timer.py'], 'transitional', 1],
+		[['scripts/time-hook-command.py'], 'lasting', 0],
+	]);
+	assert.deepEqual(matchTemplate(criterion(hook.replace('37', '0'))), []);
+	assert.throws(() => materialize('hook-red', { path: 'other' }));
+});
+
 test('catalog pins every variant, control and proof across fresh preparations', () => {
-	const contracts = [timer, locale, locale.replace('en-GB', 'it-IT')].map(text => ({ text, proofs: matchTemplate(criterion(text)) }));
+	const contracts = [timer, hook, locale, locale.replace('en-GB', 'it-IT')].map(text => ({ text, proofs: matchTemplate(criterion(text)) }));
 	const variants = contracts.flatMap(contract => contract.proofs);
-	assert.deepEqual(variants.map(v => v.templateId), ['timer-red', 'timer-green', 'default-locale', 'default-locale']);
+	assert.deepEqual(variants.map(v => v.templateId), ['timer-red', 'timer-green', 'hook-red', 'hook-green', 'default-locale', 'default-locale']);
 	assert.equal(runtimeDigest(contracts), catalogDigest);
 	for (const proof of variants) {
 		const fresh = () => materialize(proof.templateId, proof.parameters);

@@ -80,7 +80,7 @@ async function toolIn(dir: string, invocations: { command: string; args: string[
 /** Accepts a one-slice plan, leaving one pending implement with the frozen slice task. */
 async function implementOperation(tool: Record<string, any>, workspace: string): Promise<{ runId: string; operationId: string; sliceTask: string }> {
 	const sliceTask = "Edit src/a.ts to sum physical pages.";
-	const init = parsed(await tool.execute("init", { op: "init", story: "node-briefs", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, task: "Plan the change" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
+	const init = parsed(await tool.execute("init", { op: "init", story: "node-briefs", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, implementationSpec: false, task: "Plan the change" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
 	assert.equal(init.error, undefined, JSON.stringify(init));
 	const runId: string = init.state.runId;
 	const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });
@@ -230,7 +230,7 @@ test("briefs are refused for empty text, foreign operations, settled operations,
 
 	assert.match(String((await call(tool, "brief", { runId, operationId, brief: "   " }, workspace)).error), /empty/);
 
-	const other = await call(tool, "init", { story: "other-run", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, task: "Other" }, workspace);
+	const other = await call(tool, "init", { story: "other-run", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, implementationSpec: false, task: "Other" }, workspace);
 	const foreignOperation = other.next.operations[0].id;
 	assert.match(String((await call(tool, "brief", { runId, operationId: foreignOperation, brief: "guidance" }, workspace)).error), /does not belong/);
 

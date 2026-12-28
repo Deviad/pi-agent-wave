@@ -75,7 +75,7 @@ test('US-010: a gate with no accepted verdict blocks publication and status name
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('missing-gate', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('missing-gate', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		plan(store, runId);
 		implement(store, runId, tree, 'done');
@@ -105,7 +105,7 @@ test('US-010: a stale review, test or audit each refuses publication even when t
 		const { dir, repo, dbPath, git } = fixture();
 		const store = new GraphStore({ dbPath });
 		try {
-			const { runId } = store.initRun(`stale-${staleNode}`, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+			const { runId } = store.initRun(`stale-${staleNode}`, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 			const tree = store.buildWorkspace(runId)!;
 			plan(store, runId);
 			implement(store, runId, tree, 'done');
@@ -138,7 +138,7 @@ test('US-010: a real failed test, accepted fix and fresh gates publish; old verd
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('fix-chain', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('fix-chain', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		plan(store, runId);
 		implement(store, runId, tree, 'first');

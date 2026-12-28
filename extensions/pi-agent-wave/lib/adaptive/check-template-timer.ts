@@ -16,6 +16,9 @@ raise SystemExit(status)
 `;
 const broken = working.replace('SystemExit(status)', 'SystemExit(0)');
 
+// Exact canonical RED test body; the timer-red proof requires AST equivalence with it.
+export const timerTestSource = submitted;
+
 // The guest starts Python with -c. Drop cwd before importing anything from the standard library.
 const collect = `import sys
 sys.path = [p for p in sys.path if p.startswith('/usr/')]

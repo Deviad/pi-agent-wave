@@ -17,7 +17,11 @@ import { prepare, preview, requireValid, type PreparationRequest } from './prepa
 import type { Criterion, PlanAuthority } from './automatic-contract.ts';
 import { compilePlan } from './plan-compiler.ts';
 
+import { indexObligations, type Obligation } from '../implementation-spec/obligations.ts';
+import { catalogObligations } from '../implementation-spec/catalog-obligations.ts';
+
 export type FrozenAutomatic = {
+	implementationSpecVersion?: 1; obligations?: readonly Obligation[];
 	id: string; authority: PlanAuthority; criteria: Criterion[]; pending: Criterion[]; receipts: string[];
 	catalogDigest: string; environmentDigest: string; revision: string; policyDigest: string;
 };
@@ -87,9 +91,19 @@ export function environmentDigest(pin?: string) {
 	return runtimeDigest({ network:'offline', images:resolveVmImages(), pin, runner:'python-vm-v1' });
 }
 
-export function proposalFor({authority, criteria}: FrozenAutomatic) {
-	return {sourceDigest:authority.sourceDigest, units:authority.units.map(({id,criterionId,paths,after,checkId,kind}) => ({
-		id, paths, after, checks:[checkId], goal:`${kind === 'transitional' ? 'RED' : 'GREEN'}: ${criteria.find(c => c.id === criterionId)!.text}`,
+export function sealedLedger(sealed: FrozenAutomatic) {
+	if (!Object.hasOwn(sealed, 'implementationSpecVersion') && !Object.hasOwn(sealed, 'obligations')) return;
+	if (sealed.implementationSpecVersion !== 1 || !Array.isArray(sealed.obligations)) throw new Error('SPEC_BINDING_STALE');
+	return indexObligations(sealed.authority, sealed.criteria, sealed.obligations);
+}
+
+export function proposalFor(sealed: FrozenAutomatic) {
+	const { authority, criteria } = sealed;
+	const ledger = sealedLedger(sealed);
+	return {...(ledger ? { implementationSpecVersion: ledger.implementationSpecVersion, obligations: ledger.obligations } : {}), sourceDigest:authority.sourceDigest, units:authority.units.map(({id,criterionId,paths,after,checkId,kind}) => ({
+		id, paths, after, checks:[checkId], goal: ledger
+			? ledger.obligations.filter(o => o.unitId === id).flatMap(o => o.artifacts).map(a => `${a.action} ${a.path}: ${a.symbol}`).join('; ')
+			: `${kind === 'transitional' ? 'RED' : 'GREEN'}: ${criteria.find(c => c.id === criterionId)!.text}`,
 	}))};
 }
 
@@ -153,7 +167,14 @@ export function initializeAutomatic(context: InitContext, persist: boolean) {
 	const {fixtures, status, ...proof} = result;
 	const sealed = {...proof, revision, environmentDigest:base.environmentDigest,policyDigest:policyBinding};
 	decision.sealed = sealed;
-	for (const unit of sealed.authority.units) {
+	if (options.implementationSpec !== false && scope) {
+		const obligations = catalogObligations(sealed.authority);
+		if (obligations) {
+			decision.sealed = { ...sealed, implementationSpecVersion: 1, obligations: structuredClone(obligations) };
+			sealedLedger(decision.sealed);
+		}
+	}
+	for (const unit of decision.sealed.authority.units) {
 		const criterion = sealed.criteria.find(c => c.id === unit.criterionId)!;
 		if (criterion.after.some(key => sealed.pending.some(c => c.id === key))) throw new Error(`[approval_required] pending prerequisite for ${criterion.id}`);
 	}

@@ -78,7 +78,7 @@ async function toolIn(dir: string, invocations: { command: string; args: string[
 /** Accepts a one-slice plan, leaving one pending implement with the frozen slice task. */
 async function implementOperation(tool: Record<string, any>, workspace: string): Promise<{ runId: string; operationId: string; sliceTask: string }> {
 	const sliceTask = "Edit src/a.ts to sum physical pages.";
-	const init = parsed(await tool.execute("init", { op: "init", story: "rejection-feedback", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, task: "Plan the change" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
+	const init = parsed(await tool.execute("init", { op: "init", story: "rejection-feedback", graph: "build", adaptiveBuild: { version: 2, mode: "off" }, implementationSpec: false, task: "Plan the change" }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
 	assert.equal(init.error, undefined, JSON.stringify(init));
 	const runId: string = init.state.runId;
 	const store = new GraphStore({ dbPath: process.env.DELEGATE_GRAPH_DB });

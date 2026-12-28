@@ -5,5 +5,6 @@ import { renderNovel } from '../../lib/adaptive/novel-check.ts';
 process.stdout.write(JSON.stringify([
 	materialize('timer-red', {}), materialize('timer-green', {}),
 	materialize('default-locale', { locale: 'en-GB' }), materialize('default-locale', { locale: 'it-IT' }),
+	materialize('hook-red', {}), materialize('hook-green', {}),
 	...['pdf', true, 1, null].map(equals => renderNovel({ path: 'format.json', property: 'format', equals })),
 ]));

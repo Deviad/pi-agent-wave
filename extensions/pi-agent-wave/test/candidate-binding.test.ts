@@ -40,7 +40,7 @@ async function fixture(t: TestContext, workspaceModel: 'projection' | 'branch' =
 	const { runId } = store.initRun('binding', 'build', 'fixture', {
 		input: { kind: 'model', model, reason: 'offline' },
 		routes: BUILD_GRAPH.nodes.map(({ role }) => ({ role, tier: 'exact', chain: [model], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null })),
-	}, undefined, { dispatchWorkspaceRoot: repo, supervisorSessionId: session, workspaceModel, adaptiveBuild: { version: 2, mode: 'off' } });
+	}, undefined, { dispatchWorkspaceRoot: repo, supervisorSessionId: session, workspaceModel, adaptiveBuild: { version: 2, mode: 'off' }, implementationSpec: false });
 	const tree = store.buildWorkspace(runId)!;
 	assert.notEqual(tree, repo);
 	const { default: extension } = await import(`../index.ts?binding=${runId}`);

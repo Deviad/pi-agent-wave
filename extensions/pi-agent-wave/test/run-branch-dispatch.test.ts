@@ -62,7 +62,7 @@ test("branch dispatch: tip revision, no projection file for the write successor"
 	const execute = async (params: Record<string, unknown>) => parsed(await tool!.execute("fixture", params, undefined, () => {}, { cwd: repo, mode: "headless", ui: { notify() {} } } as unknown as ExtensionContext));
 	const store = new GraphStore({ dbPath });
 	try {
-		const init = await execute({ op: "init", story: "branch-dispatch", graph: "build", task: "edit code", dispatchWorkspaceRoot: repo, workspaceModel: "branch" });
+		const init = await execute({ op: "init", story: "branch-dispatch", graph: "build", task: "edit code", dispatchWorkspaceRoot: repo, workspaceModel: "branch", implementationSpec: false });
 		assert.equal(init.error, undefined, JSON.stringify(init));
 		const runId = String(record(init.state).runId);
 		const tree = store.buildWorkspace(runId)!;

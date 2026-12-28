@@ -80,7 +80,7 @@ test('US-011: init refuses a tracked path outside the guest grammar and leaks no
 			const head = git(repo, 'rev-parse', 'HEAD');
 			const before = git(repo, 'status', '--porcelain');
 			assert.throws(
-				() => store.initRun('unsupported-path', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }),
+				() => store.initRun('unsupported-path', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}),
 				(error: unknown) => {
 					const message = error instanceof Error ? error.message : String(error);
 					assert.match(message, /unsupported|grammar|guest/i, 'the diagnostic names the unsupported condition');
@@ -105,7 +105,7 @@ test('branch adoption preserves Unicode Git names without relaxing path guards',
 	const { dir, repo, dbPath } = fixture({ 'docs/Cáceres.json': '{}' });
 	const store = new GraphStore({ dbPath });
 	try {
-		assert.ok(store.initRun('unicode', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' }).runId);
+		assert.ok(store.initRun('unicode', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false}).runId);
 	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -113,7 +113,7 @@ test('US-011: unrelated operator files survive publication untouched', () => {
 	const { dir, repo, dbPath, git } = fixture({ 'code': 'base\n' });
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('unrelated-files', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('unrelated-files', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		// Unrelated operator work, added after init, with names the guest grammar does not accept.
 		writeFileSync(join(repo, 'my notes.txt'), 'private notes\n');
@@ -138,7 +138,7 @@ test('US-011: a staged rename of supported paths adopted at init publishes as th
 	try {
 		// The operator stages a rename before init; the baseline must adopt it.
 		git(repo, 'mv', 'old-name.txt', 'new-name.txt');
-		const { runId } = store.initRun('staged-rename', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('staged-rename', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		assert.equal(git(tree, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n').includes('new-name.txt'), true, 'the baseline adopts the staged rename');
 		assert.equal(git(tree, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n').includes('old-name.txt'), false, 'the baseline drops the old name');

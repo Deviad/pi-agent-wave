@@ -98,6 +98,22 @@ def broker_code(error):
     return 'broker.internal'
 
 
+_SPEC_CODES = {
+    'SPEC_FIELD_MISSING': 'spec.field-missing',
+    'SPEC_PHASE_MISMATCH': 'spec.phase-mismatch',
+    'SPEC_CASE_MISSING': 'spec.case-missing',
+    'SPEC_REFERENCE_INVALID': 'spec.reference-invalid',
+    'SPEC_AUTHORITY_CONFLICT': 'spec.authority-conflict',
+    'SPEC_SOURCE_AMBIGUOUS': 'spec.source-ambiguous',
+    'SPEC_BINDING_STALE': 'spec.binding-stale',
+    'SPEC_CAPACITY': 'spec.capacity',
+    'SPEC_UNSUPPORTED_MODE': 'spec.unsupported-mode',
+    'SPEC_CORRECTION_EXHAUSTED': 'spec.correction-exhausted',
+    'SPEC_CORRECTION_UNCERTAIN': 'spec.correction-uncertain',
+}
+_SETTLEMENT_CODES.update(_SPEC_CODES)
+_BROKER_CODES.update(_SPEC_CODES)
+
 _EXECUTION = frozenset(_BROKER_CODES.values()) | frozenset(_SETTLEMENT_CODES.values()) | {
     'ValueError', 'validation.unknown', 'validation.invalid-encoding', 'validation.invalid-json', 'broker.internal'}
 PROVIDER_FAILURE = re.compile(

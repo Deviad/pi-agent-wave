@@ -91,7 +91,7 @@ test('a failed acceptance commit blocks the decision until integration recovers'
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('proof-lock', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('proof-lock', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const tree = store.buildWorkspace(runId)!;
 		const baseline = git(tree, 'rev-parse', 'HEAD');
 		plan(store, runId, [{ id: 'one', ownedPaths: ['code'] }]);
@@ -125,7 +125,7 @@ test('a commit made before its proof was recorded is recovered once, and retryin
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('proof-recover', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('proof-recover', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const path = store.buildWorkspace(runId)!;
 		const baseline = git(path, 'rev-parse', 'HEAD');
 		plan(store, runId, [{ id: 'one', ownedPaths: ['code'] }]);
@@ -146,7 +146,7 @@ test('an earlier acceptance is recovered even when it is no longer the tip', () 
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('proof-buried', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('proof-buried', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const path = store.buildWorkspace(runId)!;
 		const baseline = git(path, 'rev-parse', 'HEAD');
 		plan(store, runId, [{ id: 'front', ownedPaths: ['front'] }, { id: 'back', ownedPaths: ['back'] }]);
@@ -191,7 +191,7 @@ test('duplicate or mismatched acceptance proof parks instead of authorizing a de
 		const { dir, repo, dbPath, git } = fixture();
 		const store = new GraphStore({ dbPath });
 		try {
-			const { runId } = store.initRun(`proof-${kind}`, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+			const { runId } = store.initRun(`proof-${kind}`, 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 			const path = store.buildWorkspace(runId)!;
 			plan(store, runId, [{ id: 'one', ownedPaths: ['code'] }]);
 			const impl = implement(store, runId, path, git, { code: 'done' }, ['code']);
@@ -213,7 +213,7 @@ test('concurrent acceptance commits serialize: no mixed commit and no doubled de
 	const { dir, repo, dbPath, git } = fixture();
 	const store = new GraphStore({ dbPath });
 	try {
-		const { runId } = store.initRun('proof-race', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' });
+		const { runId } = store.initRun('proof-race', 'build', 'fixture', POLICY, undefined, { dispatchWorkspaceRoot: repo, workspaceModel: 'branch' , implementationSpec: false});
 		const path = store.buildWorkspace(runId)!;
 		const baseline = git(path, 'rev-parse', 'HEAD');
 		const tree = treeOf(git, repo, path, baseline);

@@ -151,6 +151,12 @@ export interface RunInitializationOptions {
 	/** Frozen at init for repository builds (tasks/handoff-feature-branch-workspaces.md); absent means projection. */
 	readonly workspaceModel?: 'projection' | 'branch';
 	readonly adaptiveBuild?: unknown;
+	/** Repository build initialization option: omitted defaults on at the extension boundary; true requires a supported marker. */
+	readonly implementationSpec?: boolean;
+	/** Distinguishes explicit true from extension default-on when implementationSpec is resolved for callers. */
+	readonly implementationSpecRequired?: boolean;
+	/** Named-proof manifests for explicit v1 builds; frozen at initialization. */
+	readonly v1Manifests?: Record<string, unknown>;
 	readonly hostServices?: readonly string[];
 	readonly inputs?: readonly RunInput[];
 	/** The session that owns this run's collection; absent when the caller has no session identity. */

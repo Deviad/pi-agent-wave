@@ -207,6 +207,26 @@ test('loader failure diagnostics include the failing extension and reason', () =
 	assert.throws(() => checkLoadErrors([{ path: 'example.ts', error: 'missing dependency' }]), /example\.ts.*missing dependency/);
 });
 
+async function verifyInstalledWire(packageRoot: string) {
+	const recipe = JSON.parse(await readFile(join(ROOT,'test/support/timer-recipe.json'),'utf8'));
+	const paths = [recipe.artifacts[0].path];
+	const step = {id:recipe.unitId, paths, criteria:[recipe.unitId], checks:recipe.done.proofRefs, goal:'Create the timer test'};
+	const assignment = {implementationSpecVersion:1, acceptedDigest:'a'.repeat(64), stepId:step.id, paths,
+		parentContext:{exclusions:recipe.exclusions}, recipes:[recipe]};
+	for (const native of [true,false]) {
+		const input = JSON.stringify({native,steps:[step],assignment,ownedPaths:[...paths,'scripts/time-hook-command.py'],
+			task:'Create the timer test, then implement scripts/time-hook-command.py.'});
+		const result = spawnSync('python3',['-I','-B',join(ROOT,'test/support/spec-wire.py'),packageRoot],
+			{cwd:packageRoot,input,encoding:'utf8',timeout:30000});
+		assert.equal(result.status,0,result.stderr);
+		const wire = JSON.parse(result.stdout);
+		assert.equal(wire.installed,true);
+		assert.deepEqual(wire.user.owned,paths);
+		assert.deepEqual(wire.user.recipes,[recipe]);
+		assert.doesNotMatch(result.stdout,/then implement/);
+	}
+}
+
 const installTest = (globalThis as any).Bun ? test.skip : test;
 
 describe("isolated package installation", () => {
@@ -232,6 +252,7 @@ describe("isolated package installation", () => {
 				const migrationPlan = JSON.parse(run(migrationBin, ["--agent-dir", agentDir, "--backup-id", "installed-bin-probe"], { cwd: cell }));
 				expect(migrationPlan.mode).toBe("dry-run");
 				const packageRoot = join(npmRoot, "node_modules", "@dpugliese", "pi-agent-wave");
+				await verifyInstalledWire(packageRoot);
 
 				// The initializer and doctor bins must be present, executable, and functional.
 				const initBin = join(npmRoot, "node_modules", ".bin", "pi-agent-wave-init");

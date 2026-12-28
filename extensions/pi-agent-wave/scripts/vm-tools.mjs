@@ -61,8 +61,25 @@ export function toolsFor(policy) {
 		const fields = { id: text, name: text, task: text };
 		if (policy.node === 'thinker_plan') fields.ownedPaths = Type.Array(text, { minItems: 1 });
 		const adaptive = policy.node === 'thinker_plan' && policy.adaptive;
+		if (Object.hasOwn(policy, 'implementationSpecVersion')) {
+			if (policy.implementationSpecVersion !== 1 || policy.node !== 'thinker_plan' || adaptive) throw new InvalidProposal();
+			const { ordinaryFields } = load('../lib/implementation-spec/ordinary.ts');
+			tools.push(tool('submit_plan', 'Partition frozen source bytes and design each slice in order.', ordinaryFields), tool('request_clarification', 'Block planning for an unresolved product choice.', {
+				unitId: text, field: choices(['scope', 'behavior', 'compatibility', 'security', 'cost']),
+			}));
+			return tools;
+		}
 		if (adaptive?.version === 2) {
 			const ids = Type.Array(text, { minItems: 1 });
+			if (Object.hasOwn(adaptive, 'implementationSpecVersion')) {
+				if (adaptive.implementationSpecVersion !== 1) throw new InvalidProposal();
+				const { designFields } = load('../lib/implementation-spec/contract.ts');
+				tools.push(tool('submit_plan', 'Design each sealed unit in order. Never propose executable checks.', designFields),
+					tool('request_clarification', 'Block planning for an unresolved product choice.', {
+					unitId: text, field: choices(['scope', 'behavior', 'compatibility', 'security', 'cost']),
+				}));
+				return tools;
+			}
 			tools.push(tool('submit_plan', 'Assign goals to the sealed proof units in order. Never propose executable checks.', {
 				sourceDigest: Type.String({ pattern: '^[a-f0-9]{64}$' }),
 				units: Type.Array(object({ id: text, goal: text, paths: ids, after: Type.Array(text), checks: ids }), { minItems: 1 }),
@@ -75,9 +92,15 @@ export function toolsFor(policy) {
 			if (!Number.isSafeInteger(depth) || depth < 0 || depth > 8) throw new InvalidProposal();
 			fields.steps = stepList(depth);
 		}
+		const markedV1 = adaptive && Object.hasOwn(adaptive, 'implementationSpecVersion');
+		if (markedV1 && adaptive.implementationSpecVersion !== 1) throw new InvalidProposal();
 		const plan = tool('submit_plan', 'Submit distinct slices with self-contained worker instructions.', {
 			slices: Type.Array(object(fields), { minItems: 1 }),
+			...(markedV1 ? { recipes: Type.Array(load('../lib/implementation-spec/contract.ts').recipeSchema, { minItems: 1 }) } : {}),
 		});
+		if (markedV1) tools.push(tool('request_clarification', 'Block planning for an unresolved product choice.', {
+			unitId: text, field: choices(['scope', 'behavior', 'compatibility', 'security', 'cost']),
+		}));
 		if (adaptive) planLimits.set(plan, adaptive);
 		tools.push(plan);
 	} else if (policy.verdicts?.length) {
@@ -88,14 +111,23 @@ export function toolsFor(policy) {
 	return tools;
 }
 
+const SPEC_CODE = /^SPEC_[A-Z_]+$/;
+const SPEC_UNIT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
 class InvalidProposal extends Error {
-	constructor(reason = 'schema-policy') {
+	constructor(reason = 'schema-policy', specCode, unitId) {
 		super('Invalid VM tool proposal');
 		this.reason = reason;
+		this.specCode = typeof specCode === 'string' && SPEC_CODE.test(specCode) ? specCode : undefined;
+		this.unitId = typeof unitId === 'string' && SPEC_UNIT_ID.test(unitId) ? unitId : undefined;
 	}
 }
 
-export function normalize(tools, call) {
+function specFailure(code, unitId, fallback) {
+	return new InvalidProposal('schema-policy', typeof code === 'string' && SPEC_CODE.test(code) ? code : fallback, unitId);
+}
+
+export function normalize(tools, call, policy) {
 	const selected = tools.find(t => t.name === call?.name);
 	if (!selected) throw new InvalidProposal('tool-unavailable');
 	if (Object.keys(call).some(key => !['name', 'arguments'].includes(key))) throw new InvalidProposal();
@@ -114,15 +146,60 @@ export function normalize(tools, call) {
 		case 'read_files': return args.version === 2 ? { readFiles: args } : args.reads;
 		case 'run_check': return args.version === 2 ? { runCheck: args } : args;
 		case 'call_service': case 'submit_changes': return args;
+		case 'request_clarification': return { answer: JSON.stringify({ unresolved: args }), program: '' };
 		case 'submit_plan': {
-			const assignments = args.units ?? args.slices;
+			if (args.design && typeof policy?.specificationSource === 'string') {
+				try {
+					const { compileSlices } = load('../lib/implementation-spec/ordinary.ts');
+					compileSlices({ mode: 'projection', source: policy.specificationSource, baseline: '0'.repeat(64),
+						candidateId: 'broker-precheck', slices: args.slices }, args.design);
+				} catch (error) {
+					throw specFailure(error?.message, undefined, 'SPEC_FIELD_MISSING');
+				}
+			}
+			if (policy?.adaptive?.version === 2 && policy.adaptive.implementationSpecVersion === 1 && args.units) {
+				if (!Array.isArray(args.units)) throw specFailure('SPEC_FIELD_MISSING');
+				if (policy.adaptive.ledger && policy.adaptive.policy) {
+					try {
+						const { compileSpecifications } = load('../lib/implementation-spec/compile.ts');
+						const result = compileSpecifications(policy.adaptive.ledger, args, policy.adaptive.policy);
+						if (!result.ok) {
+							const first = result.issues[0];
+							throw specFailure(first.code, first.unitId, 'SPEC_REFERENCE_INVALID');
+						}
+					} catch (error) {
+						if (error instanceof InvalidProposal) throw error;
+						throw specFailure(error?.message, undefined, 'SPEC_REFERENCE_INVALID');
+					}
+				} else {
+					const { decodeRecipe } = load('../lib/implementation-spec/contract.ts');
+					try {
+						for (const unit of args.units) if (decodeRecipe(unit.recipe).unitId !== unit.id) throw new Error('SPEC_REFERENCE_INVALID');
+					} catch (error) { throw specFailure(error?.message, undefined, 'SPEC_REFERENCE_INVALID'); }
+				}
+				if (new Set(args.units.map(unit => unit.id)).size !== args.units.length) throw specFailure('SPEC_REFERENCE_INVALID');
+				return { answer: JSON.stringify(args), program: '' };
+			}
+			if (args.units) {
+				if (!args.units.every(unit => unit && typeof unit === 'object' && typeof unit.id === 'string')) throw new InvalidProposal('schema-policy', 'SPEC_FIELD_MISSING');
+				return { answer: JSON.stringify(args), program: '' };
+			}
+			if (!Array.isArray(args.slices)) throw new InvalidProposal('schema-policy', 'SPEC_FIELD_MISSING');
+			const assignments = args.slices;
 			if (new Set(assignments.map(item => item.id)).size !== assignments.length) throw new InvalidProposal();
 			if (planLimits.has(selected)) {
 				try {
 					const { validateTree } = load('../lib/adaptive/step-plan-validator.ts');
 					const limits = planLimits.get(selected);
+					if (args.recipes) {
+						const { decodeRecipe } = load('../lib/implementation-spec/contract.ts');
+						const ids = args.slices.flatMap(s => (s.steps ?? []).flatMap(step => step.criteria));
+						if (ids.length !== args.recipes.length || args.recipes.some((r,i) => decodeRecipe(r).unitId !== ids[i])) throw new InvalidProposal();
+					}
 					for (const slice of args.slices) validateTree(slice, limits.byTask?.[slice.id] ?? limits);
-				} catch { throw new InvalidProposal(); }
+				} catch (error) {
+					throw specFailure(error?.message, undefined, 'SPEC_REFERENCE_INVALID');
+				}
 			}
 			return { answer: JSON.stringify(args), program: '' };
 		}
@@ -139,10 +216,12 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	const tools = toolsFor(policy);
 	if (call === undefined) console.log(JSON.stringify(tools));
 	else {
-		try { console.log(JSON.stringify(normalize(tools, call))); }
+		try { console.log(JSON.stringify(normalize(tools, call, policy))); }
 		catch (error) {
 			if (!(error instanceof InvalidProposal)) throw error;
-			console.log(JSON.stringify({ rejected: error.reason }));
+			console.log(JSON.stringify(error.specCode
+				? { rejected: 'schema-policy', specCode: error.specCode, ...(error.unitId ? { unitId: error.unitId } : {}) }
+				: { rejected: error.reason }));
 		}
 	}
 }
