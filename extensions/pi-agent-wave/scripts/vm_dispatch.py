@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from stopped_tree import MAX_DISPATCH_SPEC, POLICY, check_paths, derive_delta, parents, source_bytes
+from stopped_tree import MAX_DISPATCH_SPEC, POLICY, check_paths, derive_delta, parents, rename_pairs, source_bytes
 from vm_snapshot import projected_create_only, snapshot
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -203,7 +203,10 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
     owned = [Path(p).relative_to(repo).as_posix() for p in resource['owned_paths']]
     check_paths(set(owned))
     build = resource.get('vm_build')
-    if build is not None and build != {'revision': resource['base_revision'], 'owned': owned}:
+    expected_build = {'revision': resource['base_revision'], 'owned': owned}
+    if isinstance(build, dict) and 'renames' in build:
+        expected_build['renames'] = build['renames']
+    if build is not None and build != expected_build:
         raise ValueError('VM build revision or ownership changed; verify HEAD and remove path aliases')
     if config['noTerminal']:
         if not resource['read_only'] or resource['owned_paths']:
@@ -274,6 +277,13 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
         spec['workflow'] = workflow
         if workflow['graph'] == 'build' and resource['base_revision'] != 'vm-create-only':
             spec['buildInput'] = build_identity(resource['base_revision'], source, applied)
+            if not resource['read_only']:
+                resource['vm_source_checks'] = 1
+    if 'renames' in expected_build:
+        if 'vm_source_checks' not in resource or 'adaptive' in spec or config['node'] != 'implement':
+            raise ValueError('invalid rename assignment')
+        rename_pairs(source, owned, protected, expected_build['renames'])
+        spec['renames'] = expected_build['renames']
     spec['verdicts'] = config.get('verdicts')
     if pin is not None:
         spec['generation'] = pin
@@ -371,6 +381,11 @@ def adaptive_binding(spec):
 def collect(resource):
     path = Path(resource['vm_request'])
     spec = json.loads(path.read_bytes())
+    assigned = resource.get('vm_build') or {}
+    if 'renames' in assigned or 'renames' in spec:
+        if (not spec.get('renames') or assigned != dict(revision=spec['revision'], owned=spec['owned'], renames=spec['renames'])
+                or resource.get('vm_source_checks') != 1 or 'adaptive' in spec or spec['readOnly']):
+            raise ValueError('source assignment changed')
     if 'vm_adaptive' in resource or 'adaptive' in spec:
         from adaptive.chain_verifier import ChainVerifier
         from adaptive.step_executor import StepExecutor
@@ -422,7 +437,8 @@ def collect(resource):
                     prepare(root, Path(spec['images']))
                 return boot(root, kind='verify', name=name, source=text, cache=cache, payload=payload)
             try:
-                return derive_delta(spec['source'], spec['owned'], tree, reproduce, protected=spec.get('protected', []))
+                return derive_delta(spec['source'], spec['owned'], tree, reproduce, protected=spec.get('protected', []),
+                                    renames=spec.get('renames'))
             except subprocess.TimeoutExpired as error:
                 raise TimeoutError('VM verification timed out') from error
     result = recover(path.with_suffix('.db'), request, None, verify)
@@ -438,6 +454,16 @@ def render_answers(chain):
 
 
 def collected_delta(resource, spec, result):
+    if 'vm_source_checks' in resource:
+        from source_checks import inspect_delta
+        if resource['vm_source_checks'] != 1 or spec['readOnly'] or 'buildInput' not in spec:
+            raise ValueError('source assignment changed')
+        reports = inspect_delta(Path(resource['vm_request']).parent, spec, result['owned'])
+        resource['vm_source_reports'] = reports
+        if any(row['status'] == 'invalid' for row in reports):
+            raise ValueError('generated source invalid')
+        if any(row['status'] == 'unavailable' for row in reports):
+            raise ValueError('generated checker unavailable')
     if 'buildInput' in spec:
         resource['vm_snapshot_sha256'] = spec['buildInput']['snapshotSha256']
     delta = None if spec['readOnly'] else {
@@ -445,4 +471,6 @@ def collected_delta(resource, spec, result):
         'edits': result['owned'], 'excluded': result['excluded'], 'policy': spec['policy'],
         'inputsDigest': hashlib.sha256(json.dumps(spec.get('inputs', {}), sort_keys=True).encode()).hexdigest(),
     }
+    if delta is not None and 'renames' in spec:
+        delta['renames'] = spec['renames']
     return result['excluded'], delta

@@ -1,6 +1,6 @@
 import type { GraphStore } from '../store.ts';
 import { presentFailure } from './proposal-diagnostic.ts';
-import { failureDiagnostic } from './failure-diagnostic.ts';
+import { correctedSource, failureDiagnostic } from './failure-diagnostic.ts';
 import type { Liveness } from './liveness.ts';
 import type { RuntimeAttempt } from './runtime-results.ts';
 
@@ -80,7 +80,10 @@ export function attemptDiagnosis(dbPath: string, attempt: RuntimeAttempt, audien
 }
 
 export function lifecycleFor(store: GraphStore, attempt: RuntimeAttempt, liveness?: Liveness, audience: 'display' | 'model' = 'display') {
-	return workerLifecycle({ runStatus: store.getState(attempt.runId).status, operationStatus: store.getOperation(attempt.operationId).status,
+	const state = workerLifecycle({ runStatus: store.getState(attempt.runId).status, operationStatus: store.getOperation(attempt.operationId).status,
 		attempt, collection: store.collectionState(attempt.attemptKey), liveness, advice: store.parkedAdvice(attempt.attemptKey),
 		diagnosis: attemptDiagnosis(store.dbPath, attempt, audience), blocker: blockerFor(store, attempt.runId) });
+	if (audience !== 'display' || attempt.outcome?.kind !== 'exited' || !attempt.candidateId || !correctedSource(store, attempt)) return state;
+	const history = 'Earlier Python syntax rejection corrected';
+	return { ...state, compact: `${state.label} · ${history}`, detail: `${state.detail} | ${history}` };
 }

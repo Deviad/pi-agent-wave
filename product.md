@@ -1,5 +1,11 @@
 # pi-agent-wave — Product Description
 
+Manual ordinary repository implement dispatches may explicitly authorize edited renames with `renames: [{from, to}]`. Require both paths owned and a new destination. Validate destination bytes under the destination grammar. No general deletion, implicit move detection or carry-over grant.
+
+## Source reliability
+
+Preserve decoded program text and candidate bytes without escape repair. Validate executable Python in isolation before launch. Only a proven unlaunched syntax rejection can spend the shared single correction; runtime and uncertain failures never qualify. Check generated source separately before acceptance, keeping manual host results distinct from mandatory isolated checks. Missing checkers require explicit project/global and Wave/host consent. No installation, model comparison or routing change is authorized by this policy. See `tasks/handoff-source-reliability.md` for delivery and verification requirements.
+
 ## Adversarial review by default
 
 Every new build review, independent review and repair review challenges the solution against the original goal as well as its implementation. Reviewers use only authorized evidence. A complete, substantiated review may pass with minor notes; missing required evidence or any High or Medium finding requires FAIL. Invalid reports earn no verdict. The supervisor still decides, and testing and audit remain separate. Existing runs retain their legacy contract.

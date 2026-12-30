@@ -55,11 +55,12 @@ class WorkspaceLinkTest(unittest.TestCase):
         previous = Mock(return_value=pin)
         self.ask.side_effect = [dict(workspaceRead=dict(version=2, id='read', path='code', offset=0)),
                                 dict(answer='prepared', program='pass')]
-        self.boot.side_effect = [self.boot.return_value, (0, '', {})]
+        self.boot.side_effect = [self.boot.return_value, ['valid', 0, 0], (0, '', {})]
         self.session(previous)
         replies = json.loads(self.ask.call_args.args[1])['workspaceReplies']
         self.assertEqual(replies[0]['data']['text'], 'after')
-        check, final = self.boot.call_args_list
+        check, validation, final = self.boot.call_args_list
+        self.assertEqual(validation.kwargs['kind'], 'validate')
         self.assertEqual(final.kwargs['kind'], 'execute')
         self.assertEqual(final.kwargs['source'], {'code': 'before'})
         request = check.kwargs

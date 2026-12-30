@@ -331,6 +331,56 @@ def execute(request, track, cleanup):
     return tree
 
 
+NODE_PARSE = '''
+const dialect = process.argv[1];
+let text = require('node:fs').readFileSync(0, 'utf8');
+const vm = require('node:vm');
+try {
+    if (dialect.endsWith('-typescript')) {
+        text = require('node:module').stripTypeScriptTypes(text, {mode: 'transform'});
+    }
+    if (dialect.startsWith('module')) new vm.SourceTextModule(text);
+    else vm.compileFunction(text);
+} catch (error) {
+    process.exit(error instanceof SyntaxError || error.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX' ? 42 : 43);
+}
+'''
+
+
+def check_file(dialect, text):
+    if dialect == 'python312':
+        status, line, column = validate_source(text)
+        return ['invalid' if status == 'syntax' else status, line, column]
+    if dialect == 'ash':
+        argv = ['/busybox', 'sh', '-n', '-s']
+    elif dialect in ('module', 'commonjs', 'module-typescript', 'commonjs-typescript'):
+        argv = ['/usr/bin/node', '--experimental-vm-modules', '-e', NODE_PARSE, dialect]
+    else:
+        return ['unavailable', 0, 0]
+    result = subprocess.run(argv, input=text.encode(), env={}, cwd='/', timeout=4,
+                            user=65534, group=65534, extra_groups=[], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    if not result.returncode:
+        return ['valid', 0, 0]
+    if ((dialect == 'ash' and result.returncode == 2 and b'syntax error' in result.stderr)
+            or (dialect != 'ash' and result.returncode == 42)):
+        return ['invalid', 0, 0]
+    return ['unavailable', 0, 0]
+
+
+def validate_source(text):
+    # This boot has no workspace, inputs or command. Never evaluate the code object.
+    if sys.version_info[:2] != (3, 12) or sys.implementation.name != 'cpython':
+        raise ValueError('incompatible compiler')
+    try:
+        compile(text, '<submission>', 'exec', dont_inherit=True)
+    except SyntaxError as error:
+        if 'too many nested parentheses' in error.msg:
+            raise ValueError('compiler capacity') from None
+        return ['syntax', max(0, error.lineno or 0), max(0, error.offset or 0)]
+    return ['valid', 0, 0]
+
+
 def verify(request):
     sys.path.insert(0, '/')
     from bytecode_proof import reproduce
@@ -355,7 +405,11 @@ if __name__ == '__main__':
         request = Path('/wave-fixture').read_bytes()
         data = json.loads(request)
         track = Tracker(data)
-        if data['kind'] == 'verify':
+        if data['kind'] == 'validate':
+            result = validate_source(data['text'])
+        elif data['kind'] == 'sourceChecks':
+            result = [check_file(dialect, text) for dialect, text in data['files']]
+        elif data['kind'] == 'verify':
             track.phase = 'verify'
             result = verify(data)
         else:

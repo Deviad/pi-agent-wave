@@ -64,6 +64,8 @@ class Replay(unittest.TestCase):
         return dict(program='edit', answer='observed')
 
     def boot(self, root, **request):
+        if request['kind'] == 'validate':
+            return ['valid', 0, 0]
         command = request['command']
         text = request['source']['a']
         self.booted.append((request['attempt'], command, text))

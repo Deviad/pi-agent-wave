@@ -51,7 +51,7 @@ async function toolIn(dir: string, models: string[] = ["openai-codex/gpt-5.6-sol
 /** Registers the planning operation as running on a headless worker whose launcher directory is already on disk. */
 async function startDeadAttempt(dir: string, options: { cancelExit: number; state: "alive" | "no-session" }, invocations?: { command: string; args: string[] }[]): Promise<{ tool: Record<string, any>; runId: string; operationId: string; privateRunDir: string; diagnosticsPath: string }> {
 	const { tool } = await toolIn(dir, undefined, invocations);
-	const init = parsed(await tool.execute("init", { op: "init", story: "dead-attempt", graph: "build", task: "Plan the wave" }, undefined, () => {}, {} as ExtensionContext));
+	const init = parsed(await tool.execute("init", { op: "init", story: "dead-attempt", graph: "build", task: "Plan the wave" }, undefined, () => {}, { cwd: dir } as ExtensionContext));
 	if (init.error) throw new Error(`init failed: ${init.error}`);
 	const operation = init.next.operations[0];
 	const privateRunDir = join(dir, "runs", "delegate-graph-herdr-run-private");

@@ -102,7 +102,7 @@ test("op=decide refuses recovery choices with a message that names op=resolve", 
 	const originalEnv = { ...process.env };
 	try {
 		const tool = await harness(dir);
-		const init = parsed(await tool.execute("init", { op: "init", story: "decide-guard", graph: "build", task: "Tell me the time", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, {} as ExtensionContext));
+		const init = parsed(await tool.execute("init", { op: "init", story: "decide-guard", graph: "build", task: "Tell me the time", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, { cwd: dir } as ExtensionContext));
 		const runId: string = init.state.runId; const operationId: string = init.next.operations[0].id;
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		settledThinker(store, dir, runId, operationId, "Sunday, September 13, 2026.\n");
@@ -122,7 +122,7 @@ for (const tampered of [false, true]) test(`collect's thinker template ${tampere
 	const originalEnv = { ...process.env };
 	try {
 		const tool = await harness(dir);
-		const init = parsed(await tool.execute("init", { op: "init", story: "thinker-flow", graph: "build", task: "Add a README sentence", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, {} as ExtensionContext));
+		const init = parsed(await tool.execute("init", { op: "init", story: "thinker-flow", graph: "build", task: "Add a README sentence", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, { cwd: dir } as ExtensionContext));
 		const runId: string = init.state.runId; const operationId: string = init.next.operations[0].id;
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const answerText = "Plan: one slice edits README.md to add the sentence. candidateId=fake-worker-id\n\nVERDICT: PASS\n";
@@ -175,7 +175,7 @@ test("a thinker without a retained candidate is pointed at op=retry, not op=deci
 	const originalEnv = { ...process.env };
 	try {
 		const tool = await harness(dir);
-		const init = parsed(await tool.execute("init", { op: "init", story: "failed-flow", graph: "build", task: "Add a README sentence", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, {} as ExtensionContext));
+		const init = parsed(await tool.execute("init", { op: "init", story: "failed-flow", graph: "build", task: "Add a README sentence", modelPolicy: { kind: "model", model: MODEL, reason: "fixture" } }, undefined, () => {}, { cwd: dir } as ExtensionContext));
 		const runId: string = init.state.runId; const operationId: string = init.next.operations[0].id;
 		const store = new GraphStore({ dbPath: join(dir, "graph.db") });
 		const operation = store.getOperation(operationId);

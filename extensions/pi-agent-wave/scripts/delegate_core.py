@@ -1987,7 +1987,7 @@ def vm_failure_category(resource: dict[str, Any], error: Exception, code: str, c
     """Display metadata only. Never change the error used by retry classification."""
     if not vm_failure_matches_attempt(resource):
         return None
-    if code.startswith('inventory.'):
+    if code.startswith(('inventory.', 'source.')):
         return code
     if type(error) is TimeoutError and error.args == ('VM verification timed out',):
         return 'verification.timeout'
@@ -2341,6 +2341,17 @@ def retain_proposal_metrics(resource: dict[str, Any], *, aborted: bool) -> None:
         return
 
 
+def source_history(resource: dict[str, Any]) -> dict[str, str]:
+    if resource.get('vm_request'):
+        debit = Path(resource['vm_request']).with_suffix('.correction')
+        try:
+            if debit.is_file() and not debit.is_symlink() and debit.stat().st_size == 6 and debit.read_bytes() == b'syntax':
+                return {'sourceHistory': 'preflight.syntax'}
+        except OSError:
+            pass  # History cannot govern settlement.
+    return {}
+
+
 def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | None:
     """Retain a bounded private diagnostic bundle before the attempt directory is removed."""
     attempt_dir = Path(str(resource.get("attempt_dir", "")))
@@ -2446,6 +2457,9 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
     if vm:
         if resource.get('vm_failure_category'):
             bundle['vmFailure'] = resource['vm_failure_category']
+        if 'vm_source_reports' in resource:
+            bundle['sourceReports'] = resource['vm_source_reports']
+        bundle.update(source_history(resource))
         secondary = resource.get('vm_failure_secondary')
         if secondary != 'journal.ambiguous-launch':
             secondary = None
@@ -2754,6 +2768,9 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
             proof['snapshotSha256'] = resource['vm_snapshot_sha256']
         if resource.get('vm_inspection_v2'):
             proof['inspectionV2'] = True
+        if 'vm_source_reports' in resource:
+            proof['sourceReports'] = resource['vm_source_reports']
+        proof.update(source_history(resource))
         config['vmProof'] = json.dumps(proof, sort_keys=True)
     if resource.get('vm_request'):
         # Settlement compares a second write against the same dispatch-frozen projection the guest was seeded
@@ -2818,6 +2835,8 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
             config = runtime_settle_config(resource, kind, snapshot, evidence_path)
             if vm_delta is not None:
                 config['vmDelta'] = vm_delta
+                if 'renames' in (resource.get('vm_build') or {}):
+                    config['vmRenames'] = resource['vm_build']['renames']
                 if 'vm_adaptive' in resource:
                     config['adaptiveAnswer'] = resource['vm_adaptive_answer']
             write_private(settle_config, json.dumps(config, indent=2, sort_keys=True) + "\n")

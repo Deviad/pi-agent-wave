@@ -1,5 +1,9 @@
 # pi-agent-wave
 
+For an edited move, own both paths in one ordinary repository implementation and explicitly [authorize the rename](extensions/pi-agent-wave/README.md#source-checks) at dispatch. Standalone deletions remain blocked.
+
+Wave checks submitted Python before launch and can request one replacement within the existing correction budget. A generated-file syntax failure is different: the worker already ran. Inspect the output and repair it through the build gates; never replay an ambiguous launch. See [source checks and optional setup](extensions/pi-agent-wave/README.md#source-checks).
+
 **Adversarial review is the default** for new builds and independent reviews. Reviewers challenge the plan against the request as well as checking implementation evidence. High, Medium or missing required evidence means FAIL; complete Low-only reports can pass with notes. Accept credible FAIL reports to start repair, not malformed ones. Existing unmarked runs stay legacy. See the [review contract](extensions/pi-agent-wave/README.md#adversarial-review).
 
 **Implementation specifications:** New supported repository builds plan per-unit recipes at Thinker time and give each coding worker only its own objective and artifact scope; the test step never owns or implements the later script. Pass `implementationSpec: false` at `init` to opt out. Historical and non-repository runs are unchanged. See the [package reference](extensions/pi-agent-wave/README.md#implementation-specifications).

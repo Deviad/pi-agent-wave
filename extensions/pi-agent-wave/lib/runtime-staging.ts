@@ -35,6 +35,7 @@ export function parseRuntimeStagingManifest(value: unknown): RuntimeStagingManif
 
 type VmBase = Pick<RuntimeStagingInput, "baseDir" | "baseRevision" | "attemptKey" | "ownedPaths"> & {
 	/** Accepted postimages projected into this attempt; a second write is compared against them, not HEAD. */
+	readonly vmRenames?: unknown;
 	readonly vmAppliedBase?: readonly { readonly path: string; readonly revision: string; readonly text: string }[];
 };
 
@@ -62,6 +63,7 @@ export function validateVmAppliedBase(files: readonly { readonly path: string; r
 		seen.add(path.toLowerCase());
 		if (!guestPathSupported(path)) throw new Error("unsafe projected postimage path");
 		if (typeof text !== "string" || text.length > 6 * 1024 * 1024) throw new Error("oversize projected postimage");
+		if (text === '\0!removed') continue;
 		const bytes = projectedBytes(text);
 		if (bytes.length > 4 * 1024 * 1024) throw new Error("oversize projected postimage");
 		if (text.startsWith("\0") ? bytes.toString("base64") !== text.slice(1) : text.includes("\0") || bytes.toString() !== text) throw new Error("invalid projected postimage encoding");
@@ -78,7 +80,24 @@ export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeCont
 		JSON.stringify(delta.ownedPaths) !== JSON.stringify(roots.relative) || !object(delta.edits)) throw new Error("VM snapshot binding mismatch");
 	const entries = Object.entries(delta.edits).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 	if (!entries.length || entries.length > 128) throw new Error("invalid VM edit count");
-	const base = new Map((input.vmAppliedBase ?? []).filter(item => item.revision === input.baseRevision).map(item => [item.path, projectedBytes(item.text)]));
+	const removed = new Set<string>();
+	if (input.vmRenames !== undefined || delta.renames !== undefined) {
+		if (input.baseRevision === 'vm-create-only' || !Array.isArray(input.vmRenames) || !Array.isArray(delta.renames) ||
+			!delta.renames.length || entries.length + delta.renames.length > 128 || canonical(input.vmRenames) !== canonical(delta.renames)) {
+			throw new Error('VM rename binding mismatch');
+		}
+		const targets = new Set<string>();
+		const written = new Set(entries.map(([name]) => name.toLowerCase()));
+		for (const pair of delta.renames) {
+			if (!object(pair) || typeof pair.from !== 'string' || typeof pair.to !== 'string' || !guestPathSupported(pair.from) ||
+				!roots.relative.some(root => pair.from === root || String(pair.from).startsWith(`${root}/`)) ||
+				written.has(pair.from.toLowerCase()) || targets.has(pair.to) || !Object.hasOwn(delta.edits, pair.to)) throw new Error('invalid VM rename');
+			written.add(pair.from.toLowerCase());
+			removed.add(pair.from);
+			targets.add(pair.to);
+		}
+	}
+	const base = new Map((input.vmAppliedBase ?? []).filter(item => item.revision === input.baseRevision && item.text !== '\0!removed').map(item => [item.path, projectedBytes(item.text)]));
 	const names = new Map<string, string>();
 	const filesSeen = new Set(entries.map(([path]) => path.toLowerCase()));
 	const validated = entries.map(([path, value]) => {
@@ -102,12 +121,13 @@ export function stageVmDelta(input: VmBase, delta: unknown, content: RuntimeCont
 		if (projected !== undefined && projected.equals(bytes)) throw new Error(`second write leaves ${path} unchanged`);
 		return { path, bytes };
 	});
-	const changes = validated.map(({ path, bytes }) => ({ path, after: content.retain(bytes), mode: 0o644 }));
+	const writes = validated.map(({ path, bytes }) => ({ path, after: content.retain(bytes), mode: 0o644 }));
+	const changes = [...writes, ...Array.from(removed, path => ({ path, after: null, mode: 0o644 }))];
 	const snapshotDigest = createHash("sha256").update(canonical(delta)).digest("hex");
 	const manifest = content.retain(Buffer.from(canonical({ version: 1, workspace, attemptKey: input.attemptKey,
 		baseRevision: input.baseRevision, ownedPaths: roots.relative, snapshotDigest, changes, readOnly: false,
 		...(input.baseRevision === "vm-create-only" ? {} : { vmRepository: true }) })));
-	return { manifest, files: changes.map(change => change.after), changes };
+	return { manifest, files: writes.map(change => change.after), changes };
 }
 
 export interface RuntimeStagingInput {

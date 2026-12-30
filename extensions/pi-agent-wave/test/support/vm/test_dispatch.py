@@ -80,6 +80,408 @@ def transcript_boundary(folder, digest):
 
 
 class MandatoryVM(unittest.TestCase):
+    def test_edited_rename(self):
+        import base64
+        from stopped_tree import derive_delta
+        old = {'old.py': 'pass', 'keep': ''}
+        tree = {'new.ts': base64.b64encode(b'const n: number = 1').decode(), 'keep': ''}
+        pair = [{'from': 'old.py', 'to': 'new.ts'}]
+        owned = ['old.py', 'new.ts']
+        def audit(inventory, paths=owned, moves=pair, protected=()):
+            return derive_delta(old, paths, inventory, lambda *_: False, renames=moves, protected=protected)
+        self.assertEqual(audit(tree)['owned'], {'new.ts': 'const n: number = 1'})
+        for inventory in ({'keep': ''}, {'new.ts': ''}, dict(tree, **{'old.py': ''})):
+            with self.assertRaises(ValueError):
+                audit(inventory)
+        for moves in ([], pair + pair, [{'from': 'old.py', 'to': 'keep'}]):
+            with self.assertRaises(ValueError):
+                audit(tree, moves=moves)
+        with self.assertRaises(ValueError):
+            audit(tree, paths=['new.ts'])
+        with self.assertRaises(ValueError):
+            audit(tree, protected=['old.py'])
+
+    def test_move_leaves_only_original_empty_parents(self):
+        from stopped_tree import derive_delta
+        def audit(tree):
+            return derive_delta({'src/old.py': 'pass'}, ['src', 'dst'], tree, lambda *_: False,
+                                renames=[{'from': 'src/old.py', 'to': 'dst/new.py'}])
+        tree = {'dst': None, 'dst/new.py': '', 'src': None}
+        self.assertEqual(audit(tree)['owned'], {'dst/new.py': ''})
+        with self.assertRaises(ValueError):
+            audit(dict(tree, extra=None))
+
+    def test_source_boundary(self):
+        import time
+        from vm_proposal import decode
+        import vm_broker as broker
+        text = 's = r"π\\n"\r\nprint(s)\r\n'
+        bad = text.replace('\r\n', r'\n')
+        policy = dict(check=True, readOnly=False)
+        for native in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').touch()
+                path = root / 'vm.json'
+                spec = dict(images=tmp, attempt='fixture', readOnly=False, owned=['result'], source={})
+                def parse(name, arguments):
+                    block = (dict(type='toolCall', name=name, arguments=arguments, rawArguments=json.dumps(arguments))
+                             if native else dict(type='text', text=json.dumps(dict(name=name, arguments=arguments))))
+                    message = dict(stopReason='stop', content=[block])
+                    return decode(spec, time.monotonic()+30, policy, message, native)
+                replies = [parse('run_check', dict(check=text)), parse('submit_changes', dict(answer='ok', program=bad)),
+                           parse('submit_changes', dict(answer='ok', program=text))]
+                self.assertEqual(replies[1]['program'], bad)  # malformed at submission, not transport
+                events = []
+                def boot(_, **request):
+                    decoded = json.loads(json.dumps(request).encode())
+                    kind = decoded['kind']
+                    program = decoded.get('text', decoded.get('command'))
+                    events.append((kind, program))
+                    if kind == 'validate':
+                        return ['syntax', 1, 9] if program == bad else ['valid', 0, 0]
+                    if kind == 'check':
+                        return dict(status=0, output='', tree={})
+                    return 0, '', {}
+                with patch.object(broker, 'ask', side_effect=replies), patch.object(broker, 'boot', boot):
+                    broker.session(path, spec, ['task'], root)
+                self.assertEqual(events, [('validate', text), ('check', text), ('validate', bad),
+                                          ('validate', text), ('execute', text)])
+                self.assertEqual(json.loads(path.with_suffix('.execution').read_bytes())['command'], text)
+                evidence = json.loads(path.with_suffix('.debug').read_bytes())
+                # Control stripping is intentionally display-only; CR survives the execution journal.
+                displayed = text.replace('\r', '')
+                self.assertEqual(evidence['checks'][0]['program'], displayed)
+                self.assertEqual(evidence['execution']['program'], displayed)
+
+    def test_source_rejection_never_launches(self):
+        import vm_broker as broker
+        invalid = dict(answer='bad', program=r'x=1\nprint(x)')
+        syntax = ['syntax', 1, 4]
+        for responses, frames, reason in (
+                ([invalid, invalid], [syntax, syntax], 'source syntax rejected'),
+                ([invalid, dict(check='pass')], [syntax], 'source syntax rejected'),
+                ([invalid], [TimeoutError()], 'source validator unavailable'),
+                ([invalid], [['valid', False, 0]], 'source validator unavailable'),
+                ([invalid], [['syntax', -1, 0]], 'source validator unavailable')):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').touch()
+                path = root / 'vm.json'
+                spec = dict(images=tmp, attempt='fixture', readOnly=False, owned=['result'], source={})
+                with patch.object(broker, 'ask', side_effect=responses) as ask, \
+                        patch.object(broker, 'boot', side_effect=frames) as boot, \
+                        self.assertRaisesRegex(ValueError, reason):
+                    broker.session(path, spec, ['task'], root)
+                self.assertEqual(ask.call_count, len(responses))
+                self.assertEqual([c.kwargs['kind'] for c in boot.call_args_list], ['validate'] * len(frames))
+                self.assertFalse(path.with_suffix('.execution').exists())
+                self.assertFalse(path.with_suffix('.db').exists())
+                self.assertEqual(path.with_suffix('.correction').exists(), len(responses) == 2)
+
+    def test_malformed_replacement_retains_terminal_proposal_cause(self):
+        import vm_broker as broker
+        from vm_diagnostic import PROVIDER_FAILURE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'boot').touch()
+            path = root / 'vm.json'
+            spec = dict(images=tmp, attempt='fixture', readOnly=False, owned=['result'], source={})
+            responses = [dict(answer='bad', program='return'), broker.Rejection('schema-policy')]
+            with patch.object(broker, 'ask', side_effect=responses), \
+                    patch.object(broker, 'boot', return_value=['syntax', 1, 1]) as boot, \
+                    self.assertRaises(broker.ProviderFailure) as failure:
+                broker.session(path, spec, ['task'], root)
+            self.assertEqual(boot.call_count, 1)
+            self.assertEqual(path.with_suffix('.correction').read_bytes(), b'syntax')
+            self.assertFalse(path.with_suffix('.execution').exists())
+            self.assertRegex(str(failure.exception), 'invalid proposal')
+            self.assertTrue(PROVIDER_FAILURE.fullmatch(str(failure.exception)), str(failure.exception))
+
+    def test_source_competing_corrections(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from source_preflight import Preflight
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            def claim(reason):
+                try:
+                    Preflight(path, 'attempt', None, None).debit(reason)
+                    return reason
+                except ValueError:
+                    return None
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                claims = list(pool.map(claim, ('format', 'syntax')))
+            self.assertEqual([c for c in claims if c], [path.with_suffix('.correction').read_text()])
+
+    def test_source_permit_and_durable_debit(self):
+        from source_preflight import Preflight
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'vm.json'
+            def fresh():
+                return Preflight(path, 'attempt', lambda _: ['valid', 0, 0], None)
+            validator = fresh()
+            validator.validate('check', 'pass\n', time.monotonic()+10)
+            for source in (r'pass\n', 'pass\n'):
+                with self.assertRaisesRegex(ValueError, 'assignment changed'):
+                    validator.consume('check', source, 'attempt')
+            validator.debit('format')
+            with self.assertRaisesRegex(ValueError, 'correction unavailable'):
+                fresh().debit('syntax')
+            path.with_suffix('.execution').touch()
+            with self.assertRaisesRegex(ValueError, 'assignment changed'):
+                fresh().validate('program', 'pass', time.monotonic()+10)
+
+    def test_checker_consent_and_destinations(self):
+        import argparse
+        import checker_setup as setup
+        import hashlib
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            project = home / 'project'
+            project.mkdir()
+            package = home / 'fixture'
+            package.write_bytes(b'fake standalone checker')
+            args = argparse.Namespace(package=package, sha256=hashlib.sha256(package.read_bytes()).hexdigest(), existing=False)
+            with patch.object(Path, 'home', return_value=home), patch.object(sys, 'stdin') as stdin, \
+                    patch.object(sys, 'stdout'), patch.object(setup, 'verify_generation') as verify, \
+                    patch.object(setup.prepared, 'prepare', return_value='pin') as prepare:
+                stdin.isatty.return_value = False
+                with self.assertRaisesRegex(ValueError, 'interactive'):
+                    setup.install(args, project, 'python', [])
+                stdin.isatty.return_value = True
+                for scope in ('global', 'project'):
+                    for choice in ('wave', 'host', 'both'):
+                        store = setup.Store(project, scope, 'python')
+                        for consent in ('no', 'yes'):
+                            prompt = Mock(side_effect=[scope, choice, consent])
+                            with patch('builtins.input', prompt):
+                                setup.install(args, project, 'python', [])
+                            for dest in ('wave', 'host'):
+                                self.assertEqual(bool(store.read(dest)), consent == 'yes' and choice in (dest, 'both'))
+                                store.remove(dest)
+                verify.side_effect = ValueError('incomplete generation')
+                with patch('builtins.input', side_effect=['project', 'wave', 'yes']):
+                    setup.install(args, project, 'python', [])
+                self.assertIsNone(store.read('wave'))
+                prepare.side_effect = OSError('archive unavailable')
+                args.existing = True
+                package.chmod(0o700)
+                with patch('builtins.input', side_effect=['project', 'both', 'yes']):
+                    setup.install(args, project, 'python', [])
+                self.assertIsNone(store.read('wave'))
+                self.assertEqual(store.read('host')['path'], str(package))
+                store.remove('host')
+                self.assertTrue(package.exists())
+
+    def test_manual_cli_matches_real_checkout(self):
+        import checker_setup as setup
+        import hashlib
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'project with spaces'
+            project.mkdir()
+            env = dict(HOME=str(home), PATH=os.environ['PATH'], GIT_CONFIG_NOSYSTEM='1')
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                                                *args], cwd=project, env=env, text=True).strip()
+            git('init', '-q')
+            git('commit', '--allow-empty', '-qm', 'base')
+            revision = git('rev-parse', 'HEAD')
+            target = project / '-example file.ts'
+            target.write_bytes(b'const n: number = 1;')
+            node = Path(shutil.which('node')).resolve()
+            with patch.object(Path, 'home', return_value=home):
+                setup.Store(project, 'project', 'node').install_host(node, setup.prepared.digest(node), True)
+            row = dict(path=target.name, sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
+                       dialect='module-typescript', revision=revision)
+            proof = home / 'proof.json'
+            proof.write_text(json.dumps(dict(revision=revision, sourceReports=[row])))
+            def report(**extra):
+                return subprocess.run([sys.executable, '-IB', str(SCRIPTS / 'checker_setup.py'), 'report', 'node',
+                                       './' + target.name, '--proof', str(proof), '--revision', revision, '--result', 'valid'],
+                                      env={**env, **extra}, cwd=project, capture_output=True, text=True, timeout=15)
+            first = report()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn('match supplied evidence', first.stdout)
+            git('commit', '--allow-empty', '-qm', 'changed revision, same bytes')
+            for result in (report(), report(GIT_DIR=str(home / 'unrelated'))):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('revision mismatch', result.stderr)
+
+    def test_checker_catalog_extension(self):
+        with patch.object(sys, 'path', [str(SCRIPTS.parent / 'lib'), *sys.path]):
+            import source_checks as checks
+            from vm import prepared
+        extra = checks.Checker('example', 'example-v1', 'test-runtime', 'parse-only', ('.example',), ('Examplefile',))
+        spec = dict(attempt='a', revision='base', generation='synthetic', images='unused')
+        with patch.object(checks, 'CATALOG', (*checks.CATALOG, extra)), patch.object(prepared, 'boot_generation') as boot:
+            boot.return_value = [['valid', 0, 0], ['invalid', 2, 1]]
+            reports = checks.inspect_delta(None, spec, {'Examplefile': 'ok', 'bad.example': 'bad', 'other': 'unknown'})
+            self.assertEqual(boot.call_args.kwargs['files'], [['example-v1', 'ok'], ['example-v1', 'bad']])
+            self.assertEqual([r['status'] for r in reports], ['valid', 'invalid', 'unchecked'])
+            self.assertEqual(reports[0]['checker']['runtime'], 'test-runtime')
+            self.assertEqual(reports[0]['checker']['language'], 'example')
+
+    def test_checker_discovery_and_manual_revision(self):
+        import checker_setup as setup
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            project = home / 'project'
+            project.mkdir()
+            tool = home / 'node'
+            tool.write_bytes(b'not executable code')
+            tool.chmod(0o700)
+            digest = hashlib.sha256(tool.read_bytes()).hexdigest()
+            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, PATH=tmp), \
+                    patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected discovery execution')):
+                info = setup.discover(project, 'node', home)
+                self.assertEqual(info['host'], 'unverified')
+                self.assertEqual(info['wave'], 'missing')
+                store = setup.Store(project, 'global', 'node')
+                store.install_host(tool, digest, True)
+                self.assertEqual(setup.discover(project, 'node', home)['host'], 'approved-bytes')
+                tool.write_bytes(b'changed')
+                self.assertEqual(setup.discover(project, 'node', home)['host'], 'changed')
+                store.save('wave', dict(images=str(home), pin='0'*64, version=store.version))
+                self.assertEqual(setup.discover(project, 'node', home)['wave'], 'changed')
+                root = home / 'generations' / 'fixture'
+                root.mkdir(parents=True)
+                for name in setup.prepared.FILES:
+                    (root / name).write_bytes(b'synthetic')
+                pin = setup.prepared.seal(root)
+                root.rename(root.parent / pin)
+                store.save('wave', dict(images=str(home), pin=pin, version=store.version))
+                self.assertEqual(setup.discover(project, 'node', home)['wave'], 'verified-generation')
+            target = project / '-file name.ts'
+            proof = home / 'proof.json'
+            record = dict(revision='base', sourceReports=[dict(revision='base', path=target.name, sha256=digest, dialect='module-typescript')])
+            proof.write_text(json.dumps(dict(vmProof=json.dumps(record))))
+            hashes = {str(target): digest}
+            self.assertEqual(setup.compare(proof, project, hashes, 'base'), 'base')
+            for version, value in [('other', digest), ('base', '0'*64)]:
+                with self.assertRaisesRegex(ValueError, 'revision mismatch'):
+                    setup.compare(proof, project, {str(target): value}, version)
+            record['sourceReports'] *= 2
+            proof.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, 'revision mismatch'):
+                setup.compare(proof, project, hashes, 'base')
+
+    def test_checker_permission_and_concurrent_registration(self):
+        import checker_setup as setup
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'project'
+            project.mkdir()
+            tool = home / 'trusted'
+            tool.write_bytes(b'not an executable; discovery must not run this')
+            digest = setup.prepared.digest(tool)
+            with patch.object(Path, 'home', return_value=home):
+                store = setup.Store(project, 'project', 'node')
+                tool.chmod(0o777)
+                with self.assertRaises(ValueError):
+                    store.install_host(tool, digest, True)
+                self.assertIsNone(store.read('host'))
+                tool.chmod(0o700)
+                store.install_host(tool, digest, True)
+                tool.chmod(0o755)
+                self.assertEqual(setup.discover(project, 'node', home)['host'], 'changed')
+                store.remove('host')
+                self.assertTrue(tool.exists())
+                child = '''import sys, pathlib
+sys.path.insert(0, sys.argv[1])
+import checker_setup as setup
+from unittest.mock import patch
+sys.argv = ['checker_setup', 'setup', 'node', '--package', sys.argv[2], '--sha256', sys.argv[3]]
+with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout,'isatty',return_value=True), patch('builtins.input', side_effect=['project','host','yes']):
+    setup.main()
+'''
+                jobs = [subprocess.Popen([sys.executable, '-IBc', child, str(SCRIPTS), str(tool), digest],
+                                         cwd=project, env=dict(HOME=str(home), PATH=os.environ['PATH']),
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+                for job in jobs:
+                    out, err = job.communicate(timeout=30)
+                    self.assertEqual(job.returncode, 0, err)
+                    self.assertIn(b'Host bytes verified', out)
+                self.assertEqual(store.cli.read_bytes(), tool.read_bytes())
+                self.assertEqual(store.read('host')['digest'], digest)
+                self.assertIsNone(setup.lookup(home, 'node', 'host'))
+
+    def test_checker_refuses_redirected_install(self):
+        import checker_setup as setup
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'project'
+            project.mkdir()
+            package = home / 'package'
+            package.write_bytes(b'fixture')
+            with patch.object(Path, 'home', return_value=home):
+                store = setup.Store(project, 'global', 'node')
+                store.cli.parent.parent.mkdir()
+                store.cli.parent.symlink_to(project)
+                with self.assertRaises(ValueError):
+                    store.install_host(package, setup.prepared.digest(package), False)
+                self.assertEqual(list(project.iterdir()), [])
+                self.assertIsNone(store.read('host'))
+
+    def test_scoped_checker(self):
+        import hashlib
+        import shlex
+        import checker_setup as setup
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            package = home / 'trusted fake'
+            package.write_bytes(b'fake')
+            digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            project = home / 'project'
+            other = home / 'other'
+            project.mkdir()
+            other.mkdir()
+            with patch.object(Path, 'home', return_value=home):
+                for scope in ('global', 'project'):
+                    store = setup.Store(project, scope, 'python')
+                    tool = store.install_host(package, digest, False)
+                    self.assertEqual(tool, store.install_host(package, digest, False))
+                    self.assertEqual(setup.lookup(project, 'python', 'host')['path'], str(tool))
+                    command = setup.manual(tool, project / '-test file.py', 'python312')
+                    self.assertEqual(shlex.split(command)[-1], str(project / '-test file.py'))
+                    inherited = setup.lookup(other, 'python', 'host')
+                    self.assertEqual(inherited, store.read('host') if scope == 'global' else None)
+                    with self.assertRaises(ValueError):
+                        store.install_host(package, '0'*64, False)
+                    store.remove('host')
+                    self.assertFalse(tool.exists())
+                    self.assertTrue(package.exists())
+
+    def test_preflight_once_before_execution_claim(self):
+        import vm_broker as broker
+        from tempfile import TemporaryDirectory
+        bad = r'x = 1\nprint(x)'
+        good = 'x = 1\nprint(x)'
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'boot').touch()
+            path = root / 'evidence'
+            spec = dict(images=tmp, attempt='fixture', readOnly=False, owned=['result'], source={})
+            launched = []
+            def boot(_, **request):
+                if request['kind'] == 'validate':
+                    self.assertFalse(path.with_suffix('.execution').exists())
+                    self.assertNotIn('command', request)
+                    return ['syntax', 1, 7] if request['text'] == bad else ['valid', 0, 0]
+                launched.append(request['command'])
+                return 0, '', {}
+            replies = [dict(answer='done', program=text) for text in (bad, good)]
+            with patch.object(broker, 'ask', side_effect=replies) as ask, patch.object(broker, 'boot', boot), \
+                    patch.object(broker, 'record'):
+                self.assertEqual(broker.session(path, spec, ['task'], root), 'done')
+                self.assertEqual(launched, [good])
+                self.assertIn('line 1', ask.call_args.args[2])
+                self.assertTrue(path.with_suffix('.correction').exists())
+
     def test_attempt_skill_budget_and_integrity(self):
         import hashlib
         import vm_broker as broker
@@ -1960,6 +2362,127 @@ class StoppedCollection(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('WAVE_TEST_IMAGE_DIR'), 'requires verified images')
 class Dispatch(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('WAVE_TEST_RUNTIME_DIR'), 'requires pinned Linux Node')
+    def test_compile_only_guest(self):
+        import vm_broker as broker
+        images = Path(os.environ['WAVE_TEST_IMAGE_DIR'])
+        # Executing even the prefix would terminate the guest instead of returning a frame.
+        prefix = "import os; os._exit(37)"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broker.prepare(root, images, None)
+            for source, expected in ((prefix, 'valid'), (prefix + r'\npass', 'syntax'),
+                                     ('return 1', 'syntax'), ('if True:\npass', 'syntax'),
+                                     ('if True:', 'syntax'), (r'''x = '{"data":"a\\\\nb"}'; pattern = r'\\w+' ''', 'valid')):
+                with self.subTest(expected=expected):
+                    result = broker.boot(root, kind='validate', text=source, field='program', attempt='fixture')
+                    self.assertEqual(result[0], expected)
+
+    def test_checker_setup_real_generation(self):
+        import argparse
+        import checker_setup as setup
+        from source_checks import inspect_delta
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'project'
+            project.mkdir()
+            images = home / 'images'
+            images.mkdir()
+            for name in ('Image', 'noble-server-cloudimg-arm64-root.tar.xz', 'node', 'node-v24.21.0-linux-arm64.tar.xz', 'pip.whl'):
+                origin = 'WAVE_TEST_RUNTIME_DIR' if name == 'node' else 'WAVE_TEST_IMAGE_DIR'
+                (images / name).symlink_to(Path(os.environ[origin]) / name)
+            with patch.dict(os.environ, PI_WAVE_VM_IMAGES=str(images)), patch.object(Path, 'home', return_value=home), \
+                    patch.object(sys, 'stdin'), patch.object(sys, 'stdout'), \
+                    patch('builtins.input', side_effect=['project', 'wave', 'yes'] * 2):
+                pins = []
+                for _ in range(2):
+                    setup.install(argparse.Namespace(), project, 'node', [project / 'example.ts'])
+                    receipt = setup.discover(project, 'node', images)
+                    self.assertEqual(receipt['wave'], 'verified-generation')
+                    pins.append(receipt['pin'])
+                self.assertEqual(pins[0], pins[1])
+                self.assertEqual(setup.discover(home, 'node', images)['wave'], 'missing')
+                spec = dict(images=str(images), generation=pins[0], revision='base', attempt='fixture')
+                self.assertEqual(inspect_delta(home, spec, {'example.ts': 'const x: number = 1;'})[0]['status'], 'valid')
+                setup.Store(project, 'project', 'node').remove('wave')
+                self.assertEqual(setup.discover(project, 'node', images)['wave'], 'missing')
+                self.assertTrue((images / 'generations' / pins[0]).exists())
+
+    def test_manual_commands_in_disposable_linux(self):
+        import checker_setup as setup
+        from vm import transfer
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = Path(os.environ['WAVE_TEST_IMAGE_DIR'])
+            transfer.prepare(root, images, transfer.node_runtime(Path(os.environ['WAVE_TEST_RUNTIME_DIR'])))
+            ram = root / 'ram'
+            (ram / 'usr/bin/env').symlink_to('/bin/busybox')
+            busybox = setup.Store(root, 'global', 'busybox').cli.name
+            (ram / 'usr/bin' / busybox).symlink_to('/busybox')
+            cases = [('python312', '/usr/bin/python3.12', 'raise Exception()', 'return 1'),
+                     ('module', '/usr/bin/node', 'export const x = 1; throw Error()', 'const x: number = 1;'),
+                     ('module-typescript', '/usr/bin/node', 'const x: number = 1;', 'const x: = 1;'),
+                     ('ash', '/usr/bin/' + busybox, 'exit 9', 'if true; then')]
+            commands = []
+            for dialect, tool, good, bad in cases:
+                for text, valid in ((good, True), (bad, False)):
+                    path = Path("-space ' $(exit 4)")
+                    commands.append((setup.manual(tool, path, dialect), text, valid))
+            script = '''import subprocess, pathlib
+for index, (cmd, text, valid) in enumerate(%r):
+    pathlib.Path(%r).write_text(text)
+    p = subprocess.run(['/busybox','sh','-c',cmd], capture_output=True)
+    assert (p.returncode == 0) == valid and p.returncode not in (125,126,127), (index, p.returncode, p.stderr[:300])
+''' % (commands, str(path))
+            result = transfer.boot(root, kind='check', command=script, inputs={}, source={}, owned=[])
+            self.assertEqual(result['status'], 0, result['output'])
+
+    def test_generated_sources(self):
+        import vm_broker as broker
+        from source_checks import inspect_delta
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixtures = {'a.py': 'x = 1', 'b.mjs': 'export const x = 1;', 'c.ts': 'const x: number = 1;',
+                        'd.sh': 'echo "$(echo ok)"', 'e.cjs': 'module.exports = 1'}
+            invalid = {'a.py': 'return', 'b.mjs': 'const x: number = 1;', 'c.ts': 'const x: = 1;',
+                       'd.sh': 'if true; then', 'e.cjs': 'export const x = 1;'}
+            spec = dict(images=os.environ['WAVE_TEST_IMAGE_DIR'], revision='fixture', attempt='fixture')
+            with patch.object(broker, 'boot', wraps=broker.boot):
+                for files, expected in [(invalid, 'invalid'), (fixtures, 'valid')]:
+                    reports = inspect_delta(root, spec, files)
+                    self.assertEqual({r['path']: r['status'] for r in reports}, dict.fromkeys(files, expected))
+
+    def test_source_roundtrip_and_correction(self):
+        import vm_broker as broker
+        import time
+        for native in (True, False):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / 'vm.json'
+                spec = dict(source={}, owned=['example.py'], readOnly=False, attempt='fixture', inputs={},
+                            images=os.environ['WAVE_TEST_IMAGE_DIR'])
+                bad = r'print(1)\nprint(2)'
+                check = "s = r'庭\\n'\r\nassert len(s) == 3"
+                program = check + "\nopen('example.py','w').write('x = 1\\n')"
+                calls = iter([('run_check', dict(check=bad)), ('run_check', dict(check=check)),
+                              ('submit_changes', dict(answer='edited', program=program))])
+                def ask(spec, request, instructions, deadline, policy):
+                    name, args = next(calls)
+                    call = dict(name=name, arguments=args)
+                    block = (dict(type='toolCall', rawArguments=json.dumps(args), **call) if native else
+                             dict(type='text', text=json.dumps(call)))
+                    message = dict(content=[block], stopReason='toolUse' if native else 'stop')
+                    decoded = broker.decode(spec, time.monotonic() + 30, policy, message, native)
+                    self.assertEqual(decoded, args)
+                    return decoded
+                with patch.object(broker, 'ask', ask), patch.object(broker, 'boot', wraps=broker.boot) as boot:
+                    self.assertEqual(broker.session(path, spec, ['task'], root), 'edited')
+                self.assertEqual([(c.kwargs['kind'], c.kwargs.get('command', c.kwargs.get('text')))
+                                  for c in boot.call_args_list], [('validate', bad), ('validate', check),
+                                  ('check', check), ('validate', program), ('execute', program)])
+                self.assertEqual(json.loads(path.with_suffix('.execution').read_bytes())['command'], program)
+                self.assertFalse((root / 'example.py').exists())
+
     def test_failed_execution_trace_and_patch(self):
         import vm_broker as broker
         with tempfile.TemporaryDirectory() as tmp:
@@ -1968,7 +2491,7 @@ class Dispatch(unittest.TestCase):
             spec = dict(source={}, owned=['example.py'], readOnly=False, attempt='test', inputs={},
                         images=os.environ['WAVE_TEST_IMAGE_DIR'])
             program = "open('example.py','w').write('a = 1\\n')\nraise TypeError('expected text; password=secret-canary')"
-            with patch.object(broker, 'proposal', return_value=dict(program=program, answer='probe')):
+            with patch.object(broker, 'ask', return_value=dict(program=program, answer='probe')):
                 with self.assertRaisesRegex(ValueError, 'guest program failed'):
                     broker.session(path, spec, [], root)
             raw = path.with_suffix('.debug').read_text()
@@ -2018,6 +2541,12 @@ class Dispatch(unittest.TestCase):
                          ('execute', 'inventory', 'inventory.metadata'))
         self.assertEqual(guest['programBytes'], len(command.encode()))
         self.assertGreater(guest['entriesVisited'], 0)
+        summary = self.retained_summary(bundle, resource)
+        public = ('verification.guest-rejected: workspace inventory rejected file metadata; '
+                  'secondary: recovery refused an ambiguous launch')
+        self.assertEqual(summary, f"{public}; private evidence: {resource['run_id']}/fixture attempt {resource['acpx_attempt_key']}")
+
+    def retained_summary(self, bundle, resource):
         display = '''
 import { GraphStore } from './store.ts';
 import { failureDiagnostic } from './lib/failure-diagnostic.ts';
@@ -2032,9 +2561,7 @@ try {
         summary = subprocess.check_output([core.NODE, '--experimental-strip-types', '--input-type=module',
                                            '-e', display, str(bundle), resource['run_id'], resource['operation_id'],
                                            resource['acpx_attempt_key']], cwd=SCRIPTS.parent, text=True).strip()
-        public = ('verification.guest-rejected: workspace inventory rejected file metadata; '
-                  'secondary: recovery refused an ambiguous launch')
-        self.assertEqual(summary, f"{public}; private evidence: {resource['run_id']}/fixture attempt {resource['acpx_attempt_key']}")
+        return summary
 
     def test_review(self):
         self.run_attempt(True)
@@ -2137,6 +2664,21 @@ raise SystemExit(7)'''
                                  os.environ['WAVE_TEST_IMAGE_DIR'], None, 'node')
             self.assertEqual(list(root.iterdir()), [])
 
+    def test_detached_invalid_output(self):
+        self.run_attempt(False, detached=True, model='offline/invalid-output')
+
+    def test_detached_edited_rename(self):
+        self.run_attempt(False, detached=True, model='offline/rename')
+
+    def test_detached_invalid_rename(self):
+        self.run_attempt(False, detached=True, model='offline/rename-invalid')
+
+    def test_detached_invalid_typescript(self):
+        self.run_attempt(False, detached=True, model='offline/invalid-typescript')
+
+    def test_detached_source_correction(self):
+        self.run_attempt(False, detached=True, model='offline/source-correction')
+
     def test_detached_build(self):
         self.run_attempt(False, detached=True)
 
@@ -2178,11 +2720,18 @@ raise SystemExit(7)'''
                 os.chdir(repo)
             task = private / 'task'
             task.write_text('edit fixture')
-            corrected = model == 'offline/correction'
+            source_correction = model == 'offline/source-correction'
+            corrected = source_correction or model == 'offline/correction'
             owned = ['screen.py', 'strings.json'] if corrected else ['screen.py']
+            move = model in ('offline/rename', 'offline/rename-invalid')
+            if move or model == 'offline/invalid-typescript':
+                owned.append('new.ts')
             if mode == 'repository' and (not review or applied):
                 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-                (private / 'vm-build.json').write_text(json.dumps(dict(revision=revision, owned=[] if applied else owned)))
+                build = dict(revision=revision, owned=[] if applied else owned)
+                if move:
+                    build['renames'] = [{'from': 'screen.py', 'to': 'new.ts'}]
+                (private / 'vm-build.json').write_text(json.dumps(build))
                 (repo / 'module.py').write_text('private-staged')
                 subprocess.run(['git', 'add', 'module.py'], check=True)
                 (repo / 'module.py').write_text('private-unstaged')
@@ -2254,6 +2803,14 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             if corrected:
                 labels = (json.dumps({'label': 'Caffè "A"\\B'}, ensure_ascii=False) + '\n').encode()
                 command += f"; open('strings.json','xb').write({labels!r})"
+            if move:
+                command += "; os.rename('screen.py','new.ts')"
+                text = 'const n: number = 1;' if model_id == 'rename' else 'const n: = 1;'
+                command += f"; open('new.ts', 'w').write({text!r})"
+            if model_id == 'invalid-typescript':
+                command += "; open('new.ts', 'x').write('const private_sentinel: = 1;')"
+            if model_id == 'invalid-output':
+                command += "; open('screen.py','w').write('private_sentinel =')"
             if model_id == 'rejected-inventory':
                 command += "; os.chmod('screen.py', 0o600)"
             if command:
@@ -2273,7 +2830,13 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             trap.chmod(0o700)
             fake = root / 'pi'
             provider = '#!/bin/sh\nset -eu\ncase " $* " in *" --no-tools "*) :;; *) exit 1;; esac\n'
-            if corrected:
+            if source_correction:
+                rejected = json.loads(json.dumps(event))
+                rejected['message']['content'][0]['text'] = json.dumps(dict(name='submit_changes', arguments={
+                    'answer': answer, 'program': r'x = 1\ny = 2'}))
+                provider += ('grep -q screen.py\ncase "$*" in *"Not executed. Replace the complete program"*) :;;\n'
+                             '*) cat <<\'EOF\'\n' + json.dumps(rejected) + '\nEOF\nexit 0;;\nesac\n')
+            elif corrected:
                 rejected = json.loads(json.dumps(event))
                 rejected['message']['content'][0]['text'] = json.dumps(dict(name='submit_changes', arguments={
                     'program': "open('screen.py','w').write('rejected'); raise RuntimeError('must not execute')"}))
@@ -2378,7 +2941,26 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
             if result.returncode and debug.is_file():
                 self.fail(json.loads(debug.read_bytes()).get('broker', 'VM worker failed'))
             self.assertEqual(result.returncode, 0)
-            if corrected:
+            if model_id in ('invalid-output', 'invalid-typescript', 'rename-invalid'):
+                with self.assertRaises(core.DelegateError):
+                    core.settle_runtime_attempt(private, resource)
+                self.assertFalse((private / 'runtime-settlement-fixture.json').exists())
+                self.assertFalse(Path(resource['vm_request']).with_suffix('.correction').exists())
+                self.assertEqual((repo / 'screen.py').read_text(), 'before')
+                bundle = private / 'failure-fixture.json'
+                data = json.loads(bundle.read_bytes())
+                self.assertEqual(data['vmFailure'], 'source.invalid')
+                typescript = move or model_id == 'invalid-typescript'
+                self.assertEqual(data['sourceReports'][0]['path'], 'new.ts' if typescript else 'screen.py')
+                self.assertEqual(data['sourceReports'][0]['status'], 'invalid')
+                self.assertFalse((repo / 'new.ts').exists())
+                summary = self.retained_summary(bundle, resource)
+                self.assertNotIn('private_sentinel', summary)
+                self.assertNotIn('screen.py', summary)
+                self.assertNotIn('new.ts', summary)
+                self.assertIn('source report #1' if typescript else 'source report #1, line 1', summary)
+                return
+            if corrected and not source_correction:
                 self.assertEqual(json.loads(debug.read_bytes())['proposalRejections'],
                                  [dict(call=1, reason='schema-policy', detail='missing-field')])
             # Start collection in a fresh interpreter, without the proposal provider.
@@ -2405,13 +2987,30 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                     self.assertEqual(json.loads(record['vmProof'])['excluded'], [])
                 else:
                     self.assertEqual(json.loads(record['vmProof'])['excluded'][0]['source'], 'module.py')
-                self.assertEqual(record['stagedFiles'], len(owned))
+                self.assertEqual(record['stagedFiles'], len(owned) - int(move))
+                if move:
+                    content = root / 'runtime-content'
+                    manifest = json.loads((content / record['observation']['manifest']['sha256']).read_bytes())
+                    changes = {item['path']: item['after'] for item in manifest['changes']}
+                    self.assertIsNone(changes['screen.py'])
+                    self.assertEqual((content / changes['new.ts']['sha256']).read_text(), 'const n: number = 1;')
+                    report, = json.loads(record['vmProof'])['sourceReports']
+                    self.assertEqual((report['path'], report['status']), ('new.ts', 'valid'))
                 self.assertEqual(record['candidate']['kind'], 'coding')
                 if corrected:
                     content = root / 'runtime-content'
                     manifest = json.loads((content / record['observation']['manifest']['sha256']).read_bytes())
                     changes = {item['path']: (content / item['after']['sha256']).read_bytes() for item in manifest['changes']}
                     self.assertEqual(changes, {'screen.py': b'after', 'strings.json': labels})
+                    if source_correction:
+                        proof = json.loads(record['vmProof'])
+                        self.assertEqual(proof['sourceHistory'], 'preflight.syntax')
+                        rows = proof['sourceReports']
+                        self.assertEqual([(r['path'], r['status']) for r in rows],
+                                         [('screen.py', 'valid'), ('strings.json', 'unchecked')])
+                        for row in rows:
+                            self.assertEqual(row['revision'], revision)
+                            self.assertEqual(row['sha256'], hashlib.sha256(changes[row['path']]).hexdigest())
                     self.assertFalse((repo / 'strings.json').exists())
             self.assertEqual((repo / 'screen.py').read_text(), 'after' if applied else 'before')
             if detached:

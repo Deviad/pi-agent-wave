@@ -191,10 +191,10 @@ class FailureCause(unittest.TestCase):
                 resource = dict(vm_request=str(path), acpx_attempt_key='test', agent='agent', node='implement',
                                 base_revision='base', read_only=False, operation_id='op', run_id='run',
                                 attempt_dir=attempt, run_dir=tmp)
-                def propose(_, prompt, probe, **kwargs):
-                    probe('pass')
-                    return {'program': self.request['command']}
+                proposals = [dict(check='pass'), dict(answer='done', program=self.request['command'])]
                 def boot(_, **request):
+                    if request['kind'] == 'validate':
+                        return ['valid', 0, 0]
                     if request['kind'] == 'check':
                         return dict(status=0, output='', tree={})
                     frame = guest.error_frame(self.key, json.dumps(request).encode(), guest.Tracker(request),
@@ -203,7 +203,7 @@ class FailureCause(unittest.TestCase):
                     return self.launch(frame.encode() + b'\n', request=request)
                 event = dict(id=2, method='session/prompt', params=dict(sessionId='test', prompt=[]))
                 stream = io.StringIO()
-                with patch.object(vm_broker, 'proposal', propose), patch.object(vm_broker, 'prepare'), \
+                with patch.object(vm_broker, 'ask', side_effect=proposals), patch.object(vm_broker, 'prepare'), \
                         patch.object(vm_broker, 'boot', side_effect=boot) as boots, \
                         patch.object(sys, 'stdin', io.StringIO(json.dumps(event))), patch.object(sys, 'stdout', stream), \
                         patch.object(vm_evidence, '_publish', side_effect=OSError if fault == 'writer' else vm_evidence._publish):
@@ -218,7 +218,7 @@ class FailureCause(unittest.TestCase):
                 message = 'VM execution failed: verification.guest-rejected'
                 self.assertEqual(json.loads(stream.getvalue())['error']['message'], message)
                 (path.parent / 'worker.stdout.ndjson').write_text(stream.getvalue())
-                self.assertEqual([call.kwargs['kind'] for call in boots.call_args_list], ['check', 'execute'])
+                self.assertEqual([call.kwargs['kind'] for call in boots.call_args_list], ['validate', 'check', 'validate', 'execute'])
                 debug = path.with_suffix('.debug')
                 if fault in ('binding', 'malformed', 'probe'):
                     state = json.loads(debug.read_bytes())

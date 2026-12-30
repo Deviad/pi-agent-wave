@@ -96,6 +96,11 @@ test('bound sidecar, conflict, malformed optional data and old bundles', t => {
 	failure({ vmFailure: 'verification.guest-rejected', proposalDiagnostic: good });
 	assert.match(projectProposal(load()).expanded, /Earlier history/);
 	assert.equal(load().cause, 'verification.guest-rejected');
+	const previous = notice();
+	failure({ vmFailure: 'verification.guest-rejected', proposalDiagnostic: good, sourceHistory: 'preflight.syntax' });
+	assert.match(notice().compact ?? '', /earlier Python syntax rejection/);
+	assert.match(notice().display, /earlier Python syntax rejection/);
+	assert.equal(notice().model, previous.model);
 	rmSync(join(dir, side));
 	failure({ untrustedDebugEvidence: { binding: 'stale', proposalRejections: fixture.legacy } });
 	assert.equal(projectProposal(load()).compact, 'Invalid provider proposal; detail unavailable');

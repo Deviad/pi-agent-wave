@@ -16,6 +16,9 @@ _SETTLEMENT_CODES = {
     'request binding changed': 'journal.binding',
     'no stopped inventory': 'journal.no-stopped-inventory',
     'ambiguous worker launch': 'journal.ambiguous-launch',
+    'generated source invalid': 'source.invalid',
+    'generated checker unavailable': 'source.unavailable',
+    'source assignment changed': 'source.integrity',
     'invalid result digest': 'journal.result-digest',
     'invalid tree digest': 'journal.tree-digest',
     'cancelled': 'journal.cancelled',
@@ -86,6 +89,10 @@ _BROKER_CODES = {
     'missing answer or invalid access': 'proposal.answer-or-access',
     'invalid guest execution frame': 'guest.invalid-frame',
     'guest program failed': 'guest.program-failed',
+    'source assignment changed': 'source.integrity',
+    'source syntax rejected': 'preflight.syntax',
+    'source validator unavailable': 'preflight.unavailable',
+    'source correction unavailable': 'preflight.correction-unavailable',
 }
 
 

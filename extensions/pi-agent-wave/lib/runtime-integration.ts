@@ -201,7 +201,8 @@ export class RuntimeIntegration {
 		const manifests = this.acceptedManifests(runId, workspace);
 		if (!manifests.length || manifests.length !== expected || manifests.some(m => !m.vmRepository || m.baseRevision !== revision)) throw new Error('missing or stale build integrations');
 		const all = manifests.flatMap(m => m.entries.map(({ path, after }) => {
-			if (!after || after.mode !== 0o644) throw new Error('unsupported publication image');
+			if (!after) return { path, after: null, mode: 0o644 };
+			if (after.mode !== 0o644) throw new Error('unsupported publication image');
 			return { path, after: after.content, mode: after.mode };
 		}));
 		// A fix iteration rewrites a path an earlier iteration already integrated. Manifests are in apply
@@ -220,6 +221,10 @@ export class RuntimeIntegration {
 		const latest = new Map<string, { revision: string; path: string; text: string }>();
 		for (const manifest of this.acceptedManifests(runId, workspace)) {
 			for (const { path, after } of manifest.entries) {
+				if (!after && manifest.vmRepository) {
+					latest.set(path.toLowerCase(), { revision: manifest.baseRevision, path, text: '\0!removed' });
+					continue;
+				}
 				if (!after || after.mode !== 0o644) throw new Error("unsupported VM integration image");
 				const bytes = this.content.read(after.content, Math.min(4 * 1024 * 1024, remaining));
 				remaining -= bytes.length;
@@ -257,6 +262,7 @@ export class RuntimeIntegration {
 		for (const row of rows) {
 			const manifest = parseManifest(row.manifest_json);
 			for (const { path, after } of manifest.entries) {
+				if (!after && manifest.vmRepository) latest.set(path.toLowerCase(), { revision: manifest.baseRevision, path, text: '\0!removed' });
 				if (!after || after.mode !== 0o644) continue;
 				const bytes = this.content.read(after.content, Math.min(4 * 1024 * 1024, remaining));
 				remaining -= bytes.length;

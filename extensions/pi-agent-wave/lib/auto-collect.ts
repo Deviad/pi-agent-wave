@@ -7,6 +7,7 @@ import type { CollectionNotificationTarget, RunStatus } from "../types.ts";
 import type { RuntimeAttempt } from "./runtime-results.ts";
 import { readProcessTable, workerLiveness, type Liveness } from "./liveness.ts";
 import { tryCollectionLock } from "./collection-lock.ts";
+import { correctedSource } from './failure-diagnostic.ts';
 import { presentFailure } from './proposal-diagnostic.ts';
 import type { SubmissionResult, SupervisorMessage, SupervisorMessageDetails } from "./supervisor-messages.ts";
 import { projectWorkerProgress } from "./worker-progress-projection.ts";
@@ -656,7 +657,8 @@ async function deliverPending(deps: SweepDependencies, target: CollectionNotific
 		content = captureMessage(target.runId, target.operationId, attempt, brief);
 		const answer = brief.answer;
 		const answerBytes = typeof brief.answerBytes === "number" ? brief.answerBytes : typeof answer === "string" ? Buffer.byteLength(answer) : 0;
-		details = { kind: "worker-result", ...identity, candidateId: attempt.candidateId ?? null, candidateKind: attempt.candidate.kind ?? null, answerBytes };
+		details = { kind: "worker-result", ...identity, candidateId: attempt.candidateId ?? null, candidateKind: attempt.candidate.kind ?? null, answerBytes,
+			...(correctedSource(store, attempt) ? { sourceHistory: 'preflight.syntax' } : {}) };
 	} else if (attempt.outcome) {
 		const reason = presentFailure(store.dbPath, attempt, attempt.outcome.kind === 'failed' ? attempt.outcome.error : '');
 		const header = '[delegate-graph] worker failure retained:';

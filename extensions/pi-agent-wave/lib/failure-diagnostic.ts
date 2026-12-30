@@ -13,6 +13,23 @@ export function readPublishedRecord(path: string, limit = 16 * 1024 * 1024): Buf
 	} finally { closeSync(fd); }
 }
 
+export function correctedSource(store: {
+	dbPath: string;
+	agents(runId: string): readonly { id: string; name: string; acpx_attempt_key: string | null }[];
+}, attempt: Pick<RuntimeAttempt, 'runId' | 'attemptKey' | 'agentId'>): boolean {
+	try {
+		if (!attempt.agentId || !/^[\w-]+$/.test(attempt.runId)) return false;
+		const agent = store.agents(attempt.runId).find(a => a.id === attempt.agentId && a.acpx_attempt_key === attempt.attemptKey);
+		if (!agent) return false;
+		const slug = agent.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'worker';
+		const path = join(dirname(store.dbPath), 'evidence', attempt.runId, `runtime-settlement-${slug}.json`);
+		const data: unknown = JSON.parse(readPublishedRecord(path).toString());
+		if (!record(data) || data.attemptKey !== attempt.attemptKey || typeof data.vmProof !== 'string') return false;
+		const proof: unknown = JSON.parse(data.vmProof);
+		return record(proof) && proof.backend === 'diskless-linux' && proof.sourceHistory === 'preflight.syntax';
+	} catch { return false; }
+}
+
 const causes = new Map([
 	['provider.request', 'provider request failed; inspect frozen route and retry eligibility'],
 	['provider.stream', 'provider stream failed; inspect frozen route and retry eligibility'],
@@ -21,6 +38,12 @@ const causes = new Map([
 	['snapshot.unknown-key', 'snapshot key refused; check exact frozen inventory keys'],
 	['snapshot.invalid-offset', 'snapshot range refused; check frozen inventory lengths and offsets'],
 	['guest.program-failed', 'guest execution failed; inspect private evidence'],
+	['preflight.syntax', 'Python syntax rejected before execution; correction exhausted or disallowed; inspect submission'],
+	['preflight.unavailable', 'Python validator unavailable; verify the pinned guest before a fresh attempt'],
+	['preflight.correction-unavailable', 'correction claim unavailable; inspect attempt evidence before proceeding'],
+	['source.integrity', 'source assignment changed; inspect attempt integrity'],
+	['source.invalid', 'generated syntax invalid after execution; repair the output through the build gates'],
+	['source.unavailable', 'generated source checker unavailable; verify the pinned profile before a fresh build'],
 	['verification.timeout', 'VM verification timed out; inspect private verification evidence'],
 	['inventory.missing-owned-edit', 'missing owned edit; check the expected deliverable'],
 	['inventory.unowned-change', 'out-of-scope write; check ownership without widening it'],
@@ -77,6 +100,18 @@ function modelReason(code: unknown): string {
 	return label ? `${code}: ${label}` : 'cause unknown; inspect the retained outcome';
 }
 
+function sourceLocation(code: unknown, reports: unknown): string {
+	const status = code === 'source.invalid' ? 'invalid' : code === 'source.unavailable' ? 'unavailable' : undefined;
+	if (!status || !Array.isArray(reports)) return '';
+	const index = reports.findIndex((row: unknown) => record(row) && row.version === 1 && row.status === status);
+	const row: unknown = reports[index];
+	if (!record(row)) return '';
+	const label = `; source report #${index + 1}`;
+	const position = (n: unknown): n is number => counter(n) && n > 0 && n <= 16777216;
+	if (status !== 'invalid' || !position(row.line)) return label;
+	return `${label}, line ${row.line}` + (position(row.column) ? `, column ${row.column}` : '');
+}
+
 function displayReason(code: unknown, detail: unknown) {
 	let label = 'guest supervisor rejected execution; detail unavailable';
 	let secondary = '';
@@ -125,6 +160,7 @@ export function failureReasons(dbPath: string, { runId, operationId, attemptKey 
 	let model = modelReason(undefined);
 	let display = displayReason(undefined, undefined);
 	let reported = reportedTimeout(error);
+	let syntaxHistory = '';
 	let history: string[] = [];
 	let evidence = '';
 	try {
@@ -135,20 +171,24 @@ export function failureReasons(dbPath: string, { runId, operationId, attemptKey 
 			if (record(bundle) && bundle.runId === runId && bundle.operationId === operationId && bundle.attemptKey === attemptKey) {
 				evidence = `; private evidence: ${runId}/${operationId} attempt ${attemptKey}`;
 				model = modelReason(bundle.vmFailure);
+				if (bundle.sourceHistory === 'preflight.syntax') syntaxHistory = '; earlier Python syntax rejection consumed the correction';
 				const debug = bundle.untrustedDebugEvidence;
 				if (record(debug) && debug.binding === createHash('sha256').update(attemptKey).digest('hex')) {
 					history = rejectionHistory(debug.proposalRejections) ?? [];
 					reported ||= record(debug.execution) && reportedTimeout(debug.execution.output);
 				}
 				display = displayReason(bundle.vmFailure, undefined);
-				if (record(bundle.vmDiagnostic)) {
+				if (record(bundle.vmDiagnostic) || Array.isArray(bundle.sourceReports)) {
 					const checked: unknown = JSON.parse(text, integerTokens);
-					if (record(checked)) display = displayReason(bundle.vmFailure, checked.vmDiagnostic);
+					if (record(checked)) {
+						display = displayReason(bundle.vmFailure, checked.vmDiagnostic);
+						display.primary += sourceLocation(bundle.vmFailure, checked.sourceReports);
+					}
 				}
 			}
 		}
 	} catch { /* Missing or unsafe evidence cannot establish a cause. */ }
 	const timeout = reported ? '; application test timeout reported (unverified)' : '';
 	const suffix = timeout + (history.length ? `; rejection history: ${history.join(', ')}` : '') + evidence;
-	return { model: model + suffix, display: display.primary + display.secondary + suffix, ...display, timeout };
+	return { model: model + suffix, display: display.primary + display.secondary + syntaxHistory + suffix, ...display, syntaxHistory, timeout };
 }

@@ -246,6 +246,8 @@ export const GraphParams = Type.Object({
 	sourceGrant: Type.Optional(Type.String({ pattern: '^[0-9a-f]{64}$', description: 'Init only: exact operator-approved source digest for research or operations. Explicitly attach wave-collection to each search dispatch.' })),
 	/** Repository mode: pins a repository run's initialization cwd; workers get a private worktree of this checkout. Does NOT select home-mode ownership. Use this (not workspaceRoot) to build a repository. */
 	dispatchWorkspaceRoot: Type.Optional(Type.String({ minLength: 1, description: 'Repository checkout. For repository builds use this or default to cwd; omit workspaceRoot.' })),
+	renames: Type.Optional(Type.Array(Type.Object({ from: Type.String(), to: Type.String() }, { additionalProperties: false }),
+		{ minItems: 1, maxItems: 64, description: 'Manual ordinary repository implement dispatch only: explicitly authorize paired owned moves, including edits.' })),
 	workspaceTools: Type.Optional(Type.Boolean({ description: 'Manual dispatch only: grant private workspace tools to this offline projection implement attempt with a modelReadable input.' })),
 	adaptiveBuild: Type.Optional(Type.Union([automaticSchema, Type.Object({
 		version: Type.Literal(1), enabled: Type.Boolean(),
@@ -1596,6 +1598,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
 				const collector = ensureAutoCollector(pi, ctx, getStore, runId => replaceFailed(runId, ctx));
 				const progress = (kind: string, details: Record<string, unknown>) => onUpdate?.(textResult({ kind, ...details }));
+				if (params.renames !== undefined && params.op !== 'dispatch') throw new Error('[dispatch_precondition] renames are dispatch-only');
 				if (params.workspaceTools !== undefined && (params.op !== 'dispatch' || typeof params.workspaceTools !== 'boolean')) {
 					throw new Error('[dispatch_precondition] workspaceTools is a dispatch-only boolean');
 				}
@@ -1779,6 +1782,10 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						}
 						if (repositoryBuild) declaredOwnership = containment.relative;
 					}
+					if (params.renames !== undefined && (!repositoryBuild || !workflow || operation.node !== 'implement' ||
+						operation.read_only !== 0 || graphStore.adaptiveBuild(runId) || _toolCallId === 'automatic-replacement')) {
+						throw new Error('[dispatch_precondition] renames require manual ordinary repository implementation');
+					}
 					if (params.workspaceTools && (!Array.isArray(declaredOwnership) || !declaredOwnership.length)) {
 						throw new Error('[dispatch_precondition] workspaceTools requires explicit ownership');
 					}
@@ -1844,7 +1851,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 								if (!Array.isArray(declaredOwnership)) throw new Error("invalid build ownership");
 								const root = realpathSync(dispatchCwd);
 								const owned = declaredOwnership.map(path => relative(root, resolve(root, String(path))));
-								writeFileSync(join(privateRunDir, "vm-build.json"), JSON.stringify({ revision: pinnedHead, owned }), { mode: 0o600, flag: "wx" });
+								writeFileSync(join(privateRunDir, "vm-build.json"), JSON.stringify({ revision: pinnedHead, owned, renames: params.renames }), { mode: 0o600, flag: "wx" });
 							}
 							// Accepted postimages seed a read-only successor, a write fix iteration, or a home second write;
 							// the worker compares its edits against this projected base, never against HEAD (specification.md).

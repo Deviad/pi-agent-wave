@@ -81,7 +81,9 @@ class WorkspaceGrant(unittest.TestCase):
         for method in ('workspaceRead', 'workspaceEdit', 'workspaceRun'):
             with self.assertRaises(ValueError):
                 self.guard(method)
-        with patch.object(broker, 'proposal', return_value=dict(answer='ok', program='pass')) as proposal, \
+        with patch.object(broker, 'proposal', wraps=broker.proposal) as proposal, \
+                patch.object(broker, 'ask', return_value=dict(answer='ok', program='pass')), \
+                patch.object(broker, 'prepare'), patch.object(broker, 'boot', return_value=['valid', 0, 0]), \
                 patch.object(broker, 'recover'):
             broker.session(self.path, self.spec, 'edit', self.root, guard=self.guard)
             self.assertIsNone(proposal.call_args.kwargs.get('workspace'))

@@ -52,7 +52,7 @@ class Inspection:
             return 1024 + 6 * args['maxBytes']  # worst-case JSON control escapes
         return 4096 if method == 'readOutput' else 2048
 
-    def invoke(self, method, args):
+    def invoke(self, method, args, *, validate=None):
         with self.lock:
             request = args['id']
             envelope = dict(version=2, id=request)
@@ -88,6 +88,10 @@ class Inspection:
                 if len(self.requests) >= 512:
                     result = blocked('budget_exhausted', 'Request storage full. Finish with existing evidence.')
                     return result
+                if (method == 'runCheck' and validate and self.checks and 0 < len(args['check'].encode()) <= 32768
+                        and not validate('runCheck', args['check'])):
+                    result = blocked('invalid_request', 'Replace the rejected source.')
+                    return None
                 result = self._dispatch(method, args, envelope, blocked)
                 result['remaining'] = dict(result.get('remaining', {}), **self.balances())
                 self.requests[request] = (method, args, result)

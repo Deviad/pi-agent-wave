@@ -211,6 +211,8 @@ class Chain(unittest.TestCase):
             return dict(program='a', answer='verified')
 
         def boot(root, **request):
+            if request['kind'] == 'validate':
+                return ['valid', 0, 0]
             result = self.boot(request)
             return (0, '', result) if request['kind'] == 'execute' else result
 

@@ -200,12 +200,16 @@ export function presentFailure(dbPath: string, identity: Identity, error: string
 	const base = failureReasons(dbPath, identity, error);
 	const evidence = readProposalEvidence(dbPath, identity);
 	const proposal = projectProposal(evidence);
-	if (!proposal.compact) return { model: base.model, display: base.display + progress, compact: undefined };
+	if (!proposal.compact) {
+		const summarize = /^(preflight\.|source\.|provider\.|guest\.program-failed$)/.test(evidence.cause ?? '') || base.syntaxHistory;
+		const compact = summarize ? base.primary + base.secondary + base.syntaxHistory : undefined;
+		return { model: base.model, display: base.display + progress, compact };
+	}
 	const invalid = evidence.cause === 'proposal.invalid';
-	const primary = (invalid ? proposal.expanded : base.primary) + base.secondary + base.timeout;
+	const primary = (invalid ? proposal.expanded : base.primary) + base.secondary + base.syntaxHistory + base.timeout;
 	return {
 		model: base.model,
-		compact: invalid ? proposal.compact : `${base.primary}; ${proposal.compact}`,
+		compact: (invalid ? proposal.compact : `${base.primary}${base.secondary}; ${proposal.compact}`) + base.syntaxHistory,
 		display: (invalid ? primary : `${primary}\n${proposal.expanded}`) + progress,
 	};
 }

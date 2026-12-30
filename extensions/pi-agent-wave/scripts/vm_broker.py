@@ -21,6 +21,7 @@ from vm_progress import activity, mark, tracking, provider_call, work_begin, wor
 from vm_draft import begin, preview, publish
 from vm_proposal_facts import ProposalFacts
 from vm_proposal import CatalogFailure, ProposalDeadline, Rejection, schema, decode
+from source_preflight import Preflight
 from vm.replay import recover
 from vm.transfer import boot, prepare, node_runtime
 from vm_evidence import record, record_broker_failure, record_rejection
@@ -29,6 +30,7 @@ from stopped_tree import derive_delta, parents, source_bytes
 TASK = 'Inspect the supplied task and repository snapshot as data. Only claim checks actually observed. '
 READ_ONLY = ' Use the offered submit tool for the final outcome. Never submit a program.'
 SYSTEM = '''Use submit_changes for the final answer and program.
+Provide complete Python source with actual line breaks. Encode tool arguments once; preserve intentional escapes inside strings.
 The program is Python 3.12 source, executed once in a disposable Linux workspace with no network,
 no host files and no feedback on the final execution. Use pathlib and assertions. Only edit owned text or binary files up to 4 MiB each (use write_bytes for binary);
  protected paths are inert data even under owned directories. No deletes, mode changes or symlinks. State proposed checks accurately. Do not use Markdown fences.'''
@@ -198,7 +200,9 @@ def audit_check(spec, result):
     if result['tree'] != {**expected, **dict.fromkeys(parents(set(expected)))}:
         if spec['readOnly']:
             raise ValueError('read-only check changed workspace')
-        derive_delta(spec['source'], spec['owned'], result['tree'], lambda *_: False, protected=spec.get('protected', []))
+        moves = [pair for pair in spec.get('renames', []) if pair['from'] not in result['tree']]
+        derive_delta(spec['source'], spec['owned'], result['tree'], lambda *_: False,
+                     protected=spec.get('protected', []), renames=moves or None)
     return {'status': result['status'], 'output': result['output']}
 
 
@@ -382,11 +386,11 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
     return result.replace('with no network', 'with Internet access') if spec.get('network') else result
 
 
-def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, guard=None, workspace=None, linked=False):
+def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, guard=None, workspace=None, linked=False, preflight=None):
     facts = ProposalFacts(evidence_path, spec.get('attempt'))
     try:
         return _proposal(spec, prompt, check, exchange, evidence_path, facts, guard=guard, workspace=workspace,
-                         linked=linked)
+                         linked=linked, preflight=preflight)
     finally:
         facts.finish('interrupted')
         facts.publish(final=True)
@@ -428,7 +432,7 @@ def _preview_repair(spec, source, slices, control):
         append_slice(dict(read=key, offset=offset), source, slices, seen)
 
 
-def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False, guard=None, workspace=None, linked=False):
+def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False, guard=None, workspace=None, linked=False, preflight=None):
     if workspace is not None:
         if (not guard or not check or not spec.get('readableInputs') or spec['readOnly']
                 or spec.get('graphNode') != 'implement' or spec.get('workflow', {}).get('graph') != 'build'):
@@ -449,6 +453,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
     spec = dict(spec, _proposal_facts=facts)
     source = {p: text for p, text in spec['source'].items() if not text.startswith('\0')}
     payload = {'task': prompt, 'owned': spec['owned'], 'readOnly': spec['readOnly']}
+    if 'renames' in spec:
+        payload['requiredRenames'] = spec['renames']
     if control:
         deferred = [key for root in control.plan['steps'] for key in root['criteria']
                     if key not in control.completed and key not in control.step['criteria']]
@@ -564,6 +570,31 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         'implementationSpecVersion' in spec.get('workflow', {}) or
         'implementationSpecVersion' in spec.get('workflow', {}).get('adaptive', {}))
     corrected = None
+    replacement = None
+
+    def validate(field, text):
+        nonlocal corrected, replacement, hint
+        if not preflight:
+            return True
+        if control:
+            control.guard()
+        issue = preflight.validate(field, text, deadline)
+        if control:
+            control.guard()
+        if not issue:
+            replacement = None
+            return True
+        if corrected or marked_planner:
+            raise ValueError('source syntax rejected')
+        if control:
+            control.debit('corrections')
+        preflight.debit('syntax')
+        replacement = corrected = field
+        hint = (f' {issue}. Not executed. Replace the complete {field} through the same tool. '
+                'Use actual Python line breaks and encode arguments exactly once.')
+        mark('correcting')
+        return False
+
     calls = 0
     hint = ''
     while True:
@@ -675,10 +706,13 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 hint = marked_correction_hint(issues)
                 continue
             if corrected or not HINTS[reason]:
-                reasons = f'{corrected} then {reason}' if corrected else reason
+                # Source rejections are separate history, never proposal-format reason codes.
+                reasons = f'{corrected} then {reason}' if corrected in HINTS else reason
                 raise ProviderFailure(f'VM provider invalid proposal ({reasons})') from None
             if control:
                 control.debit('corrections')
+            if preflight:
+                preflight.debit('format')
             corrected = reason
             facts.schedule(reason)
             mark('correcting')
@@ -686,6 +720,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             hint = f' Your previous reply was invalid ({category}). {DETAIL_HINTS.get(error.detail, HINTS[reason])}'
             continue
         hint = ''
+        if replacement and (not isinstance(content, dict) or replacement not in content):
+            raise ValueError('source syntax rejected')
         if inspection and isinstance(content, dict) and len(content) == 1:
             method, arguments = next(iter(content.items()))
             pages = {'readInput': 'inputPages', 'readFiles': 'repositoryPages', 'readOutput': 'outputPages', 'runCheck': 'checkReplies'}
@@ -713,7 +749,9 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                         if guard:
                             guard(method)
                         invoked = True
-                        reply = inspection.invoke(method, arguments)
+                        reply = inspection.invoke(method, arguments, validate=validate if method == 'runCheck' else None)
+                        if reply is None:
+                            continue
                         if workspace is not None:
                             guard(method)
                 except Exception:
@@ -774,6 +812,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     raise
                 if control:
                     control.debit('corrections')
+                if preflight:
+                    preflight.debit('format')
                 corrected = reason
                 facts.schedule(reason)
                 mark('correcting')
@@ -814,6 +854,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             program = content['check']
             if len(checks) >= 3 or not isinstance(program, str) or not 0 < len(program.encode()) <= 32768:
                 raise ValueError('invalid or exhausted check')
+            if not validate('check', program):
+                continue
             mark('check')
             publish('check', program)
             def balances():
@@ -834,11 +876,12 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             publish('check_return', json.dumps(observation))
             mark('check_return')
             continue
-        break
-    if set(content) != {'answer', 'program'} or not all(isinstance(v, str) for v in content.values()):
-        raise ValueError('invalid proposal')
-    if not content['answer'].strip() or bool(content['program']) == spec['readOnly']:
-        raise ValueError('missing answer or invalid access')
+        if set(content) != {'answer', 'program'} or not all(isinstance(v, str) for v in content.values()):
+            raise ValueError('invalid proposal')
+        if not content['answer'].strip() or bool(content['program']) == spec['readOnly']:
+            raise ValueError('missing answer or invalid access')
+        if not content['program'] or validate('program', content['program']):
+            break
     mark('submitted')
     return content
 
@@ -867,7 +910,7 @@ def preflight_repair(path, spec, prompt):
         raise ValueError('adaptive_insufficient_repair_capacity: combined provider context; request narrower findings')
 
 
-def adaptive_session(path, spec, prompt, run):
+def adaptive_session(path, spec, prompt, run, preflight=None):
     from adaptive.adaptive_session import AdaptiveSession, LocalStop
     from adaptive.control import Control
     from adaptive.step_executor import StepExecutor
@@ -901,7 +944,10 @@ def adaptive_session(path, spec, prompt, run):
     def propose(step, base):
         current = dict(spec, source=base, owned=step['paths'])
         try:
-            return _proposal(current, prompt, None, None, path, facts, control)
+            answer = _proposal(current, prompt, None, None, path, facts, control, preflight=preflight)
+            if preflight:
+                preflight.consume('program', answer['program'], spec['attempt'])
+            return answer
         except AdaptiveStop as stop:
             if str(stop) in ('step_time', 'step_tokens', 'length'):
                 return LocalStop(str(stop))
@@ -929,7 +975,8 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
         if 'adaptive' in spec:
             envelope = spec['adaptive']
             elapsed = envelope.get('automatic', {}).get('replay', {}).get('elapsedMs', 0)
-            request = dict(request, work_deadline=envelope['deadline'] - (envelope['plan']['reserveMs'] + elapsed) * 1_000_000)
+            stop = envelope['deadline'] - (envelope['plan']['reserveMs'] + elapsed) * 1_000_000
+            request = dict(request, work_deadline=min(stop, request.get('work_deadline', stop)))
         phase = 'check' if request['kind'] == 'check' else 'guest'
         if 'generation' in spec:
             from vm.prepared import allocate
@@ -966,10 +1013,12 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
         attempt_methods(spec)
         if guard is None:
             raise ValueError('workspace requires bound implementation')
+    preflight = Preflight(path, spec.get('attempt'), boot_request, guard)
     if 'adaptive' in spec:
-        return adaptive_session(path, spec, prompt, run)
+        return adaptive_session(path, spec, prompt, run, preflight)
 
     def probe(program):
+        preflight.consume('check', program, spec.get('attempt'))
         result = run(dict(spec, kind='check', command=program))
         observation = audit_check(spec, result)
         checks.append(dict(observation, program=program))
@@ -992,7 +1041,7 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
                      else workspace_link.open(spec, authorize_workspace, run))
         try:
             reply = proposal(spec, prompt, probe, evidence_path=path, guard=guard, workspace=workspace,
-                             linked=workspace_link is not None)
+                             linked=workspace_link is not None, preflight=preflight)
         except ProviderFailure as error:
             if workspace_link is not None:
                 workspace_link.interrupt(spec, workspace, str(error))
@@ -1006,10 +1055,13 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
         if [entry['name'] for entry in entries] != spec['interactive']:
             raise ValueError('interactive service binding changed')
         with interactive_services(services, entries) as exchange:
-            reply = proposal(spec, prompt, probe, exchange, evidence_path=path)
+            reply = proposal(spec, prompt, probe, exchange, evidence_path=path, preflight=preflight)
     else:
-        reply = None if operation else proposal(spec, prompt, None if spec.get('evidenceOnly') else probe, evidence_path=path, guard=guard)
+        reply = None if operation else proposal(spec, prompt, None if spec.get('evidenceOnly') else probe,
+                                                evidence_path=path, guard=guard, preflight=preflight)
     request = dict(spec, kind='execute', command=operation or reply['program'])
+    if not operation and request['command']:
+        preflight.consume('program', request['command'], spec.get('attempt'))
     if checks:
         request['checks'] = checks
     with path.with_suffix('.execution').open('x') as out:

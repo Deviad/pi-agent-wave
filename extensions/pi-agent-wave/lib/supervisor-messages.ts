@@ -34,6 +34,7 @@ export interface SupervisorMessageDetails {
 	/** Retained failure presentation only; Pi converts message.content into the model prompt. */
 	readonly displayContent?: string;
 	readonly displaySummary?: string;
+	readonly sourceHistory?: 'preflight.syntax';
 }
 
 export interface SupervisorMessage {
@@ -86,6 +87,7 @@ export function summaryLine(content: string, details: SupervisorMessageDetails, 
 	} else if (details.kind === "worker-result") {
 		parts.push(details.node ?? "unknown", details.candidateKind ?? "none");
 		if (typeof details.answerBytes === "number") parts.push(`${details.answerBytes} bytes`);
+		if (details.sourceHistory === 'preflight.syntax') parts.push('Earlier Python syntax rejection corrected');
 	} else if (details.kind === "worker-result-failed") {
 		parts.push(details.node ?? "unknown");
 		const reason = failureReason(retained ? details.displayContent ?? content : content, retained);
@@ -115,6 +117,7 @@ export function supervisorDetails(value: unknown): SupervisorMessageDetails | nu
 		attemptKey: text("attemptKey"), candidateId: text("candidateId") ?? null, candidateKind: text("candidateKind") ?? null,
 		answerBytes: typeof bytes === "number" ? bytes : undefined,
 		displayContent: text('displayContent'), displaySummary: text('displaySummary'),
+		...(text('sourceHistory') === 'preflight.syntax' ? { sourceHistory: 'preflight.syntax' } : {}),
 	};
 }
 

@@ -50,11 +50,12 @@ def matches_checkout(repo: Path, name: str, expected: bytes, executable: bool) -
         os.close(parent)
 
 
-def validate_build(repo, roots, source, executables, index, stages):
+def validate_build(repo, roots, source, executables, index, stages, removed):
     """Only compare checkout bytes inside ownership. Never follow a local alias."""
     if any(row.split(b'\t', 1)[0].split()[-1] != b'0' for row in stages.split(b'\0') if row):
         raise ValueError('resolve the unmerged index before VM dispatch')
     directories = parents(set(source))
+    optional = parents(removed) - directories
     ancestors = parents(roots)
     check_paths(set(source) | directories | roots | ancestors)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -66,8 +67,11 @@ def validate_build(repo, roots, source, executables, index, stages):
         expected = {p[len(prefix):].split('/', 1)[0] for p in source if p.startswith(prefix)}
         targets = expected if include_all else {p[len(prefix):].split('/', 1)[0] for p in roots if p.startswith(prefix)}
         actual = set(os.listdir(fd))
-        if include_all and expected != actual:
-            conflict(prefix.rstrip('/'))
+        if include_all:
+            # Git does not track the empty parent left behind by a move.
+            if expected - actual or any(prefix + leaf not in optional for leaf in actual - expected):
+                conflict(prefix.rstrip('/'))
+            targets = actual
         for leaf in targets:
             name = prefix + leaf
             if leaf not in actual:
@@ -78,7 +82,7 @@ def validate_build(repo, roots, source, executables, index, stages):
                 if name in ancestors or not matches_checkout(repo, name, source_bytes(source[name]), name in executables):
                     conflict(name)
                 continue
-            if name not in directories and (name in roots or include_all):
+            if name not in directories and name not in optional and (name in roots or include_all):
                 conflict(name)
             try:
                 child = os.open(leaf, flags, dir_fd=fd)
@@ -176,6 +180,7 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
     if parents(set(source)) != directories or len(json.dumps(source)) > MAX_SERIALIZED_SOURCE:
         raise ValueError('unsupported snapshot layout or encoding size')
     additions: set[bytes] = set()
+    removed: set[str] = set()
     if applied:
         if not clean:
             raise ValueError('integration projection requires checkout validation')
@@ -185,6 +190,13 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
             if item['revision'] != revision:
                 continue
             name, text = item['path'], item['text']
+            if text == '\0!removed':
+                if build_owned is None or name not in source or name in executables or name in seen:
+                    raise ValueError('invalid integration projection')
+                seen.add(name)
+                removed.add(name)
+                total -= len(source_bytes(source.pop(name)))
+                continue
             data = source_bytes(text)
             if name in executables or name in seen or encode_file(data) != text or len(data) > 4 * 1024 * 1024:
                 raise ValueError('invalid integration projection')
@@ -215,7 +227,7 @@ def snapshot(repo: Path, revision: str, *, clean: bool = False, build_owned: lis
                     if kind != b'tree':
                         admission.append(mode + b' ' + oid + b' 0\t' + raw_name + b'\0')
         validate_build(repo, set(build_owned) | projected, source, executables, admission,
-                       git(repo, MAX_LISTING, 'ls-files', '--stage', '-z'))
+                       git(repo, MAX_LISTING, 'ls-files', '--stage', '-z'), removed)
     elif clean and (git(repo, MAX_LISTING, 'ls-files', '--stage', '-z') != b''.join(index)
                   or set(git(repo, MAX_LISTING, 'ls-files', '--others', '--exclude-standard', '-z').split(b'\0')) - additions - {b''}
                   or not all(matches_checkout(repo, name, source_bytes(text), name in executables) for name, text in source.items())):

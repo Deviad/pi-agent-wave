@@ -30,6 +30,7 @@ export interface RuntimeSettleConfig {
 	readonly evidencePath: string;
 	readonly dbPath?: string;
 	readonly vmDelta?: unknown;
+	readonly vmRenames?: unknown;
 	readonly adaptiveAnswer?: string;
 	readonly vmProof?: string;
 	/** Accepted postimages projected into this attempt; staging compares a second write against them. */
@@ -80,6 +81,7 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 		checkpointPath: typeof value.checkpointPath === "string" && value.checkpointPath.trim() ? value.checkpointPath : null,
 		snapshotPath: value.snapshotPath === null ? null : resolve(value.snapshotPath), agentFsExecutable: value.vmProof === undefined ? text(value.agentFsExecutable, "agentFsExecutable") : "",
 		vmDelta: value.vmDelta,
+		...(value.vmRenames !== undefined ? { vmRenames: value.vmRenames } : {}),
 		adaptiveAnswer: value.adaptiveAnswer === undefined ? undefined : text(value.adaptiveAnswer, 'adaptiveAnswer'),
 		evidencePath: resolve(text(value.evidencePath, "evidencePath")), dbPath: value.dbPath === undefined ? undefined : resolve(value.dbPath),
 		ownWholeBase: value.ownWholeBase === true,

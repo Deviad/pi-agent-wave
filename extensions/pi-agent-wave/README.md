@@ -1,5 +1,37 @@
 # pi-agent-wave
 
+## Source checks
+
+For a manual ordinary repository `implement` dispatch, add `renames: [{from: "old.py", to: "new.ts"}]` to the `delegate_graph` dispatch arguments. Use repository-relative paths, with both endpoints owned by this slice. Use a non-adaptive build and plan both paths together. Explicitly authorize each attempt; a replacement does not inherit this permission. The old file must exist and be editable; the destination must be new. The final program must complete all assigned moves, with or without edits. Wave checks the destination bytes as TypeScript in this example. Missing pairs, aliases, overwrites and unrelated deletions fail closed. Normal integration, review, test, audit and publication gates still apply.
+
+The broker compiles submitted Python in a separate CPython 3.12 guest before execution. Use physical newlines; encode tool arguments once. An eligible syntax rejection can consume the one shared proposal correction. A validator outage is not a syntax error. Check the pinned image and deadline before a fresh attempt. Never retry a claimed or ambiguous launch on the strength of a traceback.
+
+Writable repository build workflows check recognized final files before staging: `.py`/`.pyi` (Python), `.js`/`.mjs` (module), `.cjs` (CommonJS), `.ts`/`.mts` and `.cts` (Node transform then module or CommonJS parse), `.sh` (BusyBox ash). These are explicit dialect defaults, not project configuration, typechecking or Bash support. Unrecognized files are unchecked. A diagnostic such as `source report #1, line 1` points to the first entry in the private failure bundle’s `sourceReports` array. Use that entry for the affected path and hash; public diagnostics omit filenames. Repair invalid output through a build, not a preflight retry. An unavailable required checker blocks settlement.
+
+For example, `preflight.syntax` means the rejected submission did not run; it says nothing about earlier checks. A later `guest.program-failed` with ambiguous recovery means execution failed and Wave cannot recover a candidate. Inspect the retained evidence and reconcile side effects before considering fresh work. Never clear a launch journal.
+
+After a corrected success, the worker view and completion summary show the earlier syntax rejection when matching retained evidence is available. This history does not change the decision or authorize a replay.
+
+### Operator-only offline setup
+
+From the repository root, use `python3 -IB /absolute/path/to/scripts/checker_setup.py` followed by one of the argument lists below. This is a separate interactive utility, not automatic discovery during dispatch. Select `python`, `node` or `busybox`. Supply an independently trusted standalone host executable outside the repository and its independently verified SHA256; the tool checks bytes, not version output. `--existing` registers without copying. Project scope is keyed by the current directory; global copies go under `~/.local/bin` (use an absolute path if not on PATH). Wave setup uses the pinned local image archives and prints a generation pin for a **fresh** run. Removing a registration leaves shared VM generations intact. Setup rejects symlinks in managed paths, checks the generation manifest and sealed files before saving, and reports each destination separately. If a combined setup partially succeeds, list the receipts before requesting only the missing destination. There is no network fetch, privilege elevation or shell configuration change.
+
+`discover` checks approved bytes separately from the registered Wave generation; PATH matches alone are unverified. For `manual` or `report`, supply both `--proof` (private settlement or decoded VM proof) and `--revision` (expected base revision) to compare the repository root’s current Git HEAD, requested file hashes and dialects. A matching file on a different commit is not sufficient. A mismatch stops the command: use a separate checkout with the reviewed postimages. Without these flags only working-tree hashes are shown. Neither comparison authenticates the operator’s report.
+
+```text
+discover node
+setup node --package /trusted/node --sha256 DIGEST --existing
+list node --scope project
+manual node 'src/example file.ts' ./-example.js
+manual node src/example.ts --proof /private/settlement.json --revision BASE_REVISION
+report node src/example.ts --result valid
+remove node --scope project --destination host
+```
+
+Manual commands are printed, never executed. Compare the printed digest with the reviewed postimage; if different, use a separate checkout with the exact reviewed changes. Reports are operator assertions only. Declining setup grants nothing and cannot unblock a mandatory VM check.
+
+## Web rehearsal
+
 Run `/wave-web rehearse` in the interactive Pi terminal to check gateway denial and delivery with a fixed in-memory fixture. It accepts no address, changes no preferences and performs no DNS lookup or HTTP request. A pass does not establish live connectivity or grant permission.
 
 ## Adversarial review

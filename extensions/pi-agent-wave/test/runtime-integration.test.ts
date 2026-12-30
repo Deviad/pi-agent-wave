@@ -8,6 +8,7 @@ import { Database } from "../sqlite.ts";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { RuntimeIntegration } from "../lib/runtime-integration.ts";
 import { GraphStore } from "../store.ts";
+import { stageVmDelta, validateVmAppliedBase } from '../lib/runtime-staging.ts';
 
 function base(workspace: string): string { return execFileSync("git", ["-C", workspace, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(); }
 
@@ -26,6 +27,44 @@ function fixture() {
 	const journal = new RuntimeIntegration(dbPath);
 	return { root, workspace, dbPath, content, journal };
 }
+
+test('edited rename binds both paths, projects absence, publishes and rolls back', () => {
+	const { root, workspace, dbPath, content, journal } = fixture();
+	const store = new GraphStore({ dbPath });
+	const seed = new Database(dbPath);
+	try {
+		const target = join(root, 'target');
+		execFileSync('git', ['clone', '-q', workspace, target]);
+		const revision = base(workspace);
+		const ownedPaths = ['a.txt', 'new.ts'];
+		const renames = [{ from: 'a.txt', to: 'new.ts' }];
+		const input = { baseDir: workspace, baseRevision: revision, ownedPaths, attemptKey: 'move' };
+		const delta = { ...input, edits: { 'new.ts': 'const n: number = 1;' }, renames };
+		assert.throws(() => stageVmDelta(input, delta, content), /binding/);
+		const staged = stageVmDelta({ ...input, vmRenames: renames }, delta, content);
+		const prepared = journal.prepare({ workspace, baseRevision: revision, candidateId: 'move', vmRepository: true, ownedPaths, changes: staged.changes });
+		journal.apply(prepared.id);
+		const run = store.initRun('rename', 'build', 'move', { input: { kind: 'model', model: 'openai-codex/gpt-5.6-sol', reason: 'test' }, routes: [{ role: 'thinker', tier: 'exact', chain: ['openai-codex/gpt-5.6-sol'], thinking: 'high', session: true, capabilityFloor: 'planning', selectionSource: 'model', promoted: false, promotionReason: null }] }, undefined, 'runtime-v1');
+		const stamp = new Date().toISOString();
+		seed.query('INSERT INTO runtime_attempts(attempt_key,run_id,operation_id,identity_json,outcome_json,candidate_json,candidate_id,started_at,finished_at) VALUES (?,?,?,?,?,?,?,?,?)')
+			.run('move', run.runId, store.operations(run.runId)[0]!.id, '{}', JSON.stringify({ kind: 'exited', exitCode: 0 }), JSON.stringify({kind:'coding', baseRevision:revision}), 'move', stamp, stamp);
+		seed.query('INSERT INTO runtime_decisions(attempt_key,candidate_id,decision,reason,integration_id,decided_at) VALUES (?,?,?,?,?,?)')
+			.run('move', 'move', 'accepted', 'fixture', prepared.id, stamp);
+		const applied = journal.acceptedVmFiles(run.runId, workspace);
+		validateVmAppliedBase(applied);
+		const snapshot = () => JSON.parse(execFileSync('python3', ['-ISB', join(import.meta.dirname, '../scripts/vm_snapshot.py'), revision, '--owned'],
+			{ cwd: workspace, input: JSON.stringify({owned: [], applied}), encoding: 'utf8', stdio: 'pipe' }));
+		assert.deepEqual(snapshot(), {'b.txt':'before-b', ...delta.edits});
+		writeFileSync(join(workspace, 'a.txt'), 'unexpected');
+		assert.throws(snapshot, /conflict/);
+		const publication = journal.publishAccepted(run.runId, workspace, target, revision, 1);
+		assert.equal(existsSync(join(target, 'a.txt')), false);
+		assert.equal(readFileSync(join(target, 'new.ts'), 'utf8'), delta.edits['new.ts']);
+		journal.undo(publication.id);
+		assert.equal(readFileSync(join(target, 'a.txt'), 'utf8'), 'before-a');
+		assert.equal(existsSync(join(target, 'new.ts')), false);
+	} finally { seed.close(); journal.close(); store.close(); }
+});
 
 test("VM apply rechecks all owned paths and preserves unrelated staged and local edits", () => {
 	for (const conflict of [true, false]) {
