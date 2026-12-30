@@ -28,7 +28,7 @@ function freshKey(label: string): { key: string; digest: string } {
 const crossings = ['warning', 'checkpoint_requested', 'handoff_requested', 'budget_exhausted'] as const;
 const bridge = {
 	step: 'step-1', ordinal: 1, event: 'warning', verified: 0, verifiedAt: null,
-	queued: 'warning', delivered: null, callsLeft: 12, timeLeft: 3300000,
+	queued: 'warning', delivered: null, callsLeft: 12, timeLeft: 10800000,
 	thresholds: [70, 85, 95, 100], crossed: ['warning'], stop: null, tokens: null,
 };
 const legacy = { step: 'step-1', event: 'warning', verified: 1, verifiedAt: 1700000000000, queued: null, callsLeft: 12, timeLeft: 3300000 };
@@ -127,7 +127,7 @@ test('pending guidance, real delivery and stop reason stay distinct and consiste
 });
 
 test('numeric bounds mirror the legacy detail; tokens are a metered balance or null', () => {
-	for (const changes of [{ callsLeft: -1 }, { callsLeft: 13 }, { timeLeft: -1 }, { timeLeft: 3300001 },
+	for (const changes of [{ callsLeft: -1 }, { callsLeft: 13 }, { timeLeft: -1 }, { timeLeft: 10800001 },
 		{ verified: -1 }, { verified: 4 }, { verifiedAt: 0 }, { verifiedAt: 1.5 }, { tokens: -1 }, { tokens: 1.5 }, { tokens: '0' }]) {
 		assert.equal(parseWork(detail({ ...bridge, ...changes }), binding.digest, 88), undefined,
 			`${JSON.stringify(changes)} must be rejected`);
@@ -165,7 +165,7 @@ test('the legacy projectAdaptive fallback keeps rendering legacy and bridge-shap
 	assert.ok(rendered.includes('warning'));
 	assert.ok(rendered.includes('verified 1'));
 	// The base reader ignores the bridge additions; the shared seven fields still render.
-	assert.equal(projectAdaptive({ ...legacy, ...bridge, verified: 1, verifiedAt: 1700000000000, queued: null }, now), rendered);
+	assert.equal(projectAdaptive({ ...legacy, ...bridge, timeLeft: legacy.timeLeft, verified: 1, verifiedAt: 1700000000000, queued: null }, now), rendered);
 	assert.equal(projectAdaptive({ ...legacy, event: 'secret' }, now), '', 'invalid legacy data stays unavailable');
 	assert.equal(projectAdaptive(null, now), '');
 });

@@ -6,6 +6,10 @@ Wave checks submitted Python before launch and can request one replacement withi
 
 **Adversarial review is the default** for new builds and independent reviews. Reviewers challenge the plan against the request as well as checking implementation evidence. High, Medium or missing required evidence means FAIL; complete Low-only reports can pass with notes. Accept credible FAIL reports to start repair, not malformed ones. Existing unmarked runs stay legacy. See the [review contract](extensions/pi-agent-wave/README.md#adversarial-review).
 
+New adaptive implementation and repair steps default to **3 hours per step**. This is not a test timeout. Frozen runs keep their original budgets; cancellation and provider limits still apply.
+
+Governed adaptive `implement` steps can also opt in to **per-call deadlines** with `adaptiveBuild.callPolicy` (normal call up to 10 minutes, at most one final call up to 3 minutes, leases inside the step budget). A timed-out normal call whose guest cleanup is confirmed gets one final submission; all call/final stop codes are permanent failures, never automatic retries, and runs that omit `callPolicy` are unchanged. See [Per-call deadlines on adaptive implementation](extensions/pi-agent-wave/README.md#per-call-deadlines-on-adaptive-implementation-slice-1-opt-in).
+
 **Implementation specifications:** New supported repository builds plan per-unit recipes at Thinker time and give each coding worker only its own objective and artifact scope; the test step never owns or implements the later script. Pass `implementationSpec: false` at `init` to opt out. Historical and non-repository runs are unchanged. See the [package reference](extensions/pi-agent-wave/README.md#implementation-specifications).
 
 **Offline capability rehearsal:** Browser rendering, form submissions, selected MCP tools and evidence sharing are internal contracts, not enabled worker tools. Web read approval never authorizes a submission. If a submission outcome is `unknown`, stop and reconcile with the recipient before starting a new intent. See the [package recovery notes](extensions/pi-agent-wave/README.md#offline-capability-recovery).

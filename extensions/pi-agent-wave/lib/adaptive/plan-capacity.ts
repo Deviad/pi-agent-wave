@@ -1,6 +1,6 @@
 import { admit } from '../workflow-window.ts';
 import type { CompiledManifest, CompiledSlice, PlanAuthority } from './automatic-contract.ts';
-import { adaptiveAfterStartupMs, type AdaptiveBuild } from './build-policy-resolver.ts';
+import { capacityMs, type AdaptiveBuild } from './build-policy-resolver.ts';
 
 export type Leaf = CompiledSlice['steps'][number];
 export type Group = Leaf & { fallback: Leaf[] };
@@ -36,7 +36,7 @@ export function capacityBlocker(slice: CompiledSlice & { steps: Group[] }, manif
 		if (split && (limits.profile !== 'cohesive' || limits.maxDepth < 1)) return `${model}: profile or maxDepth`;
 		if (activations > limits.maxSteps) return `${model}: maxSteps`;
 		if (calls > limits.maxProviderCalls) return `${model}: maxProviderCalls`;
-		if (activations * limits.stepWallMs + replacementStartupMs + policy.reserveMs > adaptiveAfterStartupMs) return `${model}: stepWallMs plus reserve`;
+		if (activations * limits.stepWallMs + replacementStartupMs + policy.reserveMs > capacityMs(limits.stepWallMs)) return `${model}: stepWallMs plus reserve`;
 		try {
 			// Full tree includes every pending fallback. Dispatch still admits the actual source and prompt.
 			admit(sealed.windows, model, sections);

@@ -3,6 +3,8 @@ import binascii
 import json
 import re
 
+from call_policy import CODE_BY_STOP_MESSAGE, STOP_MESSAGES
+
 
 # Exact internal literals only. Never return the input, even for an unknown validator.
 _SETTLEMENT_CODES = {
@@ -41,7 +43,16 @@ _SETTLEMENT_CODES = {
 }
 
 
+def _stop_code(error):
+    code = getattr(error, 'code', None)
+    if code in STOP_MESSAGES and isinstance(error, ValueError) and error.args == (STOP_MESSAGES[code],):
+        return code
+    return None
+
+
 def settlement_code(error: ValueError) -> str:
+    if _stop_code(error) is not None:
+        return _stop_code(error)
     if isinstance(error, json.JSONDecodeError):
         return 'validation.invalid-json'
     if isinstance(error, binascii.Error):
@@ -97,6 +108,8 @@ _BROKER_CODES = {
 
 
 def broker_code(error):
+    if _stop_code(error) is not None:
+        return _stop_code(error)
     if type(error) in (ValueError, TypeError) and len(error.args) == 1 and isinstance(error.args[0], str):
         if error.args[0] in _BROKER_CODES:
             return _BROKER_CODES[error.args[0]]
@@ -120,6 +133,8 @@ _SPEC_CODES = {
 }
 _SETTLEMENT_CODES.update(_SPEC_CODES)
 _BROKER_CODES.update(_SPEC_CODES)
+_SETTLEMENT_CODES.update(CODE_BY_STOP_MESSAGE)
+_BROKER_CODES.update(CODE_BY_STOP_MESSAGE)
 
 _EXECUTION = frozenset(_BROKER_CODES.values()) | frozenset(_SETTLEMENT_CODES.values()) | {
     'ValueError', 'validation.unknown', 'validation.invalid-encoding', 'validation.invalid-json', 'broker.internal'}

@@ -18,6 +18,29 @@ const manifest = {required: {ok: ['ok'], error: ['error']}, checks: {ok: check, 
 const planner = {readOnly: true, node: 'thinker_plan', adaptive: policy.defaults};
 const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
 
+test('adaptive implementations default to three hours per step with bounded parent capacity', () => {
+	assert.equal(policy.defaults.stepWallMs, 3 * 60 * 60 * 1000);
+	const accepted = validatePlan(slice, manifest, policy, [fixture]);
+	const { plan } = implementationEnvelope(accepted, policy, 'p/m', slice.task);
+	execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from adaptive.budget_controller import BudgetController, attempt_seconds
+plan = json.loads(sys.argv[2])
+assert attempt_seconds(180000) == 3300
+assert attempt_seconds(plan['stepWallMs']) == 8 * 10800 + 600
+now = 0
+budget = BudgetController(plan, lambda: now, lambda: None)
+step = 10800 * 10**9
+for n in range(8):
+    budget.begin(str(n), dict(deadline_ns=87000 * 10**9))
+    now += step - 1
+    assert budget.observe()['stop'] is None
+    now += 1
+    assert budget.observe()['stop'] == 'step_time'
+`, fileURLToPath(new URL('../scripts', import.meta.url)), JSON.stringify(plan)]);
+});
+
 test('dispatch leaves startup time in addition to the cleanup reserve', () => {
 	const accepted = validatePlan(slice, manifest, policy, [fixture]);
 	const routes = { 'p/m': { ...policy.routes['p/m']!, stepWallMs: 3_300_000 - policy.reserveMs } };

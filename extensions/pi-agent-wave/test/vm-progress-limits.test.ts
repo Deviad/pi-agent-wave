@@ -260,7 +260,7 @@ test('M02: stale sequences, foreign attempts and terminal phases never regress t
 });
 
 test('M02: adaptive bounds stay enforced and a bad adaptive detail only drops itself', () => {
-	const valid = { step: 'timer', event: 'warning', verified: 1, verifiedAt: 1700000000000, queued: null, callsLeft: 12, timeLeft: 3300000 };
+	const valid = { step: 'timer', event: 'warning', verified: 1, verifiedAt: 1700000000000, queued: null, callsLeft: 12, timeLeft: 10800000 };
 	{
 		const { root, folder } = privateDir('adaptive-good');
 		const { key, digest } = freshKey('adaptive-good');
@@ -270,7 +270,7 @@ test('M02: adaptive bounds stay enforced and a bad adaptive detail only drops it
 		assert.equal(view.calls, 36);
 		assert.deepEqual(view.adaptive, valid);
 	}
-	for (const changes of [{ callsLeft: 13 }, { callsLeft: -1 }, { timeLeft: 3300001 }, { verified: 4 }, { verifiedAt: 0 }, { event: 'secret' }, { step: 'Bad' }, { queued: 'secret' }]) {
+	for (const changes of [{ callsLeft: 13 }, { callsLeft: -1 }, { timeLeft: 10800001 }, { verified: 4 }, { verifiedAt: 0 }, { event: 'secret' }, { step: 'Bad' }, { queued: 'secret' }]) {
 		const { root, folder } = privateDir('adaptive-bad');
 		const { key, digest } = freshKey('adaptive-bad');
 		publish(folder, sample(digest, { sequence: 88, calls: 36, adaptive: { ...valid, ...changes } }));

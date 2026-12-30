@@ -25,7 +25,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { renderLog, renderStatus, strandedCorrectionCall } from "./commands.ts";
 import delegationIdentityExtension from "./delegation-identity.ts";
 import { implementationEnvelope } from './lib/adaptive/step-plan-validator.ts';
-import { automaticSchema } from './lib/adaptive/automatic-mode.ts';
+import { automaticSchema , callPolicySchema } from './lib/adaptive/automatic-mode.ts';
 import { automaticView } from './lib/adaptive/automatic-view.ts';
 import { specificationEnvelope } from './lib/implementation-spec/dispatch.ts';
 import { automaticEnvelope } from './lib/adaptive/automatic-dispatch.ts';
@@ -254,6 +254,7 @@ export const GraphParams = Type.Object({
 		defaults: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 		byModel: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 		byTask: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+		callPolicy: Type.Optional(callPolicySchema),
 	}, { additionalProperties: false })], { description: 'Preview or init only. V2 automatic offline repository planning; off opts out, required refuses unsupported contexts. V1 uses frozen named fixtures.' })),
 	/** Frozen at init: projection journals accepted postimages; branch commits the working baseline and each acceptance on a run-owned branch. */
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),

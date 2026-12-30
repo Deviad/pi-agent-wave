@@ -1,10 +1,22 @@
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
+const positiveInt = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+export const callPolicySchema = Type.Object({
+	version: Type.Literal(1),
+	normalMaxMs: positiveInt,
+	finalMaxMs: positiveInt,
+	minUsefulMs: positiveInt,
+	reapMaxMs: positiveInt,
+	finishReserveMs: positiveInt,
+	maxFinalCalls: Type.Literal(1),
+}, { additionalProperties: false });
+
 
 const strict = { additionalProperties: false };
 export const automaticSchema = Type.Union([
 	Type.Object({ version: Type.Literal(2), mode: Type.Union([Type.Literal('auto'), Type.Literal('required')]),
-		recovery: Type.Optional(Type.Union([Type.Literal('off'), Type.Literal('reverify')])) }, strict),
+		recovery: Type.Optional(Type.Union([Type.Literal('off'), Type.Literal('reverify')])),
+		callPolicy: Type.Optional(callPolicySchema) }, strict),
 	Type.Object({ version: Type.Literal(2), mode: Type.Literal('off'), recovery: Type.Optional(Type.Literal('off')) }, strict),
 ]);
 

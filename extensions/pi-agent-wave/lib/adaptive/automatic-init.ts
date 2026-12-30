@@ -149,8 +149,10 @@ export function initializeAutomatic(context: InitContext, persist: boolean) {
 		enabled:rollout === '1', recovery:process.env.PI_WAVE_ADAPTIVE_RECOVERY === '1'});
 	const decision: AutomaticDecision = { mode };
 	const scope = graph === 'build' && !options.reviewPaths && repository && projection && offline;
+	const v2CallPolicy = options.adaptiveBuild && typeof options.adaptiveBuild === 'object' && 'callPolicy' in options.adaptiveBuild
+		? { callPolicy: options.adaptiveBuild.callPolicy } : {};
 	const adaptiveBuild = freezeAdaptiveBuild(mode.version === 1 ? options.adaptiveBuild : mode.effectiveMode === 'auto' ?
-		automaticPolicy(chain) : undefined, scope, chain, windows);
+		{ ...automaticPolicy(chain), ...v2CallPolicy } : undefined, scope, chain, windows);
 	if (mode.effectiveMode !== 'auto') return {decision,adaptiveBuild,inputs};
 	if (!root || !adaptiveBuild) throw new Error('[adaptive_build] missing repository or policy');
 	const {revision} = freezeBuildTree(dbPath,'preparation',root);

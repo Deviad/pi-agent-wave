@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { implementationStepMs } from './adaptive/build-policy-resolver.ts';
 import { readPrivateJson } from './vm-progress.ts';
 import { isAbsolute, join } from 'node:path';
 import type { VmProgress } from './vm-progress.ts';
@@ -183,7 +184,7 @@ function parseAdaptive(input: unknown): WorkAdaptiveDetail | null | undefined {
 	const { step, event, verified, verifiedAt, queued, callsLeft, timeLeft } = input;
 	if (typeof step !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(step) || !oneOf(event, adaptiveEvents) ||
 		!numberIn(verified, 0, 3) || !(verifiedAt === null || timestamp(verifiedAt)) ||
-		!(queued === null || oneOf(queued, adaptivePrompts)) || !numberIn(callsLeft, 0, 12) || !numberIn(timeLeft, 0, 3300000)) return;
+		!(queued === null || oneOf(queued, adaptivePrompts)) || !numberIn(callsLeft, 0, 12) || !numberIn(timeLeft, 0, implementationStepMs)) return;
 	const base: WorkAdaptive = { step, event, verified, verifiedAt, queued, callsLeft, timeLeft };
 	if (exactKeys(input, ['step', 'event', 'verified', 'verifiedAt', 'queued', 'callsLeft', 'timeLeft'])) return base;
 	if (!exactKeys(input, ['step', 'ordinal', 'event', 'verified', 'verifiedAt', 'queued', 'delivered', 'callsLeft', 'timeLeft', 'thresholds', 'crossed', 'stop', 'tokens'])) return;

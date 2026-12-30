@@ -2,6 +2,8 @@
 import time
 
 from .budget_controller import BudgetController
+from call_policy import call_policy_digest, validate_call_policy
+from call_session import CallSession
 
 _CROSSINGS = ('warning', 'checkpoint_requested', 'handoff_requested', 'budget_exhausted')
 
@@ -24,6 +26,14 @@ class Control:
         self._crossed = []
         self._delivered = None
         self._stop = None
+        self.envelope = envelope
+        self.call_policy = None
+        self.call_session = None
+        if envelope.get('callPolicy') is not None:
+            policy = validate_call_policy(envelope['callPolicy'])
+            if envelope.get('callPolicyDigest') != call_policy_digest(policy):
+                raise ValueError('call_policy_invalid')
+            self.call_policy = policy
 
     def cancelled(self):
         return self.path.with_suffix('.cancel').exists()
@@ -55,6 +65,8 @@ class Control:
         self._delivered = None
         self._stop = None
         self.budget.begin(step['id'], dict(deadline_ns=self.deadline))
+        self.call_session = (CallSession(self.call_policy, ordinal, getattr(self.budget, '_clock', time.monotonic_ns))
+                             if self.call_policy is not None else None)
         self.emit('step_started')
 
     def emit(self, event):

@@ -22,6 +22,8 @@ from vm_draft import begin, preview, publish
 from vm_proposal_facts import ProposalFacts
 from vm_proposal import CatalogFailure, ProposalDeadline, Rejection, schema, decode
 from source_preflight import Preflight
+from call_policy import CallLeaseExpired, CallStop
+from call_session import FINAL_HINT, final_policy
 from vm.replay import recover
 from vm.transfer import boot, prepare, node_runtime
 from vm_evidence import record, record_broker_failure, record_rejection
@@ -96,7 +98,7 @@ def offered_tools(policy):
     return methods
 
 
-def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=None, events=None):
+def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=None, events=None, lease=None):
     provider, model = spec['model'].split('/', 1)
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'PI_CODING_AGENT_DIR') if key in os.environ}
     credential = {'claude-code': 'CLAUDE_CODE_OAUTH_TOKEN', 'openai-codex': 'CODEX_HOME'}.get(provider)
@@ -112,6 +114,8 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
             raise AdaptiveStop('cancelled' if cancelled() else action['stop'])
         instruction = budget.pending()
         policy = dict(policy, adaptiveCall=True)
+        if lease is not None:
+            policy['noRetries'] = True
         if instruction == 'handoff_requested':
             policy.update(reads=0, check=False, skills=False, services=[])
         if instruction:
@@ -142,6 +146,10 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
         argv = [spec['providerNode'], '--experimental-strip-types', str(Path(__file__).with_name('vm-provider.mjs')),
                 spec['model'], system, spec['thinking'] or 'off', json.dumps(policy)]
     remaining = deadline - time.monotonic()
+    if lease is not None:
+        remaining = min(remaining, (lease['deadline_ns'] - time.monotonic_ns()) / 1e9)
+        if remaining <= 0:
+            raise CallLeaseExpired()
     if remaining <= 0:
         raise ProposalDeadline()
     if instruction == 'handoff_requested':
@@ -166,7 +174,9 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
         else:
             from adaptive.provider_runner import ProviderRunner
             result = ProviderRunner().run(argv, payload + '\n', env, draft.get('pass_fds', ()), budget,
-                                          cancelled, events.extend, instruction=instruction)
+                                          cancelled, events.extend, instruction=instruction, lease=lease)
+            if result == 'lease_timeout' and lease is not None:
+                raise CallLeaseExpired()
             if isinstance(result, str):
                 raise AdaptiveStop(result)
             if native and not result.returncode and result.stdout == '{"adaptiveStop":"length"}\n':
@@ -571,6 +581,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         'implementationSpecVersion' in spec.get('workflow', {}).get('adaptive', {}))
     corrected = None
     replacement = None
+    session = getattr(control, 'call_session', None)
 
     def validate(field, text):
         nonlocal corrected, replacement, hint
@@ -651,6 +662,28 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 if policy['readInput']:
                     instructions += (' Use read_input for inputInventory keys without spending checks.'
                                      ' Start with cursor=null; use nextCursor and a fresh id for each page.')
+            lease = None
+            call_mode = None
+            final_validated = False
+            if session is not None and not preview:
+                balance = control.budget.window()
+                balance['cancelled'] = control.cancelled()
+                balance['calls_left'] = control.plan['maxProviderCalls'] - control.calls
+                decision = session.plan(session.clock(), balance,
+                                        control.budget.pending() in ('checkpoint_requested', 'handoff_requested'))
+                if decision['action'] == 'stop':
+                    reason = decision['reason']
+                    if reason == 'cancelled':
+                        raise ValueError('adaptive_cancelled')
+                    if reason == 'step.deadline':
+                        raise AdaptiveStop('step_time')
+                    raise CallStop('call.insufficient_capacity', secondary=session.secondary(),
+                                   verified=len(control.completed))
+                call_mode = decision['mode']
+                session.mode = call_mode
+                lease = dict(deadline_ns=decision['deadline_ns'], reap_max_ns=session.policy['reapMaxMs'] * 1_000_000)
+                if call_mode == 'final':
+                    policy = final_policy(policy)
             if not preview:
                 work_offered(offered_tools(policy), inspection.balances() if inspection else None)
             calls += 1
@@ -664,9 +697,58 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     tools = json.dumps(schema(spec, deadline, policy=dict(policy, adaptiveCall=True)))
                     size = len(request.encode()) + len(instructions.encode()) + len(tools.encode()) + 512
                     return size <= spec['workflow']['inputBudget']
-                control.debit('calls')
-                content = ask(spec, request, instructions + hint, deadline, policy, budget=control.budget,
-                              cancelled=control.cancelled, events=control)
+                if session is None:
+                    control.debit('calls')
+                    content = ask(spec, request, instructions + hint, deadline, policy, budget=control.budget,
+                                  cancelled=control.cancelled, events=control)
+                else:
+                    control.debit('calls')
+                    opened = session.open(control.step['id'], session.clock())
+                    control.reserve(opened)
+                    call_hint = FINAL_HINT if call_mode == 'final' else hint
+                    call_deadline = min(deadline, lease['deadline_ns'] / 1e9)
+                    try:
+                        content = ask(spec, request, instructions + call_hint, call_deadline, policy,
+                                      budget=control.budget, cancelled=control.cancelled, events=control, lease=lease)
+                    except CallLeaseExpired:
+                        stop = 'final.deadline' if call_mode == 'final' else 'call.deadline'
+                        control.reserve(session.close(control.step['id'], stop, 'discarded'))
+                        if call_mode == 'final':
+                            raise CallStop('final.deadline', secondary=session.secondary(),
+                                           verified=len(control.completed)) from None
+                        hint = ''
+                        continue
+                    except CallStop as error:
+                        cleanup = 'unconfirmed' if error.code == 'call.cleanup_unconfirmed' else 'confirmed'
+                        control.reserve(session.close(control.step['id'], error.code, 'discarded', cleanup=cleanup))
+                        raise
+                    except ProviderFailure:
+                        # Transport/provider failures leave the open call unpaired, just like legacy;
+                        # ChainVerifier raises UnfinishedProviderCall on an unchanged journal.
+                        raise
+                    except Rejection as error:
+                        if call_mode == 'final':
+                            control.reserve(session.close(control.step['id'], 'final.invalid_response', 'discarded'))
+                            raise CallStop('final.invalid_response', secondary=session.secondary(),
+                                           verified=len(control.completed)) from None
+                        control.reserve(session.close(control.step['id'], 'rejected', 'discarded'))
+                        raise
+                    if call_mode == 'final':
+                        ok = (isinstance(content, dict) and set(content) == {'answer', 'program'}
+                              and all(isinstance(v, str) for v in content.values())
+                              and bool(content['answer'].strip()) and bool(content['program']) != spec['readOnly'])
+                        if ok and content['program'] and preflight:
+                            try:
+                                ok = preflight.validate('program', content['program'],
+                                                        min(deadline, lease['deadline_ns'] / 1e9)) is None
+                            except (ValueError, Rejection):
+                                ok = False
+                        if not ok:
+                            control.reserve(session.close(control.step['id'], 'final.invalid_response', 'discarded'))
+                            raise CallStop('final.invalid_response', secondary=session.secondary(),
+                                           verified=len(control.completed)) from None
+                        final_validated = True
+                    control.reserve(session.close(control.step['id'], 'completed', 'returned'))
             else:
                 if guard:
                     guard()
@@ -880,7 +962,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             raise ValueError('invalid proposal')
         if not content['answer'].strip() or bool(content['program']) == spec['readOnly']:
             raise ValueError('missing answer or invalid access')
-        if not content['program'] or validate('program', content['program']):
+        if not content['program'] or final_validated or validate('program', content['program']):
             break
     mark('submitted')
     return content

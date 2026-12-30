@@ -11,6 +11,7 @@ latest one only when it is a complete, valid bridge observation, so enabled and
 disabled stay distinguishable and partial evidence never fabricates detail.
 """
 from collections import deque
+from adaptive.budget_controller import STEP_MS
 import re
 
 TOOLS = ('readInput', 'readFiles', 'readOutput', 'workspaceRead', 'workspaceEdit', 'workspaceRun', 'runCheck')
@@ -196,7 +197,7 @@ class ProgressAccumulator:
             return None
         if type(calls_left) is not int or not 0 <= calls_left <= 12:
             return None
-        if type(time_left) is not int or not 0 <= time_left <= 3_300_000:
+        if type(time_left) is not int or not 0 <= time_left <= STEP_MS:
             return None
         if not (tokens is None or type(tokens) is int and 0 <= tokens <= _MAX_SAFE):
             return None

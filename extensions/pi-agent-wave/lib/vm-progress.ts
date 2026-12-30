@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { implementationStepMs } from './adaptive/build-policy-resolver.ts';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { AgentRow } from '../store.ts';
@@ -28,7 +29,7 @@ function adaptiveState(data: unknown) {
 	const { step, event, verified, verifiedAt, queued, callsLeft, timeLeft } = data;
 	if (typeof step !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(step) || typeof event !== 'string' || !events.has(event) ||
 		!numberIn(verified, 0, 3) || !(verifiedAt === null || numberIn(verifiedAt, 1, Number.MAX_SAFE_INTEGER)) ||
-		!(queued === null || typeof queued === 'string' && prompts.has(queued)) || !numberIn(callsLeft, 0, 12) || !numberIn(timeLeft, 0, 3300000)) return;
+		!(queued === null || typeof queued === 'string' && prompts.has(queued)) || !numberIn(callsLeft, 0, 12) || !numberIn(timeLeft, 0, implementationStepMs)) return;
 	return { step, event, verified, verifiedAt, queued, callsLeft, timeLeft };
 }
 

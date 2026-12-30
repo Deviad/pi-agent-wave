@@ -272,8 +272,17 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                     or resource.get('host_services') or resource['base_revision'] == 'vm-create-only'
                     or implementation['owned'] != owned or not 1 <= config['timeoutSeconds'] <= 3600):
                 raise ValueError('invalid adaptive implementation scope')
+            from adaptive.budget_controller import attempt_seconds
+            parent_seconds = attempt_seconds(implementation['plan']['stepWallMs'])
+            if config['timeoutSeconds'] == 3600:
+                config['timeoutSeconds'] = parent_seconds + 300
             spec['adaptive'] = dict(implementation, run=resource['run_id'], operation=resource['operation_id'],
-                                    deadline=time.monotonic_ns() + min(config['timeoutSeconds'], 3300) * 10**9)
+                                    deadline=time.monotonic_ns() + min(config['timeoutSeconds'], parent_seconds) * 10**9)
+            if 'callPolicy' in spec['adaptive'] or 'callPolicyDigest' in spec['adaptive']:
+                from call_policy import call_policy_digest, validate_call_policy
+                policy = validate_call_policy(spec['adaptive'].get('callPolicy'))
+                if spec['adaptive'].get('callPolicyDigest') != call_policy_digest(policy):
+                    raise ValueError('call_policy_invalid')
         spec['workflow'] = workflow
         if workflow['graph'] == 'build' and resource['base_revision'] != 'vm-create-only':
             spec['buildInput'] = build_identity(resource['base_revision'], source, applied)

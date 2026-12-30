@@ -8,6 +8,7 @@ import re
 import stat
 
 from stopped_tree import MAX_DISPATCH_SPEC, MAX_SERIALIZED_SOURCE, derive_delta
+from .budget_controller import attempt_seconds
 from .checkpoint_store import digest
 from .step_executor import StepExecutor, _inventory, _unique
 
@@ -62,7 +63,7 @@ def authority(spec):
         if (not auto['recovery'] or 'repair' in auto or not isinstance(grant, dict)
                 or set(grant) != {'attempt', 'directory', 'head', 'elapsedMs'}
                 or not _hex(grant['attempt']) or not _hex(grant['head']) or not isinstance(grant['directory'], str)
-                or type(grant['elapsedMs']) is not int or not 0 < grant['elapsedMs'] <= 3300000):
+                or type(grant['elapsedMs']) is not int or not 0 < grant['elapsedMs'] <= attempt_seconds(envelope['plan']['stepWallMs']) * 1000):
             raise ValueError('adaptive_invalid_replay_authority')
     return auto
 

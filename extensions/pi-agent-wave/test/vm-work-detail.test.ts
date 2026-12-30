@@ -354,7 +354,7 @@ test('adaptive detail mirrors the base adaptive bounds and drops itself when inv
 	publish(folder, fixture('invalid-adaptive.json'));
 	assert.equal(readWork(folder, binding.key, 88), undefined);
 	const good = { step: 'step-1', event: 'warning', verified: 1, verifiedAt: 1700000000000, queued: null, callsLeft: 12, timeLeft: 3300000 };
-	for (const changes of [{ callsLeft: -1 }, { timeLeft: 3300001 }, { verified: 4 }, { verifiedAt: 0 }, { event: 'secret' }, { step: 'Bad' }, { queued: 'secret' }]) {
+	for (const changes of [{ callsLeft: -1 }, { timeLeft: 10800001 }, { verified: 4 }, { verifiedAt: 0 }, { event: 'secret' }, { step: 'Bad' }, { queued: 'secret' }]) {
 		publish(folder, variant([[['adaptive'], { ...good, ...changes }]]));
 		assert.equal(readWork(folder, binding.key, 88), undefined, `${JSON.stringify(changes)} must be rejected`);
 	}

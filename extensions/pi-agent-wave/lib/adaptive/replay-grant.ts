@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { implementationAttemptMs, implementationStepMs } from './build-policy-resolver.ts';
 import { lstatSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -104,7 +105,7 @@ function proof(store: GraphStore, op: OperationRow, prior: RuntimeAttempt, captu
 	const {modelAttempt, transientAttempt} = object(claim.payload_json);
 	requireProof(typeof modelAttempt === 'number' && typeof transientAttempt === 'number', 'missing launch counters');
 	const elapsedMs = Date.parse(finishedAt) - Date.parse(claim.ts);
-	requireProof(elapsedMs > 0 && elapsedMs <= 3_300_000, 'missing or exhausted time debit');
+	requireProof(elapsedMs > 0 && elapsedMs <= implementationAttemptMs, 'missing or exhausted time debit');
 	const agent = store.agents(op.run_id).find(row => row.id === prior.agentId && row.acpx_attempt_key === attemptKey);
 	requireProof(agent?.transport === 'headless' && agent.acpx_cancel_script && agent.acp_agent && agent.selected_model &&
 		!lstatSync(dirname(agent.acpx_cancel_script), { throwIfNoEntry: false }), 'worker not fenced');
@@ -135,6 +136,8 @@ function proof(store: GraphStore, op: OperationRow, prior: RuntimeAttempt, captu
 		spec.readOnly === false && isObject(spec.workflow) && spec.workflow.graph === 'build' && !spec.network && !spec.interactive &&
 		!spec.operation && !spec.workspaceTools && !spec.evidenceOnly && isDeepStrictEqual(spec.owned, JSON.parse(op.owned_paths_json)) &&
 		isObject(adaptive) && adaptive.run === op.run_id && adaptive.operation === op.id, 'foreign archive');
+	requireProof(elapsedMs <= 3_300_000 || isObject(adaptive.plan) && adaptive.plan.stepWallMs === implementationStepMs,
+		'missing or exhausted time debit');
 	const auto = adaptive.automatic;
 	requireProof(isObject(auto) && auto.version === 2 && auto.recovery === true && auto.slice === op.slice_id &&
 		typeof auto.binding === 'string' && hex.test(auto.binding) && !('replay' in auto) && !('repair' in auto), 'invalid replay source');

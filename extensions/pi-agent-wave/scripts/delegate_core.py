@@ -1920,11 +1920,37 @@ def vm_provider_failure(resource: dict[str, Any]) -> str | None:
     return message if isinstance(message, str) and TERMINAL_FAILURE.fullmatch(message) else None
 
 
+def _call_policy_envelope(resource: dict[str, Any]) -> bool:
+    try:
+        from call_policy import call_policy_digest, validate_call_policy
+        adaptive = json.loads(Path(resource['vm_request']).read_bytes()).get('adaptive', {})
+        if not isinstance(adaptive, dict) or 'callPolicy' not in adaptive:
+            return False
+        policy = validate_call_policy(adaptive.get('callPolicy'))
+        return adaptive.get('callPolicyDigest') == call_policy_digest(policy)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def adaptive_provider_cause(resource: dict[str, Any], error: Exception) -> str | None:
     if 'vm_adaptive' not in resource:
         return None
     from adaptive.chain_verifier import UnfinishedProviderCall
+    from call_policy import STOP_MESSAGES
     from vm_diagnostic import PROVIDER_FAILURE
+    if _call_policy_envelope(resource):
+        if not vm_failure_matches_attempt(resource):
+            return None
+        cause = vm_provider_failure(resource)
+        code = getattr(error, 'code', None)
+        if isinstance(error, ValueError) and code in STOP_MESSAGES and error.args == (STOP_MESSAGES[code],):
+            expected = f'VM execution failed: {code}'
+            return expected if cause == expected else None
+        if cause == 'VM execution failed: call.insufficient_capacity':
+            return cause
+        if cause and (PROVIDER_FAILURE.fullmatch(cause) or cause == 'VM proposal deadline exceeded'):
+            return cause
+        return None
     if not isinstance(error, UnfinishedProviderCall) or not vm_failure_matches_attempt(resource):
         return None
     cause = vm_provider_failure(resource)
@@ -2461,7 +2487,7 @@ def write_failure_diagnostics(resource: dict[str, Any], reason: str) -> Path | N
             bundle['sourceReports'] = resource['vm_source_reports']
         bundle.update(source_history(resource))
         secondary = resource.get('vm_failure_secondary')
-        if secondary != 'journal.ambiguous-launch':
+        if secondary not in ('journal.ambiguous-launch', 'call.deadline'):
             secondary = None
         # A failed probe precedes the execution claim; it cannot explain a claimed launch.
         if guest and (bundle.get('vmFailure') != 'verification.guest-rejected' or
@@ -2819,7 +2845,9 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
                 resource['vm_failure_category'] = vm_failure_category(resource, error, code, cause)
                 if code == 'verification.guest-rejected' and resource['vm_failure_category'] == code:
                     resource['vm_verifier_guest'] = getattr(error, 'vm_guest_detail', None)
-                resource['vm_failure_secondary'] = code if code == 'journal.ambiguous-launch' else None
+                resource['vm_failure_secondary'] = (
+                    code if code == 'journal.ambiguous-launch'
+                    else 'call.deadline' if 'call.deadline' in getattr(error, 'secondary', ()) else None)
                 from vm_evidence import settlement_trace
                 resource['vm_settlement_trace'] = settlement_trace(error, code)
                 if 'vm_adaptive' not in resource or not cause or not publish_adaptive_failure(resource, error, cause, evidence_path):

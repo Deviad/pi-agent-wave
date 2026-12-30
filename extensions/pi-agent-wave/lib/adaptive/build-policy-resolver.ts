@@ -1,12 +1,20 @@
 import { createHash } from 'node:crypto';
+import { callPolicyDigest, normalizeCallPolicy } from '../call-policy.ts';
 
+export const implementationStepMs = 3 * 60 * 60 * 1000;
 const defaults = {
-	thresholds: [70, 85, 95, 100], stepWallMs: 180_000, maxDepth: 2,
+	thresholds: [70, 85, 95, 100], stepWallMs: implementationStepMs, maxDepth: 2,
 	maxSteps: 8, maxProviderCalls: 12, profile: 'narrow',
 };
 const reserveMs = 60_000;
-export const adaptiveAfterStartupMs = 3_300_000 - 60_000;
-const maxWorkMs = adaptiveAfterStartupMs - reserveMs;
+export const implementationAttemptMs = defaults.maxSteps * implementationStepMs + 600_000;
+export const adaptiveAfterStartupMs = implementationAttemptMs - 60_000;
+const legacyAfterStartupMs = 3_300_000 - 60_000;
+
+// Frozen short routes retain their original admission and dispatch ceiling.
+export function capacityMs(stepWallMs: number) {
+	return stepWallMs === implementationStepMs ? adaptiveAfterStartupMs : legacyAfterStartupMs;
+}
 
 function refuse(reason: string): never {
 	throw new Error(`[adaptive_build] ${reason}`);
@@ -62,7 +70,8 @@ export function freezeAdaptiveBuild(input: unknown, repository: boolean, chain: 
 	windows: Record<string, { contextWindow: number; maxTokens: number }>) {
 	if (input === undefined) return undefined;
 	if (!record(input) || input.version !== 1 || typeof input.enabled !== 'boolean' ||
-		Object.keys(input).some(k => !['version', 'enabled', 'defaults', 'byModel', 'byTask'].includes(k))) refuse('invalid policy');
+		Object.keys(input).some(k => !['version', 'enabled', 'defaults', 'byModel', 'byTask', 'callPolicy'].includes(k))) refuse('invalid policy');
+	const callPolicy = input.callPolicy === undefined ? undefined : normalizeCallPolicy(input.callPolicy);
 	if (input.enabled && !repository) refuse('requires ordinary repository build');
 	const { defaults: base = {}, byModel = {}, byTask = {} } = input;
 	validate(base);
@@ -75,7 +84,9 @@ export function freezeAdaptiveBuild(input: unknown, repository: boolean, chain: 
 	function resolve(task: Partial<typeof defaults>) {
 		return Object.fromEntries(models.map(model => {
 			const limits = { ...baseline, ...modelOverrides.get(model), ...task };
-			limits.stepWallMs = Math.min(maxWorkMs, limits.stepWallMs);
+			if (limits.stepWallMs !== implementationStepMs) {
+				limits.stepWallMs = Math.min(legacyAfterStartupMs - reserveMs, limits.stepWallMs);
+			}
 			limits.maxProviderCalls = Math.min(defaults.maxProviderCalls, limits.maxProviderCalls);
 			limits.thresholds = [...limits.thresholds];
 			return [model, limits] as const;
@@ -84,7 +95,8 @@ export function freezeAdaptiveBuild(input: unknown, repository: boolean, chain: 
 	const routes = resolve({});
 	const taskRoutes = Object.fromEntries([...tasks].map(([key, task]) => [key, resolve(task)] as const));
 	const policy = { version: 1, offlineProjection: true, reserveMs, routes, taskRoutes, defaults: strictest(routes),
-		byTask: Object.fromEntries(Object.entries(taskRoutes).map(([key, group]) => [key, strictest(group)] as const)) };
+		byTask: Object.fromEntries(Object.entries(taskRoutes).map(([key, group]) => [key, strictest(group)] as const)),
+		...(callPolicy === undefined ? {} : { callPolicy, callPolicyDigest: callPolicyDigest(callPolicy) }) };
 	// Fixed field order, sorted route and task keys, no caller-owned objects.
 	return { ...policy, digest: createHash('sha256').update(JSON.stringify(policy)).digest('hex') };
 }

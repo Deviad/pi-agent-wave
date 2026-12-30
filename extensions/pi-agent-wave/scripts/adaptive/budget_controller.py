@@ -2,6 +2,12 @@
 
 _EVENTS = ('warning', 'checkpoint_requested', 'handoff_requested', 'budget_exhausted')
 _NS_PER_MS = 1_000_000
+STEP_MS = 3 * 60 * 60 * 1000
+
+
+def attempt_seconds(step_ms):
+    # Mirror build-policy-resolver.ts; old frozen policies keep the old ceiling.
+    return 8 * STEP_MS // 1000 + 600 if step_ms == STEP_MS else 3300
 
 
 class BudgetController:
@@ -13,7 +19,7 @@ class BudgetController:
         self._reserve = policy['reserveMs'] * _NS_PER_MS
         self._step_tokens = policy.get('stepOutputTokens')
         self._last = clock()
-        self._parent_end = self._last + 3300 * 1_000_000_000 - self._reserve
+        self._parent_end = self._last + attempt_seconds(policy['stepWallMs']) * 1_000_000_000 - self._reserve
 
     def _time(self, now):
         if type(now) is not int or now < self._last:
@@ -36,6 +42,10 @@ class BudgetController:
         self._crossed = 0
         self._pending = None
         self._stop = None
+
+    def window(self):
+        return dict(step_end_ns=self._start + self._duration, outer_end_ns=self._parent_end + self._reserve,
+                    reserve_ns=self._reserve)
 
     def next_deadline_ns(self):
         if self._stop:

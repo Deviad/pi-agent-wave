@@ -45,6 +45,12 @@ const causes = new Map([
 	['source.invalid', 'generated syntax invalid after execution; repair the output through the build gates'],
 	['source.unavailable', 'generated source checker unavailable; verify the pinned profile before a fresh build'],
 	['verification.timeout', 'VM verification timed out; inspect private verification evidence'],
+	['call.deadline', 'adaptive normal call deadline exceeded'],
+	['final.deadline', 'adaptive final call deadline exceeded'],
+	['call.insufficient_capacity', 'insufficient capacity for an adaptive model call before the cutoff'],
+	['final.invalid_response', 'adaptive final call returned an invalid or non-terminal proposal'],
+	['final.missing_evidence', 'adaptive final call lacked verified evidence'],
+	['call.cleanup_unconfirmed', 'adaptive call cleanup could not be confirmed'],
 	['inventory.missing-owned-edit', 'missing owned edit; check the expected deliverable'],
 	['inventory.unowned-change', 'out-of-scope write; check ownership without widening it'],
 	['inventory.read-only-mismatch', 'read-only workspace changed; inspect private evidence'],
@@ -116,10 +122,11 @@ function displayReason(code: unknown, detail: unknown) {
 	let label = 'guest supervisor rejected execution; detail unavailable';
 	let secondary = '';
 	if (record(detail) && Object.keys(detail).length === 3 && detail.version === 1 && Object.hasOwn(detail, 'guest') &&
-		(detail.secondary === null || detail.secondary === 'journal.ambiguous-launch')) {
-		const ambiguous = detail.secondary !== null;
+		(detail.secondary === null || detail.secondary === 'journal.ambiguous-launch' || detail.secondary === 'call.deadline')) {
+		const ambiguous = detail.secondary === 'journal.ambiguous-launch';
 		if (code === 'verification.guest-rejected') label = guestLabel(detail.guest, ambiguous) ?? label;
 		if (ambiguous) secondary = '; secondary: recovery refused an ambiguous launch';
+		if (detail.secondary === 'call.deadline') secondary = '; secondary: earlier normal call deadline exceeded; output discarded';
 	}
 	return { primary: code === 'verification.guest-rejected' ? `${code}: ${label}` : modelReason(code), secondary };
 }

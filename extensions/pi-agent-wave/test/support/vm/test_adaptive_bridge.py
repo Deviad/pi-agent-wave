@@ -228,7 +228,7 @@ class Bridge(unittest.TestCase):
     def test_maximal_bridge_payload_stays_inside_the_base_byte_limit(self):
         detail = bridge(step='s' * 64, ordinal=4096, event='handoff_requested', verified=3,
                         verifiedAt=2**53 - 1, queued='handoff_requested', delivered='handoff_requested',
-                        callsLeft=12, timeLeft=3300000, thresholds=[97, 98, 99, 100],
+                        callsLeft=12, timeLeft=10800000, thresholds=[97, 98, 99, 100],
                         crossed=CROSSINGS[:3], stop=None, tokens=2**53 - 1)
         with progress.tracking(self.path, 'attempt-key'):
             progress.mark('provider')
@@ -297,7 +297,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(acc.freeze(1)['adaptive'], bridge())
         invalid = [dict(ordinal=0), dict(ordinal=4097), dict(ordinal='1'), dict(step='Bad'),
                    dict(event='secret'), dict(verified=4), dict(verifiedAt=0), dict(callsLeft=13),
-                   dict(timeLeft=3300001), dict(tokens=-1), dict(queued='secret'),
+                   dict(timeLeft=10800001), dict(tokens=-1), dict(queued='secret'),
                    dict(queued='warning', crossed=[]), dict(queued='warning', crossed=CROSSINGS),
                    dict(delivered='secret'), dict(delivered='checkpoint_requested'),
                    dict(stop='secret'), dict(stop='step_time'), dict(crossed=['checkpoint_requested']),

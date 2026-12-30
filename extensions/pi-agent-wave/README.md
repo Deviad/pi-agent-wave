@@ -88,6 +88,8 @@ The private `wave-capabilities.sqlite` lives in the resolved Pi agent directory.
 
 ## Automatic build planning
 
+New adaptive implementation and repair steps default to **3 hours per step** (`stepWallMs: 10800000`). The enclosing attempt allows eight such steps plus ten minutes of headroom; ACPX gets another five minutes. Frozen shorter routes keep their original limits. Test, cancellation, provider-call and retry limits are unchanged.
+
 New offline projection builds default to automatic planning. `/delegate --adaptive auto <task>` and `adaptiveBuild: {version: 2, mode: "auto"}` use the same resolver as omission. Choose `required` to refuse ordinary execution or `off` to opt out **before** starting. Branch, NAT, home, independent review, research, operations, unsupported routes, services and model-readable inputs do not receive automatic authority. Declare required services at initialization as well as dispatch. An eligible build that lacks a proof, approval or sufficient capacity stops; it does not switch modes.
 
 For example, preview a simple build with `delegate_graph`:
@@ -115,6 +117,14 @@ Use a pytest-compatible function taking a Path, no external imports, and assert 
 Repository paths in branch and projection builds must be NFC UTF-8 (256 bytes per path, 255 per segment). Letters and decimal digits may be Unicode, as in `Cáceres.json`; punctuation is limited to dot, underscore and hyphen within segments. Reserved names and ambiguous inventories remain unsupported.
 
 pi-agent-wave gives Pi a durable, evidence-gated delegation graph. New dispatch is VM-only. This development build requires headless dispatch on Apple silicon. See [Restricted VM dispatch](#restricted-vm-dispatch) before use. Legacy AgentFS, Herdr, Claude and Codex instructions below are historical, not fallback options.
+
+### Per-call deadlines on adaptive implementation (Slice 1, opt-in)
+
+Governed adaptive `implement` steps can opt in to per-call model deadlines with `adaptiveBuild.callPolicy` at `init`/`preview` (v1 and v2 automatic policies; omitted `callPolicy` leaves the frozen policy, envelope and digests byte-identical). Fields and Slice 1 defaults are `normalMaxMs: 600000`, `finalMaxMs: 180000`, `minUsefulMs: 15000`, `reapMaxMs: 5000`, `finishReserveMs: 60000`, `maxFinalCalls: 1` (all positive safe integers, `maxFinalCalls` fixed at 1, `minUsefulMs` no greater than either call budget, no unknown keys). Wave normalizes the policy, computes its canonical SHA-256 `callPolicyDigest` and binds both into the frozen policy and adaptive envelope; `vm_dispatch` and `ChainVerifier` refuse a mismatched digest before execution. Per-call leases sit inside the step and attempt budgets and never extend the 3-hour step clock. Implicit provider SDK retries are disabled for governed requests so each request holds one charged lease.
+
+Each launched call appends a journaled `call_open` and exactly one `call_closed` pair (or a journaled `call_closed` with an explicit cleanup state). When a normal call times out and its guest process cleanup is confirmed, the broker makes at most one FINAL submission inside the remaining step and finish reserves (`maxFinalCalls: 1`); a valid normal answer suppresses FINAL, and FINAL never opens another exploration, tool, read or check cycle. Unconfirmed cleanup, cancellation, an elapsed step/attempt cutoff or insufficient remaining capacity (`call.insufficient_capacity`, checked before charging the call debit or spawning a child) forbids FINAL. FINAL output still goes through the unchanged source preflight, protected-asset/rename rules and implementation-spec validation; a FINAL syntax or preflight refusal ends `final.invalid_response` and spends no extra syntax correction.
+
+A paired terminal stop settles as `VM execution failed: <code>` with primary code `call.deadline`, `final.deadline`, `call.insufficient_capacity`, `final.invalid_response`, `final.missing_evidence` or `call.cleanup_unconfirmed`. When an earlier normal call timed out, `final.deadline` and `final.invalid_response` also carry secondary `call.deadline` (shown as `; secondary: earlier normal call deadline exceeded; output discarded`). All six codes are permanent failures: they never become provider retries, model chain advancement or a FINAL retry. An unclosed trailing `call_open`, duplicate `call_closed`, wrong policy digest or discarded-call output fails journal pairing (`adaptive_call_pairing` / `UnfinishedProviderCall`) and never produces a candidate. Slices 2+ (ordinary/non-VM/ACP calls, progress side channel, clean-restart consent, default-on rollout) and live provider qualification are not included in this increment.
 
 ## Failed VM debugging evidence
 

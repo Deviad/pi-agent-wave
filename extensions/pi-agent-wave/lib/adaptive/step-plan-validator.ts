@@ -3,7 +3,7 @@ import { Type, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import { canonical } from '../runtime-results.ts';
 import { guestPathSupported } from '../runtime-staging.ts';
-import { adaptiveAfterStartupMs, type AdaptiveBuild } from './build-policy-resolver.ts';
+import { capacityMs, type AdaptiveBuild } from './build-policy-resolver.ts';
 
 const strict = { additionalProperties: false };
 const id = Type.String({ pattern: '^[a-z0-9][a-z0-9-]{0,63}$' });
@@ -84,8 +84,9 @@ export function implementationEnvelope(accepted: ReturnType<typeof validatePlan>
 	const routes = Object.hasOwn(policy.taskRoutes, slice.id) ? policy.taskRoutes[slice.id]! : policy.routes;
 	requirePlan(slice.task === assignment && policy.digest === policyDigest && Object.hasOwn(routes, model));
 	const limits = routes[model]!;
-	requirePlan(slice.steps.length * limits.stepWallMs + policy.reserveMs <= adaptiveAfterStartupMs);
+	requirePlan(slice.steps.length * limits.stepWallMs + policy.reserveMs <= capacityMs(limits.stepWallMs));
 	return { digest, policyDigest, owned: slice.ownedPaths, checks: manifest.checks, required: manifest.required,
+		...(policy.callPolicy === undefined ? {} : { callPolicy: policy.callPolicy, callPolicyDigest: policy.callPolicyDigest }),
 		plan: { ...limits, reserveMs: policy.reserveMs, steps: slice.steps } };
 }
 
@@ -100,7 +101,7 @@ export function validatePlan(slice: unknown, manifest: unknown, policy: Adaptive
 	const plan = { slice: validateTree(slice, limits, manifest), manifest, policyDigest: policy.digest };
 	const routes = Object.hasOwn(policy.taskRoutes, slice.id) ? policy.taskRoutes[slice.id]! : policy.routes;
 	for (const route of Object.values(routes)) {
-		requirePlan(plan.slice.steps.length * route.stepWallMs + policy.reserveMs <= adaptiveAfterStartupMs);
+		requirePlan(plan.slice.steps.length * route.stepWallMs + policy.reserveMs <= capacityMs(route.stepWallMs));
 	}
 	return { ...plan, digest: createHash('sha256').update(canonical(plan)).digest('hex') };
 }
