@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Database } from '../sqlite.ts';
+import { fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { BUILD_GRAPH } from '../graph-core.ts';
 import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
@@ -68,7 +69,7 @@ function gate(store: GraphStore, runId: string, tree: string, git: Git, node: 'r
 	const op = store.next(runId).operations.find(o => o.node === node)!;
 	const { attemptKey, identity } = beginOp(store, runId, op);
 	store.recordExaminedRevision(attemptKey, git(tree, 'rev-parse', 'HEAD'));
-	settleAnswer(store, attemptKey, identity, `fixture\nVERDICT: ${verdict}`);
+	settleAnswer(store, attemptKey, identity, fixtureAnswer(store, attemptKey, `fixture\nVERDICT: ${verdict}`));
 	store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'gate', verdict });
 }
 

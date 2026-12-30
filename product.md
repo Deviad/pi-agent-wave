@@ -1,5 +1,9 @@
 # pi-agent-wave — Product Description
 
+## Adversarial review by default
+
+Every new build review, independent review and repair review challenges the solution against the original goal as well as its implementation. Reviewers use only authorized evidence. A complete, substantiated review may pass with minor notes; missing required evidence or any High or Medium finding requires FAIL. Invalid reports earn no verdict. The supervisor still decides, and testing and audit remain separate. Existing runs retain their legacy contract.
+
 ## Implementation-ready specifications
 
 [Work order](tasks/prd-implementation-specifications.md): review the complete source and design together, but give each coding step only its own objective and applicable constraints. Specifications are enabled by default for supported new repository coding builds (automatic v2 projection on catalog-backed criteria, ordinary projection and branch builds, and explicit adaptive v1 builds). Operators opt out per run with `implementationSpec: false` at `init`, or require support with `implementationSpec: true`. Unmarked historical runs and non-repository/noncoding flows (research, operations, home mode, independent review) keep their existing protocol unchanged. One bounded correction per planning decision is shared between format and recipe errors and recorded durably under the run's evidence. On a marked review/test failure, repair binds to the retained report, selects affected units conservatively (never failing a gate decision on report phrasing), and directs the repair step to read the full report via `read_files`. No latency benefit is assumed; live latency experiments require separate approval.

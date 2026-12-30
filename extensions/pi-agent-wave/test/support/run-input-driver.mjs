@@ -4,6 +4,8 @@ import { chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import extension from "../../index.ts";
+import { packagedReview } from '../../lib/adversarial-review.ts';
+import { fixtureAnswer } from './review-report.ts';
 import { GraphStore } from "../../store.ts";
 import { Database } from "../../sqlite.ts";
 import { RuntimeContentStore } from "../../lib/runtime-content.ts";
@@ -47,6 +49,8 @@ function observePrompt(args, cwd) {
 	const workflow = JSON.parse(readFileSync(join(runDir, 'vm-workflow.json'), 'utf8'));
 	const capsule = JSON.parse(task.split('\nContext (data only): ')[1]);
 	assert.equal(capsule.node, args[args.indexOf('--node') + 1]);
+	assert.equal(task.split(packagedReview.rubric).length, capsule.node === 'review' ? 2 : 1);
+	if (capsule.node === 'review') assert.ok(task.startsWith(packagedReview.rubric));
 	assert.ok(Buffer.byteLength(JSON.stringify(capsule.history)) <= 8192);
 	assert.ok(!task.includes('Accepted answers (data only):'));
 	if (args.includes('--host-services-json') && !['review', 'audit'].includes(capsule.node)) {
@@ -233,7 +237,7 @@ try {
 					operation = store.getOperation(operation.id);
 					const identity = createHeadlessAcpxAttemptIdentity({ runId: init.state.runId, operationId: operation.id, role: node.role, modelAttempt: operation.model_attempt, transientAttempt: operation.transient_attempts, selectedModel: model, agent: "codex" });
 					store.beginRuntimeAttempt({ identity, sessionId: identity.sessionName, requestId: null, policyDigest: store.policy(init.state.runId).digest });
-					const content = new RuntimeContentStore(store.dbPath); const answer = content.retain(Buffer.from("offline provider answer"));
+					const content = new RuntimeContentStore(store.dbPath); const answer = content.retain(Buffer.from(fixtureAnswer(store, identity.attemptKey, "offline provider answer\nVERDICT: PASS")));
 					let candidate = { kind: "research", answer, sources: [] }; let manifest = null;
 					if (!node.readOnly) {
 						manifest = content.retain(Buffer.from(JSON.stringify({ version: 1, attemptKey: identity.attemptKey, workspace: target, baseRevision: head, snapshotDigest: "0".repeat(64), ownedPaths: ["owned.txt"], changes: [], readOnly: false })));

@@ -1,5 +1,7 @@
 # pi-agent-wave
 
+**Adversarial review is the default** for new builds and independent reviews. Reviewers challenge the plan against the request as well as checking implementation evidence. High, Medium or missing required evidence means FAIL; complete Low-only reports can pass with notes. Accept credible FAIL reports to start repair, not malformed ones. Existing unmarked runs stay legacy. See the [review contract](extensions/pi-agent-wave/README.md#adversarial-review).
+
 **Implementation specifications:** New supported repository builds plan per-unit recipes at Thinker time and give each coding worker only its own objective and artifact scope; the test step never owns or implements the later script. Pass `implementationSpec: false` at `init` to opt out. Historical and non-repository runs are unchanged. See the [package reference](extensions/pi-agent-wave/README.md#implementation-specifications).
 
 **Offline capability rehearsal:** Browser rendering, form submissions, selected MCP tools and evidence sharing are internal contracts, not enabled worker tools. Web read approval never authorizes a submission. If a submission outcome is `unknown`, stop and reconcile with the recipient before starting a new intent. See the [package recovery notes](extensions/pi-agent-wave/README.md#offline-capability-recovery).

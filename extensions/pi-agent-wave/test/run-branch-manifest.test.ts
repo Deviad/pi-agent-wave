@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { BUILD_GRAPH } from '../graph-core.ts';
 import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
@@ -41,7 +42,7 @@ function begin(store: GraphStore, runId: string, node: string) {
 
 function settleResearch(store: GraphStore, runId: string, node: string, verdict?: string) {
 	const { attemptKey, identity } = begin(store, runId, node);
-	const answer = store.retainRuntimeContent(Buffer.from(verdict ? `fixture\nVERDICT: ${verdict}` : 'fixture'));
+	const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attemptKey, verdict ? `fixture\nVERDICT: ${verdict}` : 'fixture')));
 	store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'exited', exitCode: 0 }, observation: { sessionId: identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
 	return attemptKey;
 }

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { renderStatus } from '../commands.ts';
 import { freezeBuildTree, openBuildTree } from '../lib/build-worktree.ts';
@@ -62,8 +63,8 @@ for (const conflict of [false, true]) test(`detached build: terminal audit publi
 				store.applyRuntimeIntegration(attemptKey, staged.manifest, 'apply');
 				assert.equal(readFileSync(join(tree, 'code'), 'utf8'), 'approved');
 			} else {
-				const answer = store.retainRuntimeContent(Buffer.from(`fixture\nVERDICT: ${verdict}`));
-				store.settleRuntimeAttempt({ attemptKey, outcome, candidate: { kind: 'research', answer, sources: [] } });
+				const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attemptKey, `fixture\nVERDICT: ${verdict}`)));
+				store.settleRuntimeAttempt({ attemptKey, outcome, observation: { sessionId: identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
 			}
 			assert.equal(readFileSync(file, 'utf8'), 'original'); assert.throws(() => store.publishBuild(runId), /audit/);
 			if (name === 'audit') {
@@ -138,8 +139,8 @@ test('detached build: publication dedups a second write of the same path to the 
 				assert.equal(readFileSync(join(tree, 'code'), 'utf8'), image);
 			} else if (op.node === 'review') {
 				verdict = implementCount === 1 ? 'FAIL' : 'PASS';
-				const answer = store.retainRuntimeContent(Buffer.from(`fixture\nVERDICT: ${verdict}`));
-				store.settleRuntimeAttempt({ attemptKey, outcome, candidate: { kind: 'research', answer, sources: [] } });
+				const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attemptKey, `fixture\nVERDICT: ${verdict}`)));
+				store.settleRuntimeAttempt({ attemptKey, outcome, observation: { sessionId: identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
 			} else if (op.node === 'test') {
 				verdict = 'GREEN';
 				const answer = store.retainRuntimeContent(Buffer.from('fixture\nVERDICT: GREEN'));

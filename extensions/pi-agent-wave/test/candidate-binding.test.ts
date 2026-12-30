@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Value } from 'typebox/value';
 import type { TSchema } from 'typebox';
+import { fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { BUILD_GRAPH } from '../graph-core.ts';
 import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
@@ -87,7 +88,7 @@ async function fixture(t: TestContext, workspaceModel: 'projection' | 'branch' =
 			const staged = stageVmDelta(input, { ...input, edits: { code: 'approved', new: 'added' } }, new RuntimeContentStore(dbPath));
 			store.settleRuntimeAttempt({ attemptKey, outcome, observation: { ...observation, manifest: staged.manifest }, candidate: { kind: 'coding', answer: null, artifacts: [staged.manifest, ...staged.files], baseRevision } });
 		} else {
-			const answer = store.retainRuntimeContent(Buffer.from(verdict ? `fixture\nVERDICT: ${verdict}` : 'fixture'));
+			const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attemptKey, verdict ? `fixture\nVERDICT: ${verdict}` : 'fixture')));
 			store.settleRuntimeAttempt({ attemptKey, outcome, observation, candidate: { kind: 'research', answer, sources: [] } });
 		}
 		const candidateId = store.runtimeAttempt(attemptKey).candidateId;

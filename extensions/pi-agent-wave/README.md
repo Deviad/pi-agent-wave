@@ -2,6 +2,16 @@
 
 Run `/wave-web rehearse` in the interactive Pi terminal to check gateway denial and delivery with a fixed in-memory fixture. It accepts no address, changes no preferences and performs no DNS lookup or HTTP request. A pass does not establish live connectivity or grant permission.
 
+## Adversarial review
+
+Build preview returns `reviewPolicy`. New runs freeze its version, digest, schema and exact rubric for every review attempt. No host prompt, extra grant or brief is needed. Independent review remains limited to selected evidence. Unmarked runs remain legacy. A policy integrity error requires restoring the original evidence or starting a fresh run, not substituting today's rubric.
+
+For `wave-review/1`, submit one JSON array line in `submit_review.findings`, then a newline and the supplied `REVISION: …` line. The array contains the supplied binding, scope, goal, criteria, claims, A–H coverage, High, Medium, Low, risks, completeness and recommendation in that order. Use the row formats in the frozen instructions. Wave appends the single verdict line. Limit: 32768 UTF-8 bytes including both trailers, subject to tighter transport limits. Disclose missing evidence rather than clipping the report.
+
+Example: a design-only review can verify a static constraint from a cited spec and disclose unexecuted tests as optional risks. A required restart claim without execution evidence instead needs a required gap, incomplete report and REVISE/FAIL. High takes precedence (REJECT/FAIL); Medium also blocks. Complete Low-only reports use ACCEPT WITH NOTES/PASS; clean reports use ACCEPT/PASS with evidence.
+
+Inspect the status and decision brief, then check the reasoning yourself. Accept a credible FAIL with its matching verdict for repair; independent FAIL closes only that revision. Reject malformed or inconsistent candidates without a verdict and use normal recovery. Never override findings or reuse a stale report. Review does not replace test or audit.
+
 ## Implementation specifications
 
 New supported repository coding builds plan per-unit recipes in the existing `thinker_plan` turn and give each coding worker only its own objective, artifact scope, exclusions and applicable constraints. A timer test can invoke a future script without owning it: the test assignment lists only its test file, and the script assignment uses its own proof. The source remains available for plan review and operator inspection.

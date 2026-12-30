@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fixtureAnswer } from './support/review-report.ts';
 import { CURRENT_SCHEMA_VERSION, GraphStore, roleForNode } from "../store.ts";
 import { createHeadlessAcpxAttemptIdentity } from "../lib/acpx-types.ts";
 import { selectAcpAgent } from "../lib/acpx-select.ts";
@@ -38,7 +39,7 @@ function start(store: GraphStore, runId: string, operationId: string, agentId?: 
 function complete(store: GraphStore, runId: string, operationId: string, verdict?: string, payload?: Record<string, unknown>): void {
 	const attempt = store.runtimeAttemptByOperation(operationId);
 	if (!attempt) throw new Error(`operation ${operationId} has no runtime attempt`);
-	const answer = store.retainRuntimeContent(Buffer.from(`answer for ${operationId}${verdict ? `\n\nVERDICT: ${verdict}` : ""}\n`));
+	const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attempt.attemptKey, `answer for ${operationId}${verdict ? `\n\nVERDICT: ${verdict}` : ""}\n`)));
 	store.settleRuntimeAttempt({ attemptKey: attempt.attemptKey, outcome: { kind: "exited", exitCode: 0 }, candidate: { kind: "research", answer, sources: [] }, observation: { sessionId: attempt.attemptKey, requestId: "1", sessionOrigin: "created", captureStatus: "complete", manifest: null } });
 	store.decideRuntimeCandidate({ attemptKey: attempt.attemptKey, decision: "accepted", reason: `test acceptance of ${operationId}`, verdict, payload });
 	void runId;
@@ -283,12 +284,14 @@ describe("SQLite state store", () => {
 		complete(store, state.runId, operation.id, "PASS");
 		operation = store.next(state.runId).operations[0];
 		start(store, state.runId, operation.id);
-		complete(store, state.runId, operation.id, "FAIL", { feedback: "Fix review finding" });
+		const reviewed = operation.id;
+		complete(store, state.runId, reviewed, "FAIL", { feedback: "Fix review finding" });
 		expect(store.getState(state.runId).currentNode).toBe("implement");
 		expect(store.getState(state.runId).fixIteration).toBe(1);
 
 		operation = store.next(state.runId).operations[0];
-		expect(operation.task).toContain("Fix review finding");
+		expect(operation.task).toContain(`answer for ${reviewed}`);
+		assert.ok(!operation.task.includes('Fix review finding'));
 		start(store, state.runId, operation.id);
 		complete(store, state.runId, operation.id, "PASS");
 		operation = store.next(state.runId).operations[0];

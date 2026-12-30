@@ -25,6 +25,7 @@ import { preflightRepair, repairAssignment, selectRepairProofs } from './lib/ada
 import { freezeSkills } from './lib/workflow-skills.ts';
 import { claimSources } from './lib/collection-grant.ts';
 import { eligible, readWorkflow } from './lib/workflow-eligibility.ts';
+import { frozenReview, packagedReview, reviewContext, reviewIdentity, validateReview, type ReviewPolicy } from './lib/adversarial-review.ts';
 import { decideTransition, graphDefinition, verdictChoices, verdictGuidance } from "./graph-core.ts";
 import { automaticTransportFailure, classifyFailure, retryDelayMs, selectModelFallback, startupFailureSignature, type ModelFallbackDecision } from "./retry.ts";
 import { parseAcpAgent, parseAcpxState, type AcpAgent, type AcpxState } from "./lib/acpx-types.ts";
@@ -1536,6 +1537,48 @@ export class GraphStore {
 		return definition.review;
 	}
 
+	reviewPolicy(runId: string) {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>('SELECT definition_json,sha256 FROM graphs WHERE run_id=?').get(runId);
+		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) throw new Error('[review_policy] restore original graph definition');
+		const graph: { reviewPolicy?: ReviewPolicy } = JSON.parse(row.definition_json);
+		const event = this.db.query<{payload_json:string}, [string]>("SELECT payload_json FROM events WHERE run_id=? AND type='run_initialized' ORDER BY id LIMIT 1").get(runId);
+		return frozenReview(graph.reviewPolicy, event && JSON.parse(event.payload_json).reviewPolicy);
+	}
+
+	reviewerContext(runId: string, operationId: string, attemptKey: string) {
+		const policy = this.reviewPolicy(runId);
+		if (!policy) return undefined;
+		const revision = this.review(runId)?.revision ?? this.gateStatus(runId)?.tip ?? runtimeDigest({
+			baseline: this.buildTree(runId)?.revision ?? null,
+			implementations: this.db.query<{candidate_id:string}, [string]>(`SELECT a.candidate_id FROM runtime_attempts a
+				JOIN operations o ON o.id=a.operation_id JOIN runtime_decisions d ON d.attempt_key=a.attempt_key
+				WHERE a.run_id=? AND o.node='implement' AND d.decision='accepted' ORDER BY a.rowid`).all(runId),
+		});
+		return reviewContext(policy, runId, operationId, attemptKey, revision);
+	}
+
+	private checkedReview(attempt: RuntimeAttempt) {
+		const context = this.reviewerContext(attempt.runId, attempt.operationId, attempt.attemptKey);
+		if (!context) return undefined;
+		this.checkReview(attempt.runId);
+		const row = this.db.query<{examined_revision:string|null},[string]>('SELECT examined_revision FROM runtime_attempts WHERE attempt_key=?').get(attempt.attemptKey);
+		if (this.workspaceModel(attempt.runId) === 'branch' && row?.examined_revision !== context.revision) throw new Error('[review_report] stale branch revision');
+		if (attempt.candidate?.kind !== 'research' || !attempt.candidate.answer || attempt.observation?.captureStatus !== 'complete') throw new Error('[review_report] incomplete capture');
+		return validateReview(new RuntimeContentStore(this.dbPath).read(attempt.candidate.answer, 32768), context);
+	}
+
+	reviewSummary(runId: string, attempt?: RuntimeAttempt) {
+		const policy = this.reviewPolicy(runId);
+		if (!policy) return { contract: 'legacy' };
+		const identity = { version: policy.version, schema: policy.schema, digest: policy.digest };
+		const latest = attempt ?? this.db.query<{attempt_key:string},[string]>(`SELECT a.attempt_key FROM runtime_attempts a JOIN operations o ON o.id=a.operation_id
+			WHERE a.run_id=? AND o.node='review' ORDER BY a.rowid DESC LIMIT 1`).get(runId);
+		const current = latest && ('attempt_key' in latest ? this.runtimeAttempt(latest.attempt_key) : latest);
+		if (!current?.candidate) return identity;
+		try { return { ...identity, ...this.checkedReview(current) }; }
+		catch (error) { return { ...identity, invalid: error instanceof Error && error.message.startsWith('[review_report]') ? error.message : 'Review evidence unavailable or stale; check revision, size and capture.' }; }
+	}
+
 	reviewStatus(runId: string) {
 		const review = this.review(runId);
 		if (!review) return undefined;
@@ -1567,7 +1610,7 @@ export class GraphStore {
 		const implementationSpec = (sealed?.implementationSpecVersion === 1 || obligations) ? 'automatic' : adaptiveBuild ?
 			(adaptiveBuild.version === 1 && options.implementationSpec !== false && (options.v1Manifests || this.v1Manifests) && options.workspaceModel !== 'branch' ? 'v1' : undefined) :
 			(options.implementationSpec !== false && !options.reviewPaths && !adaptiveBuild ? 'ordinary' : undefined);
-		return {status:'ready',display,mode,implementationSpec,preparationId:sealed?.id,
+		return {status:'ready',reviewPolicy:reviewIdentity,display,mode,implementationSpec,preparationId:sealed?.id,
 			obligations:sealed?.criteria.map(({id,storyId,start,end,kind}) => ({id,storyId,start,end,kind}))};
 	}
 
@@ -1692,7 +1735,7 @@ export class GraphStore {
 			} else if (this.prepareSpecifications) {
 				marker = {ordinarySpecVersion:1};
 			}
-			const frozen = { ...definition, ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			const frozen = { ...definition, ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
@@ -1708,7 +1751,7 @@ export class GraphStore {
 				"active",
 				now,
 			);
-			this.event({ runId, type: "run_initialized", toNode: definition.initialNode, replyTo: definition.initialNode, payload: { story, graph, task, policy: { digest, input: policy.input }, ...(root ? { workspaceRoot: root } : {}) } });
+			this.event({ runId, type: "run_initialized", toNode: definition.initialNode, replyTo: definition.initialNode, payload: { story, graph, task, ...(graph === 'build' ? { reviewPolicy: reviewIdentity } : {}), policy: { digest, input: policy.input }, ...(root ? { workspaceRoot: root } : {}) } });
 			if (commands) {
 				for (const item of commands) this.insertOperation(runId, definition.initialNode, item.name, 1, 0, item.id, item.ownedPaths, item.checkpoint ? { ...item.command, checkpoint: item.checkpoint } : item.command);
 			} else {
@@ -3047,6 +3090,10 @@ export class GraphStore {
 				const lines = new RuntimeContentStore(this.dbPath).read(answer, 16 * 1024 * 1024).toString().trim().split(/\r?\n/).map(line => line.trim());
 				if (lines.filter(line => line.startsWith("REVISION:")).length !== 1 || !lines.includes(`REVISION: ${review.revision}`) || lines.filter(line => line.startsWith("VERDICT:")).length !== 1 || lines.at(-1) !== `VERDICT: ${verdict}`) throw new Error("missing or conflicting revision or verdict evidence");
 			}
+			const reviewing = this.getOperation(attempt.operationId).node === 'review';
+			if (reviewing) this.reviewPolicy(attempt.runId);
+			const report = reviewing && decision === 'accepted' ? this.checkedReview(attempt) : undefined;
+			if (report && attempt.decision && report.verdict !== verdict) throw new Error('conflicting runtime decision');
 			const result = () => ({ attempt: this.runtimeAttempt(input.attemptKey), state: this.getState(attempt.runId), operation: this.getOperation(attempt.operationId) });
 			let payload = input.payload;
 			if (decision === 'accepted' && this.getOperation(attempt.operationId).node === 'thinker_plan') {
@@ -3072,6 +3119,7 @@ export class GraphStore {
 			if (operation.node !== state.currentNode || operation.round !== state.round || operation.fix_iteration !== state.fixIteration) throw new Error("operation is stale for current graph state");
 			if (operation.status !== "running") throw new Error(`cannot decide operation from ${operation.status}`);
 			this.assertDecisionVerdict(run.id, operation, decision, verdict, attempt.candidateId);
+			if (report && report.verdict !== verdict) throw new Error('[review_report] caller verdict conflicts with retained report');
 			const requiredCheckpoint = operation.node === 'source_search' && decision === 'accepted' && verdict === 'DONE'
 				? commandPaths(operation).declared : null;
 			const observed = attempt.candidate.kind === 'operational' ? attempt.candidate.checkpoint : null;
@@ -3097,7 +3145,7 @@ export class GraphStore {
 					integrationId = status.id;
 				}
 			}
-			if (decision === 'accepted' && (verdict === 'FAIL' || verdict === 'NOT_OK') && frozenDecision(this.db,run.id)?.sealed) {
+			if (decision === 'accepted' && (verdict === 'FAIL' || verdict === 'NOT_OK') && ((report && !review) || frozenDecision(this.db,run.id)?.sealed)) {
 				const answer = attempt.candidate.answer;
 				if (!answer) throw new Error('[adaptive_plan] repair needs retained findings');
 				const feedback = new RuntimeContentStore(this.dbPath).read(answer,128 * 1024).toString('utf8');
@@ -3174,6 +3222,7 @@ export class GraphStore {
 			if (attempt.decision.decision !== "accepted") throw new Error("runtime decision correction refused: only an accepted decision can be corrected");
 			if (attempt.decision.verdict !== null) throw new Error("runtime decision correction refused: the decision already carries a verdict");
 			if (attempt.candidateId !== input.candidateId) throw new Error(`runtime decision correction refused: candidate ${input.candidateId} does not match the decided candidate ${attempt.candidateId ?? "none"}`);
+			if (operation.node === 'review' && this.reviewPolicy(run.id) && this.checkedReview(attempt)?.verdict !== verdict) throw new Error('[review_report] manual correction cannot override a bound review decision');
 			const guidance = verdictGuidance(operation.node, run.id, operation.id);
 			if (!guidance) throw new Error(`runtime decision correction refused: ${operation.node} takes no verdict`);
 			if (!guidance.choices.some((choice) => choice.verdict === verdict)) throw new Error(`runtime decision correction refused: ${operation.node} takes ${guidance.choices.map((choice) => choice.verdict).join("|")}, not ${verdict}`);

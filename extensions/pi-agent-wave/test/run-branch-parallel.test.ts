@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { BUILD_GRAPH } from '../graph-core.ts';
 import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
@@ -134,7 +135,7 @@ test('a verdict goes stale when the tip advances past its examined revision; pub
 		store.recordExaminedRevision(review.attemptKey, tip1);
 		assert.throws(() => store.recordExaminedRevision(review.attemptKey, 'f'.repeat(40)), /already recorded/);
 		assert.throws(() => store.recordExaminedRevision(review.attemptKey, 'not-a-hash'), /full commit hash/);
-		const answer = store.retainRuntimeContent(Buffer.from('fixture\nVERDICT: PASS'));
+		const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, review.attemptKey, 'fixture\nVERDICT: PASS')));
 		store.settleRuntimeAttempt({ attemptKey: review.attemptKey, outcome: { kind: 'exited', exitCode: 0 }, observation: { sessionId: review.identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
 		assert.throws(() => store.recordExaminedRevision(review.attemptKey, tip1), /already settled/);
 		store.decideRuntimeCandidate({ attemptKey: review.attemptKey, decision: 'accepted', reason: 'gate', verdict: 'PASS' });

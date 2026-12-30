@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { exampleReport, fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { BUILD_GRAPH } from '../graph-core.ts';
 import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
@@ -29,6 +30,39 @@ function fixture() {
 	let clock = new Date('2026-01-01T00:00:00.000Z');
 	return { dir, repo, dbPath, git, now: () => clock, advance: (days: number) => { clock = new Date(clock.getTime() + days * 86_400_000); } };
 }
+
+test('independent review cannot accept a bare revision and PASS', () => {
+	const { dir, repo, dbPath } = fixture();
+	const store = new GraphStore({ dbPath });
+	try {
+		writeFileSync(join(repo, 'code'), 'changed');
+		const { runId } = store.initRun('review', 'build', 'inspect code', POLICY, undefined, { dispatchWorkspaceRoot: repo, reviewPaths: ['code'], evidenceOnly: true });
+		const { attemptKey, identity } = beginOp(store, runId, store.next(runId).operations[0]!);
+		const answer = store.retainRuntimeContent(Buffer.from(`REVISION: ${store.review(runId)!.revision}\nVERDICT: PASS`));
+		store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'exited', exitCode: 0 }, observation: { sessionId: identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
+		assert.throws(() => store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'gate', verdict: 'PASS' }), /review_report/);
+	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const design of [true, false]) test(`independent evidence-only ${design ? 'design' : 'incomplete implementation'} closes its revision`, () => {
+	const { dir, repo, dbPath } = fixture();
+	const store = new GraphStore({ dbPath });
+	try {
+		writeFileSync(join(repo, 'code'), design ? 'Design: preserve empty input' : 'return input');
+		const { runId } = store.initRun('review', 'build', 'Preserve empty input', POLICY, undefined, { dispatchWorkspaceRoot: repo, reviewPaths: ['code'], evidenceOnly: true });
+		const op = store.next(runId).operations[0]!;
+		const { attemptKey, identity } = beginOp(store, runId, op);
+		const context = store.reviewerContext(runId, op.id, attemptKey)!;
+		const report = exampleReport(context, design ? 'clean' : 'gap');
+		const verdict = design ? 'PASS' : 'FAIL';
+		const answer = store.retainRuntimeContent(Buffer.from(`${JSON.stringify(report)}\nREVISION: ${context.revision}\nVERDICT: ${verdict}`));
+		store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'exited', exitCode: 0 }, observation: { sessionId: identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
+		const result = store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'checked selected evidence', verdict });
+		assert.equal(result.state.status, 'terminal');
+		assert.equal(store.reviewStatus(runId)?.verdict, verdict);
+		assert.equal(store.operations(runId).length, 1);
+	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
 
 type Op = ReturnType<GraphStore['next']>['operations'][number];
 
@@ -71,7 +105,7 @@ function gate(store: GraphStore, runId: string, tree: string, node: 'review' | '
 	const { attemptKey, identity } = beginOp(store, runId, op);
 	// The worker records what it examined while running; settlement then freezes it.
 	store.recordExaminedRevision(attemptKey, execFileSync('git', ['-C', tree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim());
-	const answer = store.retainRuntimeContent(Buffer.from(`fixture\nVERDICT: ${verdict}`));
+	const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attemptKey, `fixture\nVERDICT: ${verdict}`)));
 	store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'exited', exitCode: 0 }, observation: { sessionId: identity.sessionName, requestId: '1', sessionOrigin: 'created', captureStatus: 'complete' }, candidate: { kind: 'research', answer, sources: [] } });
 	store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'gate', verdict });
 	return attemptKey;

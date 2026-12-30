@@ -155,6 +155,7 @@ export function renderStatus(store: GraphStore, runId: string, options: { taskOf
 		const retry = ['applied', 'no-changes'].includes(publication.state) ? '' : ` | retry op=integrate runId=${runId} operationId=${publication.operationId}${candidateArgument(store.runtimeAttemptByOperation(publication.operationId)?.candidateId ?? null)}`;
 		lines.splice(1, 0, `checkout publication=${publication.state}${retry}`);
 	}
+	if (state.graph === 'build') lines.splice(1, 0, `review policy and evidence: ${JSON.stringify(store.reviewSummary(runId))}`);
 	const review = store.reviewStatus(runId);
 	if (review) lines.splice(1, 0, `independent review ${review.revision} | ${review.current ? "current" : "historical, not approval"} | verdict=${review.verdict ?? "pending"}${review.blocker ? ` | ${review.blocker}` : ""}`);
 	if (!operations.length) {

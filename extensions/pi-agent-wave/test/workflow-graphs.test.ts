@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fixtureAnswer } from './support/review-report.ts';
 import { GraphStore } from '../store.ts';
 import { materializeRuntimeEvidence } from '../index.ts';
 import { parseRuntimeObservation } from '../lib/runtime-results.ts';
@@ -115,7 +116,7 @@ for (const scenario of ['repair', 'missing prerequisite', 'ambiguous launch', 'p
 				continue;
 			}
 			store.recordExaminedRevision(attemptKey, baseRevision);
-			store.settleRuntimeAttempt({ attemptKey, outcome, observation, candidate: { kind: 'research', answer: store.retainRuntimeContent(Buffer.from(answer)), sources: [] } });
+			store.settleRuntimeAttempt({ attemptKey, outcome, observation, candidate: { kind: 'research', answer: store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attemptKey, answer))), sources: [] } });
 			const verdict = answer.match(/\nVERDICT: (\w+)$/)?.[1];
 			const payload = op.node === 'thinker_plan' ? JSON.parse(answer) : verdict === 'FAIL' ? { feedback: answer } : undefined;
 			store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: answer, payload, verdict });

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { BUILD_GRAPH } from '../../graph-core.ts';
+import { fixtureAnswer } from './review-report.ts';
 import { GraphStore } from '../../store.ts';
 import type { ResolvedPolicy } from '../../types.ts';
 import { admit } from '../../lib/workflow-window.ts';
@@ -64,7 +65,8 @@ export async function runGraphJourney(fixture: Fixture, mode: 'auto' | 'off', si
 	git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
 	const pinnedHead = git('rev-parse', 'HEAD');
 	let offset = 0;
-	const store = new GraphStore({ dbPath: join(root, 'graph.db'), now: () => new Date(Date.now() + offset) });
+	if (simulate) process.env.PI_WAVE_VM_IMAGES = join(root, 'images');
+	const store = new GraphStore({ dbPath: join(root, 'graph.db'), random: () => 0, now: () => new Date(Date.now() + offset) });
 	const journal = new RuntimeIntegration(store.dbPath);
 	const lines = simulate ? undefined : createInterface({ input: process.stdin });
 	const replies = lines?.[Symbol.asyncIterator]();
@@ -104,13 +106,30 @@ export async function runGraphJourney(fixture: Fixture, mode: 'auto' | 'off', si
 		}
 		function report(node: string, text: string) {
 			const attempt = begin(next(node));
-			const answer = store.retainRuntimeContent(Buffer.from(text));
+			const answer = store.retainRuntimeContent(Buffer.from(fixtureAnswer(store, attempt.attemptKey, text)));
 			store.settleRuntimeAttempt({ ...attempt, candidate: { kind: 'research', answer, sources: [] } });
 			return attempt.attemptKey;
 		}
 		const large = automatic && fixture.target === 'settings.json';
-		const findings = (large ? 'Context. '.repeat(4000) : '') + fixture.findings;
-		function gate(node: string, verdict: string) {
+		const findings = (large ? 'Context. '.repeat(3000) : '') + fixture.findings;
+		async function gate(node: string, verdict: string) {
+			if (simulate && node === 'review') {
+				const { inspectReview } = await import('./review-dispatch-probe.mjs');
+				const inspect = async () => {
+					const op = next(node);
+					const { attemptKey } = createHeadlessAcpxAttemptIdentity({ runId, operationId: op.id, role: 'reviewer', modelAttempt: op.model_attempt,
+						transientAttempt: op.transient_attempts, selectedModel: model, agent: 'codex' });
+					await inspectReview(store, repo, runId, op, attemptKey);
+				};
+				await inspect();
+				if (verdict === 'FAIL') {
+					const op = next(node);
+					const { attemptKey } = begin(op);
+					store.settleRuntimeAttempt({ attemptKey, outcome: { kind: 'interrupted', reason: 'connection reset by provider' } });
+					store.retryRuntimeAttempt({ runId, operationId: op.id });
+					await inspect();
+				}
+			}
 			const attemptKey = report(node, `${verdict === 'FAIL' ? findings : 'fixture'}\nVERDICT: ${verdict}`);
 			store.decideRuntimeCandidate({ attemptKey, decision: 'accepted', reason: 'scripted gate', verdict });
 			gates.push(`${node} ${verdict}`);
@@ -133,7 +152,7 @@ export async function runGraphJourney(fixture: Fixture, mode: 'auto' | 'off', si
 			if (plan && repair) {
 				assert.ok(op.task.length <= 8192, 'oversized findings must be paged');
 				assert.match(op.task, /read_files.*@wave\/report-repair/);
-				assert.equal(plan.findings, `${findings}\nVERDICT: FAIL`);
+				assert.equal(JSON.parse(plan.findings!.split('\n')[0]!)[7][0][4], findings);
 				assert.equal(op.task, repairAssignment(plan.plan.slice, plan.findings));
 			}
 			const envelope = plan ? automaticEnvelope({ identity: runtimeDigest([plan.digest, plan.sealed]),
@@ -202,16 +221,16 @@ export async function runGraphJourney(fixture: Fixture, mode: 'auto' | 'off', si
 				const review = report('review', second);
 				store.decideRuntimeCandidate({ attemptKey: review, decision: 'accepted', verdict: 'FAIL', reason: 'second repair' });
 				const later = next('implement');
-				assert.equal(store.automaticOperation(later)?.findings, second);
+				assert.equal(JSON.parse(store.automaticOperation(later)!.findings!.split('\n')[0]!)[7][0][4], second.split('\n')[0]);
 				assert.equal(store.automaticOperation(op)?.findings, plan.findings);
 				assert.deepEqual(store.automaticView(runId, op.id)?.steps, envelope!.plan.steps.map(step => step.id));
 				send({ repairs: later.fix_iteration });
 				return;
 			}
-			gate('review', repair ? 'PASS' : 'FAIL');
+			await gate('review', repair ? 'PASS' : 'FAIL');
 		}
-		gate('test', 'GREEN');
-		gate('audit', 'PASS');
+		await gate('test', 'GREEN');
+		await gate('audit', 'PASS');
 		const graphOutcome = store.getState(runId).status;
 		assert.equal(graphOutcome, 'terminal');
 		assert.ok(!existsSync(join(repo, fixture.target)));
