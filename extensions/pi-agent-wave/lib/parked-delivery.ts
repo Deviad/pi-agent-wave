@@ -78,9 +78,9 @@ export function deliverParked(store: GraphStore, target: CollectionNotificationT
 		if (store.markParkedCaptureNotice(key)) owner.notify(`${heading()}: capture failed; manual op=collect available.`);
 		return;
 	}
-	const failure = attempt.outcome.kind === 'failed' ? presentFailure(store.dbPath, attempt, attempt.outcome.error) : undefined;
+	const failure = attempt.outcome.kind === 'failed' ? presentFailure(store.dbPath, attempt, attempt.outcome.error, store.automaticView(runId, operationId)) : undefined;
 	if (store.ensureParkedAdvice(key, owner.session)) {
-		owner.notify(`${failure?.compact ? failure.compact + '\n' : ''}${heading()}: ${attempt.candidate ? 'saved — awaiting decision' : 'failed'}. No changes applied. Summary pending.`);
+		owner.notify(`${failure?.compact ? failure.compact + '\n' : ''}${failure?.automatic ? failure.automatic + '\n' : ''}${heading()}: ${attempt.candidate ? 'saved — awaiting decision' : 'failed'}. No changes applied. Summary pending.`);
 		owner.refresh();
 	}
 	if (store.parkedAdvice(key)?.state !== 'pending') return;

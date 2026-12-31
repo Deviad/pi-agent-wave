@@ -39,7 +39,7 @@ function count(value: number): number | '?' {
 }
 
 /** Only frozen codes and attempt-matched broker counters belong here, never task or proposal text. */
-export function automaticView(facts: AutomaticFacts | undefined, progress?: VmProgress): string | undefined {
+export function automaticView(facts: AutomaticFacts | undefined, progress?: Pick<VmProgress, 'adaptive'>): string | undefined {
 	if (!facts) return;
 	const mode = ['auto', 'ordinary', 'v1'].includes(facts.mode) ? facts.mode : '?';
 	const recovery = ['off', 'allowed', 'reverify', 'repair'].includes(facts.recovery) ? facts.recovery : '?';

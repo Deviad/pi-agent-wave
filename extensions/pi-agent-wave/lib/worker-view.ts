@@ -23,7 +23,7 @@ export function terminalText(text: string): string {
 	return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
 }
 
-export function viewerPlan(facts: AutomaticFacts | undefined, progress: VmProgress | undefined, width: number): string[] | undefined {
+export function viewerPlan(facts: AutomaticFacts | undefined, progress: Pick<VmProgress, 'adaptive'> | undefined, width: number): string[] | undefined {
 	const line = automaticView(facts, progress);
 	return line ? wrapTextWithAnsi(line, Math.max(1, width)) : undefined;
 }

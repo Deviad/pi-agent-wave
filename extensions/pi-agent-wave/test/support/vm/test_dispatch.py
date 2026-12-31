@@ -546,8 +546,8 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             captured = b''
             try:
                 os.write(master, b'project\nhost\n')
-                # Load-tolerant PTY harness waits; non-zero exit and zero installs are asserted below.
-                deadline = time.monotonic() + 30
+                # Load-tolerant PTY harness waits (39-way parallel VM CPU load can delay cold prompt and graceful SIGINT exit well past 30s); non-zero exit and zero installs are asserted below.
+                deadline = time.monotonic() + 120
                 while b'Confirm these exact changes' not in captured:
                     remaining = deadline - time.monotonic()
                     self.assertGreater(remaining, 0, captured)
@@ -559,7 +559,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                     captured += chunk
                 self.assertIn(b'Confirm these exact changes', captured)
                 os.kill(proc.pid, signal.SIGINT)
-                proc.wait(timeout=30)
+                proc.wait(timeout=120)
             finally:
                 if proc.poll() is None:
                     proc.kill()

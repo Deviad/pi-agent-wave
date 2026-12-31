@@ -49,6 +49,7 @@ scripts/test-isolated.sh test/implementation-spec.test.ts test/implementation-sp
     test/automatic-checks.test.ts test/automatic-display.test.ts test/automatic-mode.test.ts \
     test/automatic-planning.test.ts test/automatic-stories.test.ts test/automatic-replay-grant.test.ts \
     test/automatic-dispatch.test.ts test/automatic-entry.test.ts test/automatic-status.test.ts \
+    test/automatic-failure-notice.test.ts \
     test/dispatch-workspace-preparation.test.ts test/runtime-settle.test.ts \
     test/build-worktree.test.ts test/runtime-integration.test.ts test/auto-collect.test.ts \
     test/vm-image-bootstrap.test.ts

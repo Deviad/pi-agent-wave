@@ -1,5 +1,6 @@
 import type { GraphStore } from '../store.ts';
 import { presentFailure } from './proposal-diagnostic.ts';
+import type { AutomaticFacts } from './adaptive/automatic-view.ts';
 import { correctedSource, failureDiagnostic } from './failure-diagnostic.ts';
 import type { Liveness } from './liveness.ts';
 import type { RuntimeAttempt } from './runtime-results.ts';
@@ -72,17 +73,17 @@ export function workerLifecycle({ runStatus, operationStatus, attempt, collectio
 	return show('Unknown', 'refresh', true, liveness?.state === 'unknown' ? liveness.reason : 'missing worker evidence');
 }
 
-export function attemptDiagnosis(dbPath: string, attempt: RuntimeAttempt, audience: 'display' | 'model' = 'display') {
+export function attemptDiagnosis(dbPath: string, attempt: RuntimeAttempt, audience: 'display' | 'model' = 'display', automatic?: AutomaticFacts) {
 	if (attempt.outcome?.kind !== 'failed') return;
 	if (audience === 'model') return `${failureDiagnostic(dbPath, attempt, attempt.outcome.error, audience)} | attempt=${attempt.attemptKey}`;
-	const { display, compact } = presentFailure(dbPath, attempt, attempt.outcome.error);
+	const { display, compact } = presentFailure(dbPath, attempt, attempt.outcome.error, automatic);
 	return compact ? { compact, expanded: `${display}\nattempt=${attempt.attemptKey}` } : `${display} | attempt=${attempt.attemptKey}`;
 }
 
 export function lifecycleFor(store: GraphStore, attempt: RuntimeAttempt, liveness?: Liveness, audience: 'display' | 'model' = 'display') {
 	const state = workerLifecycle({ runStatus: store.getState(attempt.runId).status, operationStatus: store.getOperation(attempt.operationId).status,
 		attempt, collection: store.collectionState(attempt.attemptKey), liveness, advice: store.parkedAdvice(attempt.attemptKey),
-		diagnosis: attemptDiagnosis(store.dbPath, attempt, audience), blocker: blockerFor(store, attempt.runId) });
+		diagnosis: attemptDiagnosis(store.dbPath, attempt, audience, audience === 'display' ? store.automaticView(attempt.runId, attempt.operationId) : undefined), blocker: blockerFor(store, attempt.runId) });
 	if (audience !== 'display' || attempt.outcome?.kind !== 'exited' || !attempt.candidateId || !correctedSource(store, attempt)) return state;
 	const history = 'Earlier Python syntax rejection corrected';
 	return { ...state, compact: `${state.label} · ${history}`, detail: `${state.detail} | ${history}` };

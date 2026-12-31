@@ -2,6 +2,7 @@ import { draftControls, draftHeading, draftViewport, readDraft, updateDraftView,
 import { presentFailure } from '../lib/proposal-diagnostic.ts';
 import { truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { projectWorkerProgress } from '../lib/worker-progress-projection.ts';
+import { readRetainedProgressSample } from '../lib/vm-progress.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { GraphStore } from '../store.ts';
 import { stripVTControlCharacters } from 'node:util';
@@ -50,9 +51,11 @@ async function display(path: string, key: string): Promise<void> {
 			const row = query.get(key);
 			if (!row) return; // Pruned; no longer anything to follow.
 			const now = Date.now();
+			const liveSampleDir = typeof row.run_directory === 'string' ? { directory: row.run_directory, name: String(row.name) } : undefined;
+			const planFacts = store?.automaticView(String(row.run_id), String(row.operation_id));
 			const diagnosis = row.kind === 'failed' ? presentFailure(path, {
 				runId: String(row.run_id), operationId: String(row.operation_id), attemptKey: key,
-			}, String(row.failure)) : undefined;
+			}, String(row.failure), planFacts, liveSampleDir) : undefined;
 			const state = viewerState(row, diagnosis && !diagnosis.compact ? `${diagnosis.display} | attempt=${key}` : undefined);
 			const currentPhase = `${state.label}|${state.viewer}`;
 			if (currentPhase !== phaseKey) { phaseKey = currentPhase; phaseStartedAt = now; }
@@ -71,13 +74,14 @@ async function display(path: string, key: string): Promise<void> {
 				}, now)
 				: undefined;
 			const progress = progressView?.progress;
+			const planProgress = progress ?? readRetainedProgressSample(path, { runId: String(row.run_id), attemptKey: key }, now, liveSampleDir);
 			const width = process.stdout.columns || 160;
 			const incomplete = state.viewer === 'dismiss' || progress?.phase === 'failed';
 			const draft = state.timer && typeof row.run_directory === 'string'
 				? readDraft(row.run_directory, String(row.name), key, progress) : incomplete ? view?.live : undefined;
 			view = draft ? updateDraftView(view, draft, incomplete) : undefined;
 			layout = undefined;
-			const plan = viewerPlan(store?.automaticView(String(row.run_id), String(row.operation_id)), progress, width);
+			const plan = viewerPlan(planFacts, planProgress, width);
 			const task = plan ? '' : truncateToWidth(terminalText(String(row.current_task)).replaceAll('\n', ' '), width);
 			const countdown = decision.reason === 'dismiss-grace'
 				? `Closing in ${Math.ceil((timings.dismissGraceMs - (now - phaseStartedAt)) / 1000)}s · press Enter or q to close now` : '';

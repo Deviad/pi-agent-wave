@@ -660,7 +660,7 @@ async function deliverPending(deps: SweepDependencies, target: CollectionNotific
 		details = { kind: "worker-result", ...identity, candidateId: attempt.candidateId ?? null, candidateKind: attempt.candidate.kind ?? null, answerBytes,
 			...(correctedSource(store, attempt) ? { sourceHistory: 'preflight.syntax' } : {}) };
 	} else if (attempt.outcome) {
-		const reason = presentFailure(store.dbPath, attempt, attempt.outcome.kind === 'failed' ? attempt.outcome.error : '');
+		const reason = presentFailure(store.dbPath, attempt, attempt.outcome.kind === 'failed' ? attempt.outcome.error : '', store.automaticView(target.runId, target.operationId));
 		const header = '[delegate-graph] worker failure retained:';
 		const ids = `run ${target.runId}, operation ${target.operationId} (node ${operation.node}), attempt ${attemptKey}.`;
 		content = `${header} ${ids}\nreason: ${reason.model}\nrecovery: ${FAILURE_RECOVERY}`;

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { failureReasons, integerTokens, knownFailure, proposalReasons, readPublishedRecord, rejectionHistory } from './failure-diagnostic.ts';
-import { projectAdaptive } from './vm-progress.ts';
+import { projectAdaptive, readRetainedProgressSample } from './vm-progress.ts';
+import { automaticView, type AutomaticFacts } from './adaptive/automatic-view.ts';
 import type { RuntimeAttempt } from './runtime-results.ts';
 
 type Identity = Pick<RuntimeAttempt, 'runId' | 'operationId' | 'attemptKey'>;
@@ -195,21 +196,25 @@ function retainedProgress(dbPath: string, { runId, attemptKey }: Identity) {
 	} catch { return ''; }
 }
 
-export function presentFailure(dbPath: string, identity: Identity, error: string) {
+export function presentFailure(dbPath: string, identity: Identity, error: string, automatic?: AutomaticFacts, live?: { directory: string | null; name: string }) {
 	const progress = retainedProgress(dbPath, identity);
 	const base = failureReasons(dbPath, identity, error);
 	const evidence = readProposalEvidence(dbPath, identity);
 	const proposal = projectProposal(evidence);
+	const sample = readRetainedProgressSample(dbPath, identity, Date.now(), live);
+	const planLine = sample ? automaticView(automatic, sample) : undefined;
+	const suffix = `${progress}${planLine ? `\n${planLine}` : ''}`;
 	if (!proposal.compact) {
 		const summarize = /^(preflight\.|source\.|provider\.|guest\.program-failed$)/.test(evidence.cause ?? '') || base.syntaxHistory;
 		const compact = summarize ? base.primary + base.secondary + base.syntaxHistory : undefined;
-		return { model: base.model, display: base.display + progress, compact };
+		return { model: base.model, display: base.display + suffix, compact, ...(planLine ? { automatic: planLine } : {}) };
 	}
 	const invalid = evidence.cause === 'proposal.invalid';
 	const primary = (invalid ? proposal.expanded : base.primary) + base.secondary + base.syntaxHistory + base.timeout;
 	return {
 		model: base.model,
 		compact: (invalid ? proposal.compact : `${base.primary}${base.secondary}; ${proposal.compact}`) + base.syntaxHistory,
-		display: (invalid ? primary : `${primary}\n${proposal.expanded}`) + progress,
+		display: (invalid ? primary : `${primary}\n${proposal.expanded}`) + suffix,
+		...(planLine ? { automatic: planLine } : {}),
 	};
 }

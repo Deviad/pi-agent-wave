@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { implementationStepMs } from './adaptive/build-policy-resolver.ts';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { AgentRow } from '../store.ts';
 import type { RuntimeAttempt } from './runtime-results.ts';
 import type { WorkSnapshot } from './vm-work.ts';
@@ -170,6 +170,24 @@ export function captureProgress(directory: string, name: string, key: string, no
 	}
 	highWater.event = data.lastEventAt ?? undefined;
 	return result({ ...base, lastEventAt: data.lastEventAt });
+}
+
+/** Observation-only adaptive sample for settled failure notices and terminal worker views.
+ * Retained evidence wins; the attempt's own acpx directory is only a pre-cleanup fallback. */
+export function readRetainedProgressSample(dbPath: string, identity: { runId: string; attemptKey: string }, now = Date.now(),
+	live?: { directory: string | null; name: string }): Pick<VmProgress, 'adaptive'> | undefined {
+	if (!identity.attemptKey || !/^[\w-]{1,256}$/.test(identity.runId)) return;
+	const digest = hash(identity.attemptKey);
+	const paths = [join(dirname(dbPath), 'evidence', identity.runId, `adaptive-${digest}`, 'vm-progress.json')];
+	if (live?.directory && isAbsolute(live.directory) && /^[\w-]+$/.test(live.name)) paths.push(join(live.directory, 'acpx', live.name, 'vm-progress.json'));
+	for (const path of paths) {
+		const file = readPrivateJson(path, 1024);
+		if (file.kind !== 'ok' || !isRecord(file.value) || file.value.attempt !== digest) continue;
+		if (file.value.at !== undefined && !numberIn(file.value.at, 1, now)) continue;
+		const adaptive = adaptiveState(file.value.adaptive);
+		if (adaptive) return { adaptive };
+	}
+	return;
 }
 
 /** Compatibility for value-only consumers. Never classify this historical fallback. */
