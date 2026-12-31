@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
 import { propose } from '../scripts/vm-provider.mjs';
 import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
+import { packagedReview, reviewContext, validateReview } from '../lib/adversarial-review.ts';
 
 const plan = { node: 'thinker_plan', readOnly: true, reads: 2, check: true };
 const slice = { id: 'ui', name: 'UI', task: 'build', ownedPaths: ['screen.ts'] };
@@ -23,6 +24,57 @@ test('validator CLI returns only fixed rejection tags for the current catalog', 
 	]) {
 		const input = JSON.stringify({ policy, call: proposal });
 		assert.deepEqual(JSON.parse(execFileSync(process.execPath, [cli], { input, encoding: 'utf8' })), { rejected });
+	}
+});
+
+function markedReviewFixture() {
+	const revision = 'c'.repeat(64);
+	const ctx = reviewContext(packagedReview, 'run_marked', 'op_marked', 'attempt_marked', revision);
+	const letters = [...'ABCDEFGH'];
+	const tuple = [ctx.binding, 'Review UI slice', 'Implement exact UI', 'Rubric obligations', [], letters.map(a => [a, 'CHECKED', 'inspected']), [], [], [], [], true, 'ACCEPT'];
+	const findings = `${JSON.stringify(tuple)}\nREVISION: ${ctx.revision}`;
+	const answer = `${findings}\nVERDICT: PASS`;
+	validateReview(Buffer.from(answer, 'utf8'), ctx);
+	return { revision, binding: ctx.binding, findings, answer, ctx };
+}
+
+test('marked review submit_review tool and validator share the strict 3-line contract while legacy stays identical', () => {
+	const fixture = markedReviewFixture();
+	const reviewReport = { revision: fixture.revision, binding: fixture.binding };
+	const legacyPolicy = { node: 'review', verdicts: ['PASS', 'FAIL'], readOnly: true, reads: 0, check: false };
+	const markedPolicy = { ...legacyPolicy, reviewReport };
+
+	const legacyTool = toolsFor(legacyPolicy).find(t => t.name === 'submit_review')!;
+	assert.equal(legacyTool.description, 'Submit findings without a VERDICT line. Wave appends the verdict.');
+	assert.equal((legacyTool.parameters as any).properties.findings.description, undefined);
+	const legacyResult = normalize(toolsFor(legacyPolicy), call('submit_review', { findings: 'plain legacy prose', verdict: 'PASS' }), legacyPolicy);
+	assert.deepEqual(legacyResult, { answer: 'plain legacy prose\nVERDICT: PASS', program: '' });
+
+	const markedTools = toolsFor(markedPolicy);
+	const markedTool = markedTools.find(t => t.name === 'submit_review')!;
+	assert.match(markedTool.description, /two lines/);
+	assert.match(markedTool.description, /REVISION:/);
+	assert.match(String((markedTool.parameters as any).properties.findings.description), /REVISION:/);
+
+	const valid = normalize(markedTools, call('submit_review', { findings: fixture.findings, verdict: 'PASS' }), markedPolicy);
+	assert.deepEqual(valid, { answer: fixture.answer, program: '' });
+
+	const canary = 'CANARY-BAD-FINDINGS-SECRET';
+	for (const bad of [
+		{ findings: `${canary}\nno revision line`, verdict: 'FAIL' },
+		{ findings: `${fixture.findings}\nVERDICT: PASS`, verdict: 'PASS' },
+		{ findings: fixture.findings, verdict: 'FAIL' },
+		{ findings: `${JSON.stringify([fixture.binding])}\nREVISION: ${'d'.repeat(64)}`, verdict: 'PASS' },
+	]) {
+		assert.throws(() => normalize(markedTools, call('submit_review', bad), markedPolicy), (error: any) => {
+			assert.equal(error.reason, 'review-report');
+			assert.ok(!String(error.message).includes(canary));
+			return true;
+		});
+		const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
+		const out = execFileSync(process.execPath, [cli], { input: JSON.stringify({ policy: markedPolicy, call: call('submit_review', bad) }), encoding: 'utf8' });
+		assert.deepEqual(JSON.parse(out), { rejected: 'review-report' });
+		assert.ok(!out.includes(canary));
 	}
 });
 

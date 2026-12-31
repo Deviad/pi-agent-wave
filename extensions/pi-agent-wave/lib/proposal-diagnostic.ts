@@ -38,7 +38,7 @@ function parseEvent(v: unknown, previous: number, calls: number): Event | undefi
 		}
 		return { call, reason, kinds: safe, count };
 	}
-	if (reason === 'schema-policy' && (detail === 'missing-field' || detail === 'tool-unavailable') && exact(v, 'call', 'reason', 'detail')) return { call, reason, detail };
+	if (reason === 'schema-policy' && (detail === 'missing-field' || detail === 'tool-unavailable' || detail === 'review-report') && exact(v, 'call', 'reason', 'detail')) return { call, reason, detail };
 	if (exact(v, 'call', 'reason')) return { call, reason };
 }
 

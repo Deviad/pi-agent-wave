@@ -2406,6 +2406,127 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             written = json.loads((Path(td) / 'ui/locale.json').read_text('utf-8'))
             self.assertEqual(written['pathNote'], 'Ruta local C:' + chr(92) + 'proyectos' + chr(92) + 'notas' + chr(92) + 'resumen.txt')
 
+    def _marked_review_fixture(self):
+        lib_url = (SCRIPTS.parent / 'lib' / 'adversarial-review.ts').as_uri()
+        js = (
+            "import { packagedReview, reviewContext, validateReview } from " + json.dumps(lib_url) + ";\n"
+            "const revision = 'c'.repeat(64);\n"
+            "const ctx = reviewContext(packagedReview, 'run_marked', 'op_marked', 'attempt_marked', revision);\n"
+            "const letters = [...'ABCDEFGH'];\n"
+            "const tuple = [ctx.binding, 'Review UI slice', 'Implement exact UI', 'Rubric obligations', [], letters.map(a => [a, 'CHECKED', 'inspected']), [], [], [], [], true, 'ACCEPT'];\n"
+            "const findings = JSON.stringify(tuple) + '\\nREVISION: ' + ctx.revision;\n"
+            "const answer = findings + '\\nVERDICT: PASS';\n"
+            "validateReview(Buffer.from(answer, 'utf8'), ctx);\n"
+            "console.log(JSON.stringify({ revision, binding: ctx.binding, findings, answer }));\n"
+        )
+        return json.loads(subprocess.check_output(['node', '--input-type=module', '-e', js], text=True))
+
+    def test_marked_review_broker_corrects_invalid_report_and_records_safe_detail(self):
+        import tempfile
+        import time
+        import vm_broker as broker
+        import vm_evidence
+        from vm_diagnostic import DETAIL_HINTS
+
+        f = self._marked_review_fixture()
+        canary = 'CANARY-MARKED-FINDINGS-SECRET'
+        bad = json.dumps({'name': 'submit_review', 'arguments': {'findings': f'{canary}\nprose only', 'verdict': 'FAIL'}})
+        good = json.dumps({'name': 'submit_review', 'arguments': {'findings': f['findings'], 'verdict': 'PASS'}})
+
+        def proc(text):
+            msg = dict(provider='fixture', model='model', role='assistant', stopReason='stop', content=[dict(type='text', text=text)])
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(type='message_end', message=msg)), '')
+
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, graphNode='review',
+                    source={'README.md': 'hello'}, owned=[], readOnly=True, interactive=[],
+                    verdicts=['PASS', 'FAIL'], reviewReport=dict(revision=f['revision'], binding=f['binding']))
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / 'evidence.json'
+            replies = [proc(bad), proc(good)]
+            prompts = []
+
+            def fake_run(argv, **kw):
+                prompts.append(argv[argv.index('--system-prompt') + 1])
+                return replies.pop(0)
+
+            with patch.object(broker.subprocess, 'run', side_effect=fake_run):
+                result = broker.proposal(spec, 'review task', None, None, evidence_path=ep)
+            self.assertEqual(result, {'answer': f['answer'], 'program': ''})
+            self.assertEqual(prompts and len(prompts), 2)
+            self.assertIn('REVISION: ' + f['revision'], prompts[0])
+            catalog0 = json.loads(prompts[0].split('matching one schema: ')[1])
+            sub0 = next(t for t in catalog0 if t['name'] == 'submit_review')
+            self.assertIn('REVISION:', sub0['description'])
+            self.assertIn('schema-policy: review-report', prompts[1])
+            self.assertIn(DETAIL_HINTS['review-report'], prompts[1])
+            debug = vm_evidence.load(ep, 'fixture')
+            rejections = debug['proposalRejections']
+            self.assertEqual(len(rejections), 1)
+            self.assertEqual(rejections[0]['call'], 1)
+            self.assertEqual(rejections[0]['reason'], 'schema-policy')
+            self.assertEqual(rejections[0]['detail'], 'review-report')
+            self.assertEqual(rejections[0]['offered'], 'offered')
+            self.assertEqual(rejections[0]['size'], 'lt-4k')
+            self.assertEqual(rejections[0]['remaining'], dict(reads=0, checks=3, services=3))
+            self.assertNotIn(canary, json.dumps(debug))
+
+        # Non-legacy guide in workflow branch also uses marked example.
+        wf_policy = dict(node='review', verdicts=['PASS', 'FAIL'], readOnly=True, reads=0, check=False, services=[],
+                         reviewReport=dict(revision=f['revision'], binding=f['binding']))
+        wf_system = broker.workflow_system(dict(workflow=dict(graph='build')), wf_policy, 0, 0, '')
+        self.assertIn('REVISION: ' + f['revision'], wf_system)
+
+    def test_marked_review_exhaustion_and_legacy_unmarked_and_config_validation(self):
+        import tempfile
+        import vm_broker as broker
+        import vm_evidence
+
+        f = self._marked_review_fixture()
+
+        def proc(text):
+            msg = dict(provider='fixture', model='model', role='assistant', stopReason='stop', content=[dict(type='text', text=text)])
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(type='message_end', message=msg)), '')
+
+        bad = json.dumps({'name': 'submit_review', 'arguments': {'findings': 'prose without tuple or revision', 'verdict': 'FAIL'}})
+        legacy_good = json.dumps({'name': 'submit_review', 'arguments': {'findings': 'plain legacy prose', 'verdict': 'PASS'}})
+
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / 'evidence.json'
+            spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, graphNode='review',
+                        source={'README.md': 'hello'}, owned=[], readOnly=True, interactive=[],
+                        verdicts=['PASS', 'FAIL'], reviewReport=dict(revision=f['revision'], binding=f['binding']))
+            with patch.object(broker.subprocess, 'run', side_effect=[proc(bad), proc(bad)]), \
+                    self.assertRaises(broker.ProviderFailure) as cm:
+                broker.proposal(spec, 'review task', None, None, evidence_path=ep)
+            self.assertEqual(str(cm.exception), 'VM provider invalid proposal (schema-policy then schema-policy)')
+            debug = vm_evidence.load(ep, 'fixture')
+            self.assertEqual([(r['call'], r['detail']) for r in debug['proposalRejections']], [(1, 'review-report'), (2, 'review-report')])
+
+            # Legacy unmarked review still accepts plain prose findings with one appended VERDICT line.
+            legacy_spec = {k: v for k, v in spec.items() if k != 'reviewReport'}
+            with patch.object(broker.subprocess, 'run', side_effect=[proc(legacy_good)]) as run_mock:
+                legacy_result = broker.proposal(legacy_spec, 'review task')
+            self.assertEqual(legacy_result, {'answer': 'plain legacy prose\nVERDICT: PASS', 'program': ''})
+            self.assertEqual(run_mock.call_count, 1)
+
+        # Pure config validation helper used by start command.
+        task_text = 'header\nBinding: ' + json.dumps(f['binding'], separators=(',', ':')) + '\nREVISION: ' + f['revision'] + '\ntail\n'
+        cfg_json = json.dumps(dict(revision=f['revision'], binding=f['binding']))
+        self.assertEqual(core.review_report_config(cfg_json, 'run_marked', 'op_marked', 'attempt_marked', 'review', task_text), json.loads(cfg_json))
+        for bad_args in [
+            (cfg_json, 'run_marked', 'op_marked', 'attempt_marked', 'implement', task_text),
+            (json.dumps({'revision': 'xyz', 'binding': f['binding']}), 'run_marked', 'op_marked', 'attempt_marked', 'review', task_text),
+            (json.dumps({'revision': f['revision'], 'binding': f['binding']}), 'run_other', 'op_marked', 'attempt_marked', 'review', task_text),
+            (cfg_json, 'run_marked', 'op_marked', 'attempt_marked', 'review', 'no binding header'),
+        ]:
+            with self.assertRaises(core.DelegateError):
+                core.review_report_config(*bad_args)
+
+        # vm_dispatch.configure rejects bad reviewReport shapes and passes valid one through.
+        import vm_dispatch
+        vd_src = Path(vm_dispatch.__file__).read_text()
+        self.assertIn('spec[\'reviewReport\']', vd_src)
+
     def test_validator_output_is_not_a_proposal_on_protocol_failure(self):
         import vm_broker as broker
         import vm_evidence

@@ -104,9 +104,16 @@ export function toolsFor(policy) {
 		if (adaptive) planLimits.set(plan, adaptive);
 		tools.push(plan);
 	} else if (policy.verdicts?.length) {
-		tools.push(tool('submit_review', 'Submit findings without a VERDICT line. Wave appends the verdict.', {
-			findings: text, verdict: choices(policy.verdicts),
-		}));
+		if (policy.reviewReport) {
+			const findingsDesc = 'Exactly two lines: line 1 is one compact 12-field JSON report tuple array line (first element is the Binding tuple verbatim), line 2 is REVISION: <revision from your REVISION header>.';
+			tools.push(tool('submit_review', `Submit marked review findings (${findingsDesc}) Wave appends the VERDICT on line 3.`, {
+				findings: Type.String({ pattern: '\\S', description: findingsDesc }), verdict: choices(policy.verdicts),
+			}));
+		} else {
+			tools.push(tool('submit_review', 'Submit findings without a VERDICT line. Wave appends the verdict.', {
+				findings: text, verdict: choices(policy.verdicts),
+			}));
+		}
 	} else tools.push(tool('submit_answer', 'Submit the final public answer.', { answer: text }));
 	return tools;
 }
@@ -203,9 +210,20 @@ export function normalize(tools, call, policy) {
 			}
 			return { answer: JSON.stringify(args), program: '' };
 		}
-		case 'submit_review':
+		case 'submit_review': {
+			const answer = `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`;
+			if (policy?.reviewReport) {
+				try {
+					const { validateReview } = load('../lib/adversarial-review.ts');
+					validateReview(Buffer.from(answer, 'utf8'), { binding: policy.reviewReport.binding, revision: policy.reviewReport.revision });
+				} catch {
+					throw new InvalidProposal('review-report');
+				}
+				return { answer, program: '' };
+			}
 			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal();
-			return { answer: `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`, program: '' };
+			return { answer, program: '' };
+		}
 		case 'submit_answer': return { answer: args.answer, program: '' };
 		default: throw new Error('Unknown proposal');
 	}

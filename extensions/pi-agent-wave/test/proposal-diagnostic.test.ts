@@ -21,6 +21,10 @@ test('strict shared v1 contract', () => {
 		const facts = { ...good, ...variant };
 		assert.deepEqual(parseProposalDiagnostic(facts, good.binding), facts);
 	}
+	const reviewDetail = { calls: 3, validatedReplies: 3, events: [{ call: 1, reason: 'schema-policy', detail: 'review-report' }, { call: 3, reason: 'syntax' }], correction: { afterCall: 1, hint: 'schema-policy', nextCall: 2, result: 'accepted' } };
+	assert.deepEqual(parseProposalDiagnostic({ ...good, ...reviewDetail }, good.binding), { ...good, ...reviewDetail });
+	assert.equal(parseProposalDiagnostic({ ...good, ...reviewDetail, events: [{ ...reviewDetail.events[0], reason: 'syntax' }, reviewDetail.events[1]] }, good.binding), undefined);
+	assert.equal(parseProposalDiagnostic({ ...good, ...reviewDetail, events: [{ ...reviewDetail.events[0], detail: 'review-report-x' }, reviewDetail.events[1]] }, good.binding), undefined);
 	for (const change of fixture.invalid) assert.equal(parseProposalDiagnostic({ ...good, ...change }, good.binding), undefined);
 	for (const event of fixture.badEvent) assert.equal(parseProposalDiagnostic({ ...good, events: [event, good.events[1]] }, good.binding), undefined);
 	assert.equal(parseProposalDiagnostic({ ...good, binding: 'x'.repeat(5000) }, good.binding), undefined);

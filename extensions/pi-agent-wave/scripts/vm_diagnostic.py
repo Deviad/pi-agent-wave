@@ -78,6 +78,7 @@ HINTS = {
 DETAIL_HINTS = {
     'tool-unavailable': 'Choose only from the tools offered this turn. If no further inspection is available, submit the final response.',
     'missing-field': 'Include every required field, including those in nested objects and array items.',
+    'review-report': 'Submit findings of exactly two lines: line 1 is the compact 12-field JSON report tuple (first element is your Binding array verbatim), line 2 is REVISION: followed by your REVISION hash. Match verdict to rubric: High, Medium or incomplete claims/risks mean FAIL; otherwise PASS. Do not include a VERDICT line inside findings; Wave appends it.',
 }
 REASON = '(?:' + '|'.join(map(re.escape, HINTS)) + ')'
 SHAPE = r'(?:empty|fence|object|array|prose)'

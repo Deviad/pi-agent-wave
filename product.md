@@ -72,6 +72,8 @@ New offline projection repository builds may opt in at initialization to sequent
 
 Native VM replies can pair one tool call with one text block. Only the validated call can act; commentary is never a second proposal. Parallel calls remain invalid. JSON-only replies still require one text envelope.
 
+Marked review proposal reports (`tasks/handoff-marked-review-report-proposal.md`): when a review run is bound to the frozen adversarial rubric, the `submit_review` schema description, guide example and correction hint all state the exact `findings` shape — one compact JSON report array line, then `REVISION: <revision>` — with the concrete revision for that attempt. Broker validation in `vm-tools.mjs` checks the composed report with the same `validateReview` that `op=decide` uses and gives one targeted correction (`detail: review-report`) before a malformed report can become a candidate. Exhausted corrections report `proposal.invalid`. Unmarked legacy reviews, frozen rubric/digest and acceptance validation are unchanged.
+
 ## Codex worker OAuth
 
 Wave checks Codex CLI token expiry before worker launch. Doctor never refreshes. Dispatch renews expiring credentials in the selected Codex file store and blocks with a login remedy on failure, without starting inference or falling back to Pi credentials.

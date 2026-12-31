@@ -1965,6 +1965,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 							dispatchCwd = required(evidence.reviewRoot, "review projection");
 							startArgs.push("--no-terminal", "--vm-review-revision", review.revision);
 						}
+						if (reviewer) startArgs.push("--vm-review-report", JSON.stringify({ revision: reviewer.revision, binding: reviewer.binding }));
 						startArgs.push("--vm-images", vmImages);
 						if (params.workspaceTools) startArgs.push('--workspace-tools');
 						if (generation) startArgs.push("--vm-generation", generation.pin);

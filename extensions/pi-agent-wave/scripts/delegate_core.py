@@ -1032,6 +1032,35 @@ def required_vm_images(args: argparse.Namespace) -> str:
     return images
 
 
+def review_report_config(raw, run_id, operation_id, attempt_key, node, task_text):
+    try:
+        cfg = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, TypeError, RecursionError):
+        cfg = None
+    revision = cfg.get('revision') if isinstance(cfg, dict) else None
+    binding = cfg.get('binding') if isinstance(cfg, dict) else None
+    lines = task_text.splitlines()
+
+    def has_binding_line():
+        for line in lines:
+            if line.startswith('Binding: '):
+                try:
+                    if json.loads(line[len('Binding: '):]) == binding:
+                        return True
+                except (ValueError, TypeError, RecursionError):
+                    continue
+        return False
+
+    ok = (node == 'review' and isinstance(cfg, dict) and set(cfg) == {'revision', 'binding'}
+          and isinstance(revision, str) and re.fullmatch(r'[0-9a-f]{64}', revision) is not None
+          and isinstance(binding, list) and len(binding) == 7
+          and binding[3] == run_id and binding[4] == operation_id and binding[5] == attempt_key and binding[6] == revision
+          and has_binding_line() and f'REVISION: {revision}' in lines)
+    if not ok:
+        raise DelegateError('[dispatch_precondition] invalid VM review report context')
+    return cfg
+
+
 def prepare_acpx_attempt(
     run_dir: Path,
     args: argparse.Namespace,
@@ -1073,6 +1102,12 @@ def prepare_acpx_attempt(
             node != 'review' or args.access_mode != 'read-only' or not re.fullmatch('[a-f0-9]{64}', review_revision)
             or task_file.stat().st_size > 48000 or f'REVISION: {review_revision}' not in task_file.read_text().splitlines()))):
         raise DelegateError('[dispatch_precondition] invalid VM evidence-only review')
+    raw_review_report = getattr(args, 'vm_review_report', None)
+    review_report = None
+    if raw_review_report is not None:
+        task_text = task_file.read_text(encoding='utf-8') if task_file.stat().st_size <= 48000 else ''
+        review_report = review_report_config(raw_review_report, getattr(args, 'run_id', None),
+                                             getattr(args, 'operation_id', None), plan['attemptKey'], node, task_text)
     workspace_mode = getattr(args, 'workspace_mode', None) or 'repository'
     operations = getattr(args, 'vm_operations', False)
     if workspace_mode == 'home' and (not cwd.is_relative_to(real_home) or cwd == real_home
@@ -1122,6 +1157,8 @@ def prepare_acpx_attempt(
     }
     config["resultContract"] = result_contract
     config["attemptKey"] = plan["attemptKey"]
+    if review_report is not None:
+        config["reviewReport"] = review_report
     write_private(config_path, json.dumps(config, indent=2, sort_keys=True) + "\n")
     launcher = attempt_dir / "launch-acpx.sh"
     # Only vm_dispatch.configure may create this launcher, after checking the images.
@@ -3026,6 +3063,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--vm-generation", help="required prepared VM manifest digest")
     start_parser.add_argument("--vm-images", help="require diskless VM execution with pinned images from this directory")
     start_parser.add_argument("--vm-review-revision", help="frozen evidence-only review digest")
+    start_parser.add_argument("--vm-review-report", default=None, help="private marked review report binding JSON")
     start_parser.add_argument("--no-terminal", action="store_true", help="disable ACP terminal capability for evidence-only review")
     start_parser.add_argument("--task-file", dest="task_file_option")
     start_parser.set_defaults(handler=command_start)

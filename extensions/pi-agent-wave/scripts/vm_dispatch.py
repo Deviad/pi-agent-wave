@@ -225,6 +225,13 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                 'owned': owned, 'readOnly': resource['read_only'], 'policy': POLICY, 'source': source, 'thinking': thinking,
                 'images': images, 'pi': pi}
     spec['graphNode'] = config['node']
+    review_report = config.get('reviewReport')
+    if review_report is not None:
+        if config['node'] != 'review' or not isinstance(review_report, dict) or set(review_report) != {'revision', 'binding'} \
+                or not isinstance(review_report['revision'], str) or not re.fullmatch(r'[0-9a-f]{64}', review_report['revision']) \
+                or not isinstance(review_report['binding'], list) or len(review_report['binding']) != 7:
+            raise ValueError('invalid review report context')
+        spec['reviewReport'] = review_report
     if 'workflow' in config:
         workflow = config['workflow']
         if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation', 'implementationSpecVersion', 'specificationSource', 'specificationCorrection'} != {'version', 'graph', 'inputBudget'}
