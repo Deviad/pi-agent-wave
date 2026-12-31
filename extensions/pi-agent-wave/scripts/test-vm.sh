@@ -1,14 +1,40 @@
 #!/bin/sh
 # Offline release checks for the supported VM path. No real provider credentials.
+# Never downloads by default; `--prepare-images` explicitly runs the operator bootstrap first.
 set -eu
 cd "$(dirname "$0")/.."
-: "${WAVE_TEST_IMAGE_DIR:?Set an absolute path to the pinned kernel and root archive}"
-: "${WAVE_TEST_RUNTIME_DIR:?Set an absolute path to the pinned Linux ARM64 node directory}"
+PREPARE_IMAGES=0
+for arg in "$@"; do
+    case "$arg" in
+        --prepare-images) PREPARE_IMAGES=1 ;;
+        *) echo "Usage: scripts/test-vm.sh [--prepare-images] (unknown argument: $arg)" >&2; exit 2 ;;
+    esac
+done
+DEFAULT_IMAGES="${PI_WAVE_VM_IMAGES:-$HOME/.cache/pi-agent-wave}"
+WAVE_TEST_IMAGE_DIR="${WAVE_TEST_IMAGE_DIR:-$DEFAULT_IMAGES}"
+WAVE_TEST_RUNTIME_DIR="${WAVE_TEST_RUNTIME_DIR:-$DEFAULT_IMAGES}"
+export WAVE_TEST_IMAGE_DIR WAVE_TEST_RUNTIME_DIR
 for dir in "$WAVE_TEST_IMAGE_DIR" "$WAVE_TEST_RUNTIME_DIR"; do
     case "$dir" in /*) ;; *) echo 'VM test directories must be absolute' >&2; exit 2 ;; esac
 done
-for file in "$WAVE_TEST_IMAGE_DIR/Image" "$WAVE_TEST_IMAGE_DIR/noble-server-cloudimg-arm64-root.tar.xz" "$WAVE_TEST_RUNTIME_DIR/node"; do
-    test -f "$file" || { echo "Missing VM test artifact: $file" >&2; exit 2; }
+if [ "$PREPARE_IMAGES" -eq 1 ]; then
+    if [ "$WAVE_TEST_IMAGE_DIR" != "$WAVE_TEST_RUNTIME_DIR" ]; then
+        echo 'test-vm.sh --prepare-images requires WAVE_TEST_IMAGE_DIR and WAVE_TEST_RUNTIME_DIR to be the same directory' >&2
+        exit 2
+    fi
+    python3 -I -B scripts/bootstrap_vm_images.py --apply --destination "$WAVE_TEST_IMAGE_DIR"
+fi
+for file in \
+    "$WAVE_TEST_IMAGE_DIR/Image" \
+    "$WAVE_TEST_IMAGE_DIR/noble-server-cloudimg-arm64-root.tar.xz" \
+    "$WAVE_TEST_IMAGE_DIR/node-v24.21.0-linux-arm64.tar.xz" \
+    "$WAVE_TEST_IMAGE_DIR/pip.whl" \
+    "$WAVE_TEST_RUNTIME_DIR/node"; do
+    if [ ! -f "$file" ]; then
+        echo "Missing VM test artifact: $file" >&2
+        echo "Provision first with: python3 -I -B scripts/bootstrap_vm_images.py --apply   (or: scripts/test-vm.sh --prepare-images)" >&2
+        exit 2
+    fi
 done
 unset RUN_REAL_ACPX_MATRIX PI_CLAUDE_OAUTH_TOKEN_FILE PI_WAVE_VM_IMAGES PI_WAVE_VM_NETWORK PI_WAVE_VM_DNS WAVE_TEST_ONLINE_IMAGES
 npm run typecheck
@@ -24,10 +50,7 @@ scripts/test-isolated.sh test/implementation-spec.test.ts test/implementation-sp
     test/automatic-planning.test.ts test/automatic-stories.test.ts test/automatic-replay-grant.test.ts \
     test/automatic-dispatch.test.ts test/automatic-entry.test.ts test/automatic-status.test.ts \
     test/dispatch-workspace-preparation.test.ts test/runtime-settle.test.ts \
-    test/build-worktree.test.ts test/runtime-integration.test.ts test/auto-collect.test.ts
-python3 -I -B test/support/vm/test_automatic_controls.py AutomaticBoot -v
-python3 -I -B test/support/vm/test_automatic_journey.py Journey.test_replay_and_repair -v
-python3 -I -B -m unittest discover -s test/support/vm -p test_service.py -v
-for suite in test_prepared test_tools_probe test_language_profiles test_replay test_transfer test_workspace_boot test_dispatch test_bootcache; do
-    python3 -I -B "test/support/vm/$suite.py" -v
-done
+    test/build-worktree.test.ts test/runtime-integration.test.ts test/auto-collect.test.ts \
+    test/vm-image-bootstrap.test.ts
+python3 -I -B test/support/vm/test_parallel_runner.py -v
+python3 -I -B test/support/vm/run_parallel.py

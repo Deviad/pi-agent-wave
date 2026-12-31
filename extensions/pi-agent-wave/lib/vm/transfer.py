@@ -1,9 +1,12 @@
 """Diskless Linux transport. No host paths from guest output."""
 import base64
+import errno
 import hashlib
 import hmac
 import json
+import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -16,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / 'scripts'))
 sys.path.insert(0, str(HERE.parent))
 from stopped_tree import MAX_VM_FIXTURE, POLICY, derive_delta, valid
-from vm.bootcache import compiled_boot
+from vm.bootcache import cache_directory, compiled_boot
 from vm.guest import ERROR_DOMAIN, ERROR_LIMIT, program_bytes, valid_guest_detail
 
 KERNEL = 'ce78832564a2705c98d474fe487f11dbd6823eb0c5f5c162ebf1e760089b504f'
@@ -55,12 +58,8 @@ PIP = '8128bd946c871c9e7bc3855b370ca17fb1c0155242a9800e38ea634a063046eb'
 NODE_ARCHIVE = '6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2'
 
 
-def package_tools(ram, images):
+def _extract_npm(ram, images):
     import io
-    wheel = images / 'pip.whl'
-    if wheel.exists():
-        (ram / 'pip.whl').write_bytes(checked(wheel, PIP))
-        (ram / 'pip.whl').chmod(0o644)
     archive = images / 'node-v24.21.0-linux-arm64.tar.xz'
     if archive.exists() and (ram / 'usr/bin/node').exists():
         prefix = 'node-v24.21.0-linux-arm64/lib/node_modules/npm/'
@@ -74,6 +73,15 @@ def package_tools(ram, images):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(bundle.extractfile(entry).read())
                     dest.chmod(0o644)
+
+
+def package_tools(ram, images, include_npm=True):
+    wheel = images / 'pip.whl'
+    if wheel.exists():
+        (ram / 'pip.whl').write_bytes(checked(wheel, PIP))
+        (ram / 'pip.whl').chmod(0o644)
+    if include_npm:
+        _extract_npm(ram, images)
     (ram / 'bin/sh').symlink_to('/busybox')
     (ram / 'usr/bin/python3').symlink_to('python3.12')
     (ram / 'dhcp').write_text('''#!/busybox sh
@@ -86,21 +94,20 @@ printf 'nameserver %s\\n' "${dns%% *}" > /etc/resolv.conf
     (ram / 'dhcp').chmod(0o755)
 
 
-def prepare(root, images, runtime=None):
+def _template_key(with_node):
+    material = f'{ROOTFS}:{NODE if with_node else "none"}:{NODE_ARCHIVE if with_node else "none"}'
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _build_ram_base(ram_base, images, with_node, archive_bytes):
     import io
-    (root / 'Image').write_bytes(checked(images / 'Image', KERNEL))
-    archive = checked(images / 'noble-server-cloudimg-arm64-root.tar.xz', ROOTFS)
-    ram = root / 'ram'
-    ram.mkdir()
-    for folder in ('dev', 'proc', 'tmp'):
-        (ram / folder).mkdir()
     libs = ['ld-linux-aarch64.so.1', 'libc.so.6', 'libm.so.6', 'libexpat.so.1.9.1', 'libz.so.1.3', 'libcrypto.so.3', 'libssl.so.3', 'libzstd.so.1.5.5', 'libbz2.so.1.0.4', 'liblzma.so.5.4.5']
-    if runtime:
+    if with_node:
         libs.extend(['libdl.so.2', 'libpthread.so.0', 'libgcc_s.so.1', 'libstdc++.so.6.0.33'])
     names = {'usr/lib/aarch64-linux-gnu/' + lib: 'lib/' + lib for lib in libs}
     names.update({'usr/bin/busybox': 'bin/busybox', 'etc/ssl/certs/ca-certificates.crt': 'etc/ssl/certs/ca-certificates.crt'})
     names.update({'usr/bin/python3.12': 'usr/bin/python3.12', 'usr/lib/initramfs-tools/bin/busybox': 'busybox'})
-    with tarfile.open(fileobj=io.BytesIO(archive), mode='r|xz') as bundle:
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode='r|xz') as bundle:
         for entry in bundle:
             if not entry.isfile() or '..' in PurePosixPath(entry.name).parts:
                 continue
@@ -108,18 +115,109 @@ def prepare(root, images, runtime=None):
             if entry.name.startswith('usr/lib/python3.12/') and entry.name.endswith(('.py', '.so')):
                 name = entry.name
             if name:
-                dest = ram / name
+                dest = ram_base / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(bundle.extractfile(entry).read())
                 dest.chmod(0o755)
     for lib, target in [('libexpat.so.1', 'libexpat.so.1.9.1'), ('libz.so.1', 'libz.so.1.3')]:
-        (ram / 'lib' / lib).symlink_to(target)
-    if runtime:
-        (ram / 'lib/libstdc++.so.6').symlink_to('libstdc++.so.6.0.33')
-        runtime(ram)
+        (ram_base / 'lib' / lib).symlink_to(target)
+    if with_node:
+        (ram_base / 'lib/libstdc++.so.6').symlink_to('libstdc++.so.6.0.33')
+        node_target = ram_base / 'usr/bin/node'
+        node_target.write_bytes(checked(images / 'node', NODE))
+        node_target.chmod(0o755)
     for link, lib in [('libbz2.so.1.0', 'libbz2.so.1.0.4'), ('liblzma.so.5', 'liblzma.so.5.4.5'), ('libzstd.so.1', 'libzstd.so.1.5.5')]:
-        (ram / 'lib' / link).symlink_to(lib)
-    package_tools(ram, images)
+        (ram_base / 'lib' / link).symlink_to(lib)
+    if with_node:
+        _extract_npm(ram_base, images)
+    for entry in ram_base.rglob('*'):
+        if not entry.is_symlink() and entry.is_dir():
+            entry.chmod(0o755)
+    ram_base.chmod(0o755)
+
+
+def _template_manifest(ram_base):
+    files = {}
+    links = {}
+    for entry in sorted(ram_base.rglob('*')):
+        rel = entry.relative_to(ram_base).as_posix()
+        if entry.is_symlink():
+            links[rel] = os.readlink(entry)
+        elif entry.is_file():
+            files[rel] = hashlib.sha256(entry.read_bytes()).hexdigest()
+        elif not entry.is_dir():
+            raise ValueError('unexpected non-regular entry in template')
+    return {'version': 1, 'files': files, 'links': links}
+
+
+def _valid_template(template_dir):
+    try:
+        manifest_path = template_dir / 'manifest.json'
+        ram_base = template_dir / 'ram-base'
+        if template_dir.is_symlink() or not template_dir.is_dir() or manifest_path.is_symlink() or not manifest_path.is_file():
+            return False
+        if ram_base.is_symlink() or not ram_base.is_dir():
+            return False
+        manifest = json.loads(manifest_path.read_text())
+        if not isinstance(manifest, dict) or manifest.get('version') != 1:
+            return False
+        if not isinstance(manifest.get('files'), dict) or not isinstance(manifest.get('links'), dict):
+            return False
+        return manifest == _template_manifest(ram_base)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _rootfs_template(images, with_node, archive_bytes):
+    templates_root = cache_directory() / 'rootfs-templates'
+    templates_root.mkdir(parents=True, exist_ok=True)
+    templates_root.chmod(0o700)
+    final = templates_root / _template_key(with_node)
+    if _valid_template(final):
+        return final / 'ram-base'
+    staging = Path(tempfile.mkdtemp(prefix='.build-', dir=templates_root))
+    try:
+        ram_base = staging / 'ram-base'
+        ram_base.mkdir()
+        _build_ram_base(ram_base, images, with_node, archive_bytes)
+        (staging / 'manifest.json').write_text(json.dumps(_template_manifest(ram_base), sort_keys=True))
+        if _valid_template(final):
+            return final / 'ram-base'
+        aside = templates_root / f'.stale-{secrets.token_hex(8)}'
+        if final.exists() or final.is_symlink():
+            try:
+                os.rename(final, aside)
+            except OSError:
+                pass
+        try:
+            os.rename(staging, final)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+        shutil.rmtree(aside, ignore_errors=True)
+        if not _valid_template(final):
+            raise ValueError('rootfs template verification failed')
+        return final / 'ram-base'
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def prepare(root, images, runtime=None):
+    (root / 'Image').write_bytes(checked(images / 'Image', KERNEL))
+    archive = checked(images / 'noble-server-cloudimg-arm64-root.tar.xz', ROOTFS)
+    with_node = bool(runtime)
+    if with_node:
+        checked(images / 'node', NODE)
+        npm_archive = images / 'node-v24.21.0-linux-arm64.tar.xz'
+        if npm_archive.exists():
+            checked(npm_archive, NODE_ARCHIVE)
+    template_ram = _rootfs_template(images, with_node, archive)
+    ram = root / 'ram'
+    subprocess.run(['/bin/cp', '-cR', str(template_ram), str(ram)], check=True)
+    ram.chmod(0o755)
+    for folder in ('dev', 'proc', 'tmp'):
+        (ram / folder).mkdir()
+    package_tools(ram, images, include_npm=not (ram / 'npm').is_dir())
     (ram / 'guest.py').write_bytes((HERE / 'guest.py').read_bytes())
     (ram / 'bytecode_proof.py').write_bytes((HERE.parents[1] / 'scripts/bytecode_proof.py').read_bytes())
     (ram / 'init').write_bytes(INIT)

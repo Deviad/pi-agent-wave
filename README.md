@@ -272,8 +272,13 @@ To avoid rebuilding the Python/Node core per worker, optionally [compose offline
 npm install -g acpx@0.13.2
 acpx --version
 
-# Put both pinned files in ~/.cache/pi-agent-wave or override with PI_WAVE_VM_IMAGES.
+# Preview, then explicitly provision all five pinned base VM files into ~/.cache/pi-agent-wave
+# (or the absolute PI_WAVE_VM_IMAGES directory). Never fetched automatically during dispatch or tests.
+python3 -I -B extensions/pi-agent-wave/scripts/bootstrap_vm_images.py
+python3 -I -B extensions/pi-agent-wave/scripts/bootstrap_vm_images.py --apply
 ```
+
+All five SHA-256-pinned artifacts (kernel `Image`, rootfs tarball, Linux ARM64 `node`, its source tarball and `pip.whl`) land in the image directory with verified hashes; already-valid files are skipped. To run the offline VM gate on a fresh machine, `scripts/test-vm.sh --prepare-images` runs this bootstrap and then the gate, or `scripts/test-vm.sh` alone reuses the default image directory when `WAVE_TEST_IMAGE_DIR` and `WAVE_TEST_RUNTIME_DIR` are unset. See [Restricted VM dispatch](extensions/pi-agent-wave/README.md#restricted-vm-dispatch) for exact URLs, hashes and flags.
 
 Ordinary repository workers can run up to three interactive checks in fresh VMs using Python, BusyBox and an optional pinned Linux ARM64 `node` binary. Named inputs up to 256 KiB combined are copied into Linux read-only. Check output can disclose their contents to the selected provider. Independent evidence-only reviews cannot use checks or inputs. For trusted workloads only, `PI_WAVE_VM_NETWORK=nat` enables outbound network access including reachable host and LAN services. Guest code can disclose the whole snapshot and inputs. See `extensions/pi-agent-wave/README.md` for DNS, optional pip/npm image files and interactive services.
 
@@ -431,6 +436,8 @@ JetBrains Air support is proven by installed-application rehearsals on 2026-09-0
 ## For contributors
 
 Package source is under [`extensions/pi-agent-wave/`](extensions/pi-agent-wave/). The development contract is [`AGENTS.md`](AGENTS.md). The plan of record is [`specification.md`](specification.md) with [`product.md`](product.md) as the product description.
+
+The offline VM gate (`extensions/pi-agent-wave/scripts/test-vm.sh`) runs its Python real-VM suites in parallel child processes by default (`WAVE_TEST_VM_JOBS`, default `4`, set to `1` for deterministic serial order) and reuses a content-verified rootfs template cache under the boot cache root to skip repeated archive unpacking.
 
 pi-agent-wave is available under the [MIT License](extensions/pi-agent-wave/LICENSE).
 

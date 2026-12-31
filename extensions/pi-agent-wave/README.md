@@ -1096,15 +1096,33 @@ After an accepted audit PASS, the supervisor publishes the combined accepted fil
 
 Wave offers Claude Code, Codex and catalog OpenAI Chat Completions models native proposal tools. Other Pi CLI workers use a single JSON object with `name` and `arguments` instead. Both paths use the same strict TypeBox schemas. The broker advertises only available actions (`read_files`, `run_check`, `call_service`) and one final tool (`submit_plan`, `submit_changes`, `submit_review` or `submit_answer`). Only snapshot reads can batch. Each requested slice counts toward the eight-read limit. Repeating a path and offset reuses the supplied slice and prompts the model to use it; distinct offsets may overlap. At the limit Wave stops offering reads but still accepts a final submission. Plans retain structured slices; Wave appends the validated verdict to review findings. The broker independently enforces VM permissions and budgets. No host tool is executed by the provider. Markdown and `WAVE_FINAL` are not protocols. Malformed proposals can trigger **one additional model request** per loop within the same deadline, without replaying completed actions. The correction includes a fixed hint and the current tool definitions, never the rejected reply. `VM provider invalid proposal (syntax then schema-policy)` means malformed JSON followed by a schema or policy rejection; successful actions may separate the failures. Other categories are `duplicate-key`, `envelope`, `blocks`, `argument-integrity`, `stop` and `validator-failure`. Incomplete turns and validator faults stop immediately. Older `object then object` reports describe response shapes only.
 
-On Apple silicon with Virtualization.framework, `swiftc`, `codesign` and `cpio`, place these operator-supplied files directly in `~/.cache/pi-agent-wave` (create it with mode 700). This location is independent of the checkout and Pi configuration. To override it, set `PI_WAVE_VM_IMAGES` to an absolute directory before starting the supervisor. Empty or relative values are invalid. A run remains bound to its original directory. No images are bundled or fetched automatically.
+On Apple silicon with Virtualization.framework, `swiftc`, `codesign` and `cpio`, VM images live in `~/.cache/pi-agent-wave` (mode 700). This location is independent of the checkout and Pi configuration. To override it, set `PI_WAVE_VM_IMAGES` to an absolute directory before starting the supervisor. Empty or relative values are invalid. A run remains bound to its original directory. Images are never bundled in npm or Git and are **never fetched automatically** during dispatch, retry, settlement or worker execution.
+
+On a fresh machine, explicitly provision the five pinned base artifacts once from the package directory (dry-run without `--apply`; Python 3.12+ stdlib only, never run as root):
+
+```bash
+cd extensions/pi-agent-wave
+python3 -I -B scripts/bootstrap_vm_images.py           # preview sources, hashes and target paths; zero network/writes
+python3 -I -B scripts/bootstrap_vm_images.py --apply   # download immutable HTTPS inputs, verify SHA-256 and size, derive and publish atomically
+```
+
+`--destination /abs/dir` overrides the target for one run; otherwise it uses non-empty absolute `PI_WAVE_VM_IMAGES`, else `~/.cache/pi-agent-wave`. Already-valid files are skipped untouched (no network calls when all five are valid). Downloads are built into a private staging directory inside the destination and published by atomic rename only after every needed file passes SHA-256 verification, so an interrupted run never leaves a half-written file at a target path. `test-vm.sh --prepare-images` runs this same bootstrap with `--apply` before the offline VM gate. This base-artifact bootstrap is separate from the toolchain-generation lifecycle (`tasks/handoff-vm-golden-image.md`).
 
 The macOS boot binary is compiled from the package's Swift sources once per source/toolchain combination and cached in `~/.cache/pi-agent-wave/boot-cache` (mode 700), never inside the image directory. Each VM launch copies the cached, signed binary instead of recompiling. Set `PI_WAVE_VM_BOOT_CACHE` to an absolute directory to relocate the cache; tests use a temporary one. A cached binary is verified against its recorded SHA-256 before use and rebuilt on mismatch.
 
-| File | SHA-256 |
-| --- | --- |
-| `Image` | `ce78832564a2705c98d474fe487f11dbd6823eb0c5f5c162ebf1e760089b504f` |
-| `noble-server-cloudimg-arm64-root.tar.xz` | `b68ef0444ca56ce4f00ae7e8ccfb0c553ffbc92e4a1b14ed7dd8aa18c6d68652` |
-| `node` (optional Linux ARM64 v24.21.0 executable) | `0f8949d1028f6d61506b2d5bc57e7e6fe893d7b1997509b7847294fc9c616584` |
+The guest root filesystem payload is likewise unpacked once into a content-verified template under `<boot cache>/rootfs-templates/` (keyed by the pinned rootfs, node and npm digests) and cloned per attempt with APFS copy-on-write (`/bin/cp -cR`). Source image hashes and every template file hash and symlink are verified on each preparation; tampered sources or templates are rejected or rebuilt from the verified archive. Per-attempt scripts (`guest.py`, `bytecode_proof.py`, `init`, `dhcp`) are always written fresh. Already-pinned prepared generations remain bound to their sealed pin.
+
+For the offline VM gate (`scripts/test-vm.sh`), Python VM suites run in bounded parallel child processes (`WAVE_TEST_VM_JOBS`, default `4`; set `1` for deterministic serial order). Every unit runs in its own isolated subprocess with its own log; any unit failure fails the gate.
+
+| File | SHA-256 | Immutable source / derivation |
+| --- | --- | --- |
+| `Image` (kernel) | `ce78832564a2705c98d474fe487f11dbd6823eb0c5f5c162ebf1e760089b504f` | gzip-decompressed `boot/vmlinuz-6.8.0-147-generic` from [linux-image-6.8.0-147-generic_6.8.0-147.147_arm64.deb](https://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux-signed/linux-image-6.8.0-147-generic_6.8.0-147.147_arm64.deb) (deb sha256 `75159df987469ba9feb93a638a7f2a42511802fbf0f06ff891d2702bd7d3b23c`) |
+| `noble-server-cloudimg-arm64-root.tar.xz` | `b68ef0444ca56ce4f00ae7e8ccfb0c553ffbc92e4a1b14ed7dd8aa18c6d68652` | [Ubuntu noble release-20261017 rootfs tarball](https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64-root.tar.xz) (immutable `release-20261017/`, not `current/` which rotates) |
+| `node` (Linux ARM64 v24.21.0 executable) | `0f8949d1028f6d61506b2d5bc57e7e6fe893d7b1997509b7847294fc9c616584` | extracted `bin/node` from [node-v24.21.0-linux-arm64.tar.xz](https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-arm64.tar.xz) |
+| `node-v24.21.0-linux-arm64.tar.xz` | `6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2` | [Node v24.21.0 linux-arm64 tarball](https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-arm64.tar.xz) (needed by guest Node installer and VM gate) |
+| `pip.whl` | `8128bd946c871c9e7bc3855b370ca17fb1c0155242a9800e38ea634a063046eb` | built from [pip 26.2.2 sdist](https://files.pythonhosted.org/packages/fa/e8/0842d757e483e895e670f655084cfe8b8c72580c6769a76b30b2789a0608/pip-26.2.2.tar.gz) via `flit_core` 4.1.0 in an isolated subprocess with fixed zip timestamp `(2026, 10, 25, 18, 24, 36)` (needed by guest pip installer and VM gate) |
+
+For the offline VM gate, `scripts/test-vm.sh` defaults `WAVE_TEST_IMAGE_DIR` and `WAVE_TEST_RUNTIME_DIR` (when unset or empty) to `PI_WAVE_VM_IMAGES` if non-empty, else `~/.cache/pi-agent-wave`, verifies all five files above exist before running any checks, and never downloads by default. `scripts/test-vm.sh --prepare-images` provisions them first via `bootstrap_vm_images.py --apply` (requires both test directories to resolve to the same path).
 
 Use a new headless run. The first VM dispatch pins the directory for subsequent dispatches. Missing configuration on resume, Herdr **execution transport** and execution-required independent review are refused.
 

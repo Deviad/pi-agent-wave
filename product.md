@@ -130,7 +130,7 @@ Show dispatch-ready actions before diagnostics. Allow explicit authorization of 
 
 This document describes the product and every user-facing feature. Each claim is read from the current source and cites the file and symbol it came from; where the behavior is proven only by the shipped documentation or the retained evidence, the citation says so.
 
-VM images live outside any project by default in `~/.cache/pi-agent-wave`. Set `PI_WAVE_VM_IMAGES` to an absolute directory to override this for new runs. Missing images block dispatch without running on the host.
+VM images live outside any project by default in `~/.cache/pi-agent-wave`. Set `PI_WAVE_VM_IMAGES` to an absolute directory to override this for new runs. Missing images block dispatch without running on the host. Images are not bundled and are never fetched automatically during dispatch, retry or tests. On a fresh machine an operator explicitly provisions the five pinned base artifacts once with `python3 -I -B scripts/bootstrap_vm_images.py --apply` (dry-run without `--apply`), or runs `scripts/test-vm.sh --prepare-images` to provision and then run the offline VM gate; `test-vm.sh` also defaults `WAVE_TEST_IMAGE_DIR` and `WAVE_TEST_RUNTIME_DIR` to the same image directory when unset. Each file's bytes are pinned by immutable URL, SHA-256 and size and verified before atomic placement, so an interrupted bootstrap never leaves a half-written file at a target path and a later run skips already-valid files. The target lifecycle for multi-toolchain generations below is unchanged and remains separate.
 
 ## Extended VM workloads
 
