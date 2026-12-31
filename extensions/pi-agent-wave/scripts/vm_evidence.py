@@ -197,7 +197,7 @@ def _publish(target, state):
     os.replace(out.name, target)
 
 
-def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, namespace=None):
+def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, namespace=None, context=None):
     if path is None or reason not in HINTS:
         return
     category = dict(call=call if type(call) is int and call > 0 else None, reason=reason)
@@ -207,6 +207,17 @@ def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, na
         category['shape'] = shape
     if reason == 'snapshot.unknown-key' and namespace in ('declared-input', 'tracked-but-absent', 'unknown'):
         category['namespace'] = namespace
+    # Coarse categorical context only; invalid context fields are dropped field-by-field.
+    if isinstance(context, dict):
+        if context.get('offered') in ('offered', 'not-offered', 'unknown'):
+            category['offered'] = context['offered']
+        remaining = context.get('remaining')
+        if (isinstance(remaining, dict) and set(remaining) == {'reads', 'checks', 'services'}
+                and all(type(v) is int for v in remaining.values())
+                and 0 <= remaining['reads'] <= 64 and 0 <= remaining['checks'] <= 3 and 0 <= remaining['services'] <= 3):
+            category['remaining'] = dict(reads=remaining['reads'], checks=remaining['checks'], services=remaining['services'])
+        if context.get('size') in ('lt-4k', '4k-32k', '32k-128k', '128k+'):
+            category['size'] = context['size']
     try:
         state = load(path, attempt) or dict(binding=_binding(attempt), checks=[])
         state['proposalRejections'] = [*state.get('proposalRejections', []), category][-2:]

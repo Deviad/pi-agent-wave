@@ -137,19 +137,34 @@ export function integerTokens(_key: string, value: unknown, context?: { source?:
 }
 
 /** Validate before projecting. Old bundles had a shape or namespace alone and no call number. */
+const rejectionOfferedClasses = new Set(['offered', 'not-offered', 'unknown']);
+const rejectionSizeBuckets = new Set(['lt-4k', '4k-32k', '32k-128k', '128k+']);
+const inRangeInt = (v: unknown, max: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= max;
+
 export function rejectionHistory(value: unknown): string[] | undefined {
 	if (!Array.isArray(value) || value.length > 2) return undefined;
 	const history: string[] = [];
 	for (const item of value) {
 		if (!record(item)) return undefined;
-		const { call, reason, detail, shape, namespace } = item;
+		const { call, reason, detail, shape, namespace, offered, remaining, size } = item;
 		const legacy = Object.keys(item).length === 1 && (shape !== undefined || namespace !== undefined);
 		if (!legacy && (typeof reason !== 'string' || !proposalReasons.has(reason) || (call !== null && (typeof call !== 'number' || !Number.isSafeInteger(call) || call < 1)))) return undefined;
-		if (Object.keys(item).some(k => !['call', 'reason', 'detail', 'shape', 'namespace'].includes(k))) return undefined;
+		if (Object.keys(item).some(k => !['call', 'reason', 'detail', 'shape', 'namespace', 'offered', 'remaining', 'size'].includes(k))) return undefined;
 		if (detail !== undefined && (reason !== 'schema-policy' || (detail !== 'tool-unavailable' && detail !== 'missing-field'))) return undefined;
 		if (shape !== undefined && ((!legacy && reason !== 'blocks') || typeof shape !== 'string' || !/^(?:empty|(?:text|toolCall|other)(?:\+(?:text|toolCall|other)){0,2}(?:\+more)?)$/.test(shape))) return undefined;
 		if (namespace !== undefined && ((!legacy && reason !== 'snapshot.unknown-key') || !['declared-input', 'tracked-but-absent', 'unknown'].some(n => n === namespace))) return undefined;
-		history.push(`call ${call ?? 'unknown'}: ${detail ?? reason ?? (shape ? 'blocks' : 'snapshot.unknown-key')}`);
+		if (offered !== undefined && (legacy || typeof offered !== 'string' || !rejectionOfferedClasses.has(offered))) return undefined;
+		if (size !== undefined && (legacy || typeof size !== 'string' || !rejectionSizeBuckets.has(size))) return undefined;
+		if (remaining !== undefined && (legacy || !record(remaining) || Object.keys(remaining).length !== 3
+			|| !inRangeInt(remaining.reads, 64) || !inRangeInt(remaining.checks, 3) || !inRangeInt(remaining.services, 3))) return undefined;
+		const extras: string[] = [];
+		if (offered !== undefined) extras.push(`offered:${offered}`);
+		if (remaining !== undefined && record(remaining) && inRangeInt(remaining.reads, 64) && inRangeInt(remaining.checks, 3) && inRangeInt(remaining.services, 3)) {
+			extras.push(`remaining:${remaining.reads}/${remaining.checks}/${remaining.services}`);
+		}
+		if (size !== undefined) extras.push(`size:${size}`);
+		const suffix = extras.length ? ` (${extras.join(', ')})` : '';
+		history.push(`call ${call ?? 'unknown'}: ${detail ?? reason ?? (shape ? 'blocks' : 'snapshot.unknown-key')}${suffix}`);
 	}
 	return history;
 }

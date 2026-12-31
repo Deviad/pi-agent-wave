@@ -1881,7 +1881,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 with self.assertRaisesRegex(broker.ProviderFailure, 'snapshot.unknown-key then blocks'):
                     broker.session(path, spec, 'task', Path(tmp))
                 data = vm_evidence.load(path, 'test')
-                self.assertEqual(data['proposalRejections'], [
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in data['proposalRejections']], [
                     dict(call=1, reason='snapshot.unknown-key', namespace=namespace),
                     dict(call=2, reason='blocks', shape='text+toolCall+toolCall')])
                 self.assertNotIn('canary', str(data) + str(marks.call_args_list) + ask.call_args.args[2])
@@ -1906,7 +1906,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 path = Path(tmp) / 'vm.json'
                 self.assertEqual(broker.proposal(dict(spec, attempt='fixture'), 'task', evidence_path=path), final)
                 if code == 'snapshot.invalid-offset':
-                    self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [dict(call=1, reason=code)])
+                    self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [dict(call=1, reason=code)])
                 original, retry, done = [c.args for c in ask.call_args_list]
                 self.assertEqual(original[3], retry[3])
                 self.assertEqual([c[4]['reads'] for c in (original, retry, done)], [8, 6, 5])
@@ -1967,7 +1967,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
                 broker.proposal(spec, 'task', evidence_path=path)
             self.assertEqual(run.call_count, 10)
-            self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+            self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [
                 dict(call=n, reason='schema-policy', detail='tool-unavailable') for n in (9, 10)])
             guidance = run.call_args.args[0][-1].split('previous reply')[1]
             self.assertIn('tool-unavailable', guidance)
@@ -2000,7 +2000,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then schema-policy'):
                     broker.proposal(spec, 'task', evidence_path=path)
                 self.assertEqual(run.call_count, 3)
-                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [
                     dict(call=1, reason='schema-policy', detail='tool-unavailable'),
                     dict(call=3, reason='schema-policy', detail='missing-field')])
                 self.assertNotIn(secret, str(run.call_args_list))
@@ -2074,12 +2074,303 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                     self.assertEqual(exchanges, [('fixture', 'ping')] * 3)
                     self.assertNotIn('call_service', run.call_args.args[0][-1])
                 self.assertEqual(checks, ['pass'] * 3)
-                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [
                     dict(call=n, reason='schema-policy', detail='tool-unavailable') for n in calls])
                 guidance = run.call_args_list[calls[0]].args[0][-1]
                 self.assertIn('tool-unavailable', guidance)
                 self.assertNotIn('run_check', guidance)
                 self.assertIn('submit_changes', guidance)
+
+    def test_rejection_context_carries_capability_counts_offered_class_and_size_bucket(self):
+        import time
+        import vm_broker as broker
+        import vm_evidence
+
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, graphNode='implement',
+                    source={'ui/screen.tsx': 'x' * 48500, 'ui/locale.json': '{"label":"Hola"}'},
+                    owned=['ui/screen.tsx', 'ui/locale.json'], readOnly=False, interactive=['fixture'])
+        secret = 'canary-do-not-log'
+
+        def raw_reply(payload):
+            text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            message = dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                           content=[dict(type='text', text=text)])
+            return json.dumps(dict(type='message_end', message=message)) + '\n'
+
+        def run_with(payloads, check=None, interactive=None):
+            body = dict(spec, interactive=interactive) if interactive is not None else spec
+            with tempfile.TemporaryDirectory() as tmp:
+                evidence = Path(tmp) / 'vm-progress.json'
+                with patch.object(broker.subprocess, 'run',
+                                  side_effect=[subprocess.CompletedProcess([], 0, raw_reply(p), '') for p in payloads]):
+                    try:
+                        broker.proposal(body, ['ui task'], check=check, evidence_path=evidence)
+                    except Exception as exc:
+                        state = vm_evidence.load(evidence, 'fixture') or {}
+                        return type(exc).__name__, str(exc), state.get('proposalRejections'), json.dumps(state, ensure_ascii=False)
+                self.fail('expected proposal failure')
+
+        # A name never in Wave's catalog is 'unknown'; run_check with check=None is 'not-offered'.
+        bad_unknown = dict(name='canary-do-not-log', arguments={'x': 1})
+        read_ok = dict(name='read_files', arguments={'reads': [{'read': 'ui/locale.json', 'offset': 0}]})
+        missing = dict(name='submit_changes', arguments={'answer': secret})
+        kind, message, rejections, dumped = run_with([bad_unknown, read_ok, missing])
+        self.assertEqual(kind, 'ProviderFailure', message)
+        self.assertEqual(message, 'VM provider invalid proposal (schema-policy then schema-policy)')
+        self.assertEqual(rejections, [
+            dict(call=1, reason='schema-policy', detail='tool-unavailable', offered='unknown',
+                 remaining=dict(reads=8, checks=3, services=3), size='lt-4k'),
+            dict(call=3, reason='schema-policy', detail='missing-field', offered='offered',
+                 remaining=dict(reads=7, checks=3, services=3), size='lt-4k'),
+        ])
+        self.assertNotIn(secret, dumped)
+        self.assertNotIn('canary-do-not-log', dumped)
+        self.assertNotIn('locale.json', dumped)
+
+        # run_check is a known Wave tool not currently offered (check=None), then an oversized syntax error.
+        oversized = '{"name":"' + ('x' * 5000)
+        kind, message, rejections, dumped = run_with([
+            dict(name='run_check', arguments={'check': 'x'}), oversized])
+        self.assertEqual(kind, 'ProviderFailure', message)
+        self.assertEqual(message, 'VM provider invalid proposal (schema-policy then syntax)')
+        self.assertEqual(rejections, [
+            dict(call=1, reason='schema-policy', detail='tool-unavailable', offered='not-offered',
+                 remaining=dict(reads=8, checks=3, services=3), size='lt-4k'),
+            dict(call=2, reason='syntax', offered='unknown',
+                 remaining=dict(reads=8, checks=3, services=3), size='4k-32k'),
+        ])
+
+        # Boundary sizes map to fixed buckets; invalid context fields are omitted field-by-field by the writer.
+        self.assertEqual(broker.size_bucket(0), 'lt-4k')
+        self.assertEqual(broker.size_bucket(4095), 'lt-4k')
+        self.assertEqual(broker.size_bucket(4096), '4k-32k')
+        self.assertEqual(broker.size_bucket(32767), '4k-32k')
+        self.assertEqual(broker.size_bucket(32768), '32k-128k')
+        self.assertEqual(broker.size_bucket(131071), '32k-128k')
+        self.assertEqual(broker.size_bucket(131072), '128k+')
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / 'vm-progress.json'
+            vm_evidence.record_rejection(evidence, 'fixture', 1, 'syntax',
+                                         context={'offered': secret, 'size': 'huge',
+                                                  'remaining': dict(reads=99, checks=0, services=0)})
+            vm_evidence.record_rejection(evidence, 'fixture', 2, 'syntax',
+                                         context={'offered': 'offered', 'size': 'bogus',
+                                                  'remaining': dict(reads=2, checks=1, services=0)})
+            state = vm_evidence.load(evidence, 'fixture')
+            self.assertEqual(state['proposalRejections'], [
+                dict(call=1, reason='syntax'),
+                dict(call=2, reason='syntax', offered='offered', remaining=dict(reads=2, checks=1, services=0)),
+            ])
+            self.assertNotIn(secret, json.dumps(state))
+
+        for raw, expected in [(0, 'lt-4k'), (4095, 'lt-4k'), (4096, '4k-32k'), (32767, '4k-32k'), (32768, '32k-128k'), (131071, '32k-128k'), (131072, '128k+')]:
+            self.assertEqual(broker.size_bucket(raw), expected)
+
+    def test_rendered_prompt_schema_matches_validator(self):
+        import time
+        import vm_broker as broker
+        import vm_proposal
+
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, graphNode='implement',
+                    source={'ui/a.tsx': 'x' * 48500}, owned=['ui/a.tsx'], readOnly=False, interactive=['fixture'])
+        import vm_evidence
+
+        real_schema = broker.schema
+        real_ask = broker.ask
+        turn_policies = []
+
+        def tracking_ask(*args, **kw):
+            policy = args[4] if len(args) > 4 else kw.get('policy')
+            turn_policies.append(dict(policy))
+            return real_ask(*args, **kw)
+
+        calls = [
+            dict(name='run_check', arguments={'check': '1+1'}),
+            dict(name='call_service', arguments={'service': 'fixture', 'message': 'ping'}),
+            dict(name='run_check', arguments={'check': '2+2'}),
+            dict(name='run_check', arguments={'check': '3+3'}),
+            dict(name='run_check', arguments={'check': '4+4'}),  # checks exhausted -> not-offered rejection
+            dict(name='submit_changes', arguments={'answer': 'ok', 'program': 'pass'}),
+        ]
+        prompts = []
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / 'vm-progress.json'
+            with patch.object(broker, 'ask', side_effect=tracking_ask), \
+                    patch.object(broker.subprocess, 'run', side_effect=[
+                        subprocess.CompletedProcess([], 0, json.dumps(dict(
+                            type='message_end',
+                            message=dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                                         content=[dict(type='text', text=json.dumps(c))]))) + '\n') for c in calls
+                    ]) as run:
+                content = broker.proposal(
+                    spec, ['ui task'], check=lambda p: {'status': 0},
+                    exchange=lambda service, message: {'status': 'ok'}, evidence_path=evidence)
+            self.assertEqual(content, dict(answer='ok', program='pass'))
+            for i in range(len(calls)):
+                argv = run.call_args_list[i].args[0]
+                system = argv[argv.index('--system-prompt') + 1]
+                prompts.append(json.loads(system.split('matching one schema: ')[1]))
+            rejections = vm_evidence.load(evidence, 'fixture')['proposalRejections']
+
+        self.assertEqual(len(rejections), 1)
+        self.assertEqual(rejections[0], dict(
+            call=5, reason='schema-policy', detail='tool-unavailable', offered='not-offered',
+            remaining=dict(reads=8, checks=0, services=2), size='lt-4k'))
+
+        turn_catalogs = [real_schema(spec, time.monotonic() + 60, policy=p) for p in turn_policies]
+        self.assertEqual(len(prompts), 6)
+        self.assertEqual(len(turn_catalogs), len(prompts))
+        for i, prompt in enumerate(prompts):
+            self.assertEqual(prompt, turn_catalogs[i], f'turn {i + 1} rendered prompt matches validator schemas')
+
+        first_prompt = prompts[0]
+        names = [t['name'] for t in first_prompt]
+        for expected in ('read_files', 'run_check', 'call_service', 'submit_changes'):
+            self.assertIn(expected, names)
+        self.assertNotIn('run_check', [t['name'] for t in prompts[-1]])
+
+        for catalog in (first_prompt, prompts[-1]):
+            submit_tool = next(t for t in catalog if t['name'] == 'submit_changes')
+            self.assertEqual(submit_tool['parameters']['required'], ['answer', 'program'])
+            self.assertFalse(submit_tool['parameters'].get('additionalProperties', False))
+            for tool in catalog:
+                tname = tool['name']
+                sample = {
+                    'read_files': {'reads': [{'read': 'ui/a.tsx', 'offset': 0}]},
+                    'run_check': {'check': 'pass'},
+                    'call_service': {'service': 'fixture', 'message': 'ping'},
+                    'submit_changes': {'answer': 'ok', 'program': 'pass'},
+                }[tname]
+                checker = (
+                    'import { Value } from "typebox/value";'\
+                    'const schema = JSON.parse(process.argv[1]); const args = JSON.parse(process.argv[2]);'\
+                    'const bad = JSON.parse(process.argv[3]);'\
+                    'process.stdout.write(JSON.stringify([Value.Check(schema, args), Value.Check(schema, bad)]));'
+                )
+                missing_args = {k: v for k, v in sample.items() if k != tool['parameters']['required'][-1]}
+                proc = subprocess.run(['node', '--input-type=module', '-e', checker, json.dumps(tool['parameters']),
+                                       json.dumps(sample), json.dumps(missing_args)],
+                                      cwd=SCRIPTS.parent, capture_output=True, text=True, timeout=30, check=True)
+                self.assertEqual(json.loads(proc.stdout), [True, False], f'{tname} parity')
+
+    def test_multifile_ui_fixture_tiny_and_realistic_edits_and_invalid_never_execute(self):
+        import time
+        import vm_broker as broker
+
+        files = {
+            'ui/screen.tsx': 'import React from "react";\n\nexport function Screen() {\n  return <h1 title="Cáceres">Cáceres</h1>;\n}\n',
+            'ui/theme.css': '.title {\n  color: #123456;\n}\n',
+            'ui/locale.json': '{\n  "greeting": "Cáceres",\n  "quote": "She said \\"hi\\""\n}\n',
+            'ui/other.ts': 'export const untouched = 42;\n',
+            'README.md': 'Fixture README — untouched.\n',
+            'ui/vendor-data.txt': 'v' * 48500,
+        }
+        owned = ['ui/screen.tsx', 'ui/theme.css', 'ui/locale.json']
+        spec = dict(attempt='fixture', model='fixture/model', pi='pi', thinking=None, graphNode='implement',
+                    source=files, owned=owned, readOnly=False, interactive=[])
+        read_three = dict(name='read_files', arguments={'reads': [
+            {'read': 'ui/screen.tsx', 'offset': 0},
+            {'read': 'ui/theme.css', 'offset': 0},
+            {'read': 'ui/locale.json', 'offset': 0},
+        ]})
+
+        tiny_answer = 'Update locale greeting to Albacete.'
+        tiny_program = (
+            'from pathlib import Path\n'
+            'p = Path("ui/locale.json")\n'
+            's = p.read_text(encoding="utf-8")\n'
+            'assert s.count("Cáceres") == 1\n'
+            'p.write_text(s.replace("Cáceres", "Albacete"), encoding="utf-8")\n'
+        )
+
+        rich_tsx = (
+            'import React from "react";\n\n'
+            'export function Screen({ name = "Cáceres" }: { name?: string }) {\n'
+            '  const note = "Zürich — nested \\"quote\\" and backslash \\\\ newline \\n end";\n'
+            '  return <section className="title" data-note={note} title={`${name} · ${note.length}`}>{name} — 東京</section>;\n'
+            '}\n'
+        )
+        rich_css = '.title {\n  color: #0a58ca;\n  content: "Cáceres \\"zurich\\"";\n  /* slash \\ and newline */\n}\n'
+        rich_json = '{\n  "greeting": "Cáceres",\n  "city": "Zürich — 東京",\n  "path": "C:\\\\tmp\\\\demo\\n"\n}\n'
+        rich_answer = 'Updated Screen.tsx, theme.css and locale.json with "Cáceres" labels and \\n paths.'
+        rich_program = (
+            'from pathlib import Path\n'
+            f'Path("ui/screen.tsx").write_text({rich_tsx!r}, encoding="utf-8")\n'
+            f'Path("ui/theme.css").write_text({rich_css!r}, encoding="utf-8")\n'
+            f'Path("ui/locale.json").write_text({rich_json!r}, encoding="utf-8")\n'
+        )
+        tiny_expected = dict(files, **{'ui/locale.json': files['ui/locale.json'].replace('Cáceres', 'Albacete')})
+        rich_expected = dict(files, **{'ui/screen.tsx': rich_tsx, 'ui/theme.css': rich_css, 'ui/locale.json': rich_json})
+
+        def check_bytes(label, directory, expected):
+            actual = {}
+            for p in sorted(Path(directory).rglob('*')):
+                if p.is_file():
+                    actual[str(p.relative_to(directory))] = p.read_text(encoding='utf-8')
+            self.assertEqual(actual, expected, label)
+
+        def run_accepted(program, expected, label):
+            with tempfile.TemporaryDirectory() as d:
+                for rel, text in files.items():
+                    fp = Path(d) / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(text, encoding='utf-8')
+                subprocess.run([sys.executable, '-B', '-c', program], cwd=d, check=True, capture_output=True, timeout=20)
+                # Remove __pycache__ artifacts if any script imported local modules (none here).
+                for pyc in Path(d).rglob('__pycache__'):
+                    import shutil
+                    shutil.rmtree(pyc)
+                check_bytes(label, d, expected)
+                self.assertFalse((Path(d) / 'CANARY_EXECUTED').exists())
+
+        def envelope(name, arguments):
+            return json.dumps(dict(name=name, arguments=arguments), ensure_ascii=False)
+
+        def propose(replies, check=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                evidence = Path(tmp) / 'vm-progress.json'
+                payloads = [subprocess.CompletedProcess([], 0, json.dumps(dict(
+                    type='message_end',
+                    message=dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                                 content=[dict(type='text', text=r)]))) + '\n', '') for r in replies]
+                with patch.object(broker.subprocess, 'run', side_effect=payloads):
+                    content = broker.proposal(spec, ['ui task'], check=check, evidence_path=evidence)
+                import vm_evidence
+                state = vm_evidence.load(evidence, 'fixture') or {}
+                return content, state
+
+        c_tiny, s_tiny = propose([envelope('read_files', read_three['arguments']),
+                                  envelope('submit_changes', {'answer': tiny_answer, 'program': tiny_program})])
+        self.assertEqual(c_tiny, dict(answer=tiny_answer, program=tiny_program))
+        self.assertNotIn('proposalRejections', s_tiny)
+        run_accepted(c_tiny['program'], tiny_expected, 'tiny edit exact bytes')
+
+        c_rich, s_rich = propose([envelope('read_files', read_three['arguments']),
+                                  envelope('submit_changes', {'answer': rich_answer, 'program': rich_program})])
+        self.assertEqual(c_rich, dict(answer=rich_answer, program=rich_program))
+        self.assertNotIn('proposalRejections', s_rich)
+        run_accepted(c_rich['program'], rich_expected, 'rich TSX/CSS/JSON edit exact bytes')
+
+        # Invalid JSON (substring salvage trap carrying destructive Python) never executes and recovers once.
+        bad_truncated = '{"name":"submit_changes","arguments":{"answer":"x","program":"Path(\'CANARY_EXECUTED\').write_text(\'bad\')"'
+        c_fix, s_fix = propose([bad_truncated, envelope('submit_changes', {'answer': rich_answer, 'program': rich_program})])
+        self.assertEqual(c_fix, dict(answer=rich_answer, program=rich_program))
+        self.assertEqual([r['reason'] for r in s_fix.get('proposalRejections', [])], ['syntax'])
+        self.assertFalse(Path('CANARY_EXECUTED').exists())
+        run_accepted(c_fix['program'], rich_expected, 'invalid->valid candidate exact')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            payloads = [subprocess.CompletedProcess([], 0, json.dumps(dict(
+                type='message_end', message=dict(provider='fixture', model='model', role='assistant', stopReason='stop',
+                                                 content=[dict(type='text', text=r)]))) + '\n', '') for r in
+                        (bad_truncated, '{"name":')]
+            evidence = Path(tmp) / 'vm-progress.json'
+            with patch.object(broker.subprocess, 'run', side_effect=payloads), self.assertRaises(Exception) as caught:
+                broker.proposal(spec, ['ui task'], evidence_path=evidence)
+            self.assertEqual(str(caught.exception), 'VM provider invalid proposal (syntax then syntax)')
+            self.assertFalse((Path(tmp) / 'CANARY_EXECUTED').exists())
+            for rel, text in files.items():
+                self.assertEqual(files[rel], text)
 
     def test_validator_output_is_not_a_proposal_on_protocol_failure(self):
         import vm_broker as broker
@@ -2094,7 +2385,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 with self.assertRaisesRegex(broker.ProviderFailure, r'^VM provider invalid proposal \(validator-failure\)$'):
                     broker.proposal(spec, 'task', evidence_path=path)
                 provider.assert_not_called()
-                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [dict(call=None, reason='validator-failure')])
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [dict(call=None, reason='validator-failure')])
 
     def test_native_commentary_never_selects_an_ambiguous_or_invalid_call(self):
         import vm_proposal as proposal
@@ -2144,7 +2435,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 path = Path(tmp) / 'vm.json'
                 result = broker.proposal(dict(spec, attempt='fixture'), 'task', self.fail, evidence_path=path)
                 self.assertEqual(json.loads(result['answer']), plan)
-                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [
                     dict(call=1, reason='schema-policy', detail='missing-field')])
                 self.assertIn('missing-field', run.call_args.args[0][-3])
                 self.assertNotIn('canary', str(run.call_args_list))
@@ -2154,7 +2445,7 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 path = Path(tmp) / 'vm.json'
                 with self.assertRaisesRegex(broker.ProviderFailure, 'schema-policy then syntax'):
                     broker.proposal(dict(spec, attempt='fixture'), 'task', self.fail, evidence_path=path)
-                self.assertEqual(vm_evidence.load(path, 'fixture')['proposalRejections'], [
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in vm_evidence.load(path, 'fixture')['proposalRejections']], [
                     dict(call=1, reason='schema-policy', detail='tool-unavailable'), dict(call=2, reason='syntax')])
                 self.assertNotIn('private-canary', str(run.call_args_list))
             with patch.object(broker.subprocess, 'run', return_value=reply(final)) as run, \
@@ -3192,8 +3483,7 @@ http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),Handler).serve_forever()''
                 self.assertIn('source report #1' if typescript else 'source report #1, line 1', summary)
                 return
             if corrected and not source_correction:
-                self.assertEqual(json.loads(debug.read_bytes())['proposalRejections'],
-                                 [dict(call=1, reason='schema-policy', detail='missing-field')])
+                self.assertEqual([{k: v for k, v in r.items() if k in ('call', 'reason', 'detail', 'namespace', 'shape')} for r in json.loads(debug.read_bytes())['proposalRejections']], [dict(call=1, reason='schema-policy', detail='missing-field')])
             # Start collection in a fresh interpreter, without the proposal provider.
             fake.write_text('#!/bin/sh\nexit 99\n')
             output = private / 'collected.json'

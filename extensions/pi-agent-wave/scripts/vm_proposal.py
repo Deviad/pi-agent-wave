@@ -19,6 +19,8 @@ class Rejection(ValueError):
         self.spec_code = spec_code if isinstance(spec_code, str) and re.fullmatch(r'SPEC_[A-Z_]+', spec_code) else None
         self.unit_id = unit_id if isinstance(unit_id, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', unit_id) else None
         self.shape = self.count = self.kinds = None
+        self.name = None
+        self.context = None
         if blocks is not None:
             self.count = len(blocks) if len(blocks) <= 255 else '256+'
             self.kinds = [b['type'] if b['type'] in ('text', 'toolCall') else 'other' for b in blocks[:3]]
@@ -157,4 +159,8 @@ def decode(spec, deadline, policy, message, native):
     if (not isinstance(call, dict) or set(call) != {'name', 'arguments'}
             or not isinstance(call['name'], str) or not isinstance(call['arguments'], dict)):
         raise Rejection('envelope')
-    return schema(spec, deadline, policy=policy, call=call)
+    try:
+        return schema(spec, deadline, policy=policy, call=call)
+    except Rejection as error:
+        error.name = call['name']
+        raise

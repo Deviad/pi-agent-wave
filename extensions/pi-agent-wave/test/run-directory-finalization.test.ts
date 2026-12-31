@@ -68,6 +68,54 @@ describe("run directory finalization", () => {
 			}
 		} finally { store.close(); }
 	});
+	test("rejection history admits only closed context vocabularies and renders fixed tokens", () => {
+		const { store, runId } = fixture();
+		try {
+			const identity = { runId, operationId: 'op_ctx', attemptKey: 'attempt-ctx' };
+			const binding = createHash('sha256').update(identity.attemptKey).digest('hex');
+			const secret = 'context-canary-never-shown';
+			const good = {
+				binding,
+				checks: [],
+				proposalRejections: [
+					{ call: 1, reason: 'schema-policy', detail: 'tool-unavailable', offered: 'unknown', remaining: { reads: 8, checks: 3, services: 3 }, size: 'lt-4k' },
+					{ call: 3, reason: 'syntax', offered: 'not-offered', remaining: { reads: 0, checks: 0, services: 0 }, size: '32k-128k' },
+				],
+			};
+			const write = (proposalRejections: unknown) => {
+				const path = store.retainRunEvidence(runId, 'failure-op_ctx.json', JSON.stringify({
+					...identity, vmFailure: 'inventory.unowned-change', untrustedDebugEvidence: { ...good, proposalRejections }, reason: secret,
+				}));
+				return retainedDebugEvidence(store, runId, identity.operationId, identity.attemptKey, path);
+			};
+			const report = failureDiagnostic;
+			const first = write(good.proposalRejections);
+			assert.deepEqual(first, good);
+			const path = store.retainRunEvidence(runId, 'failure-op_ctx.json', JSON.stringify({
+				...identity, vmFailure: 'inventory.unowned-change', untrustedDebugEvidence: good, reason: secret,
+			}));
+			const rendered = report(store.dbPath, identity, path);
+			assert.match(rendered, /call 1: tool-unavailable \(offered:unknown, remaining:8\/3\/3, size:lt-4k\)/);
+			assert.match(rendered, /call 3: syntax \(offered:not-offered, remaining:0\/0\/0, size:32k-128k\)/);
+			assert.doesNotMatch(rendered, new RegExp(secret));
+			const badItems: Record<string, unknown>[] = [
+				{ call: 1, reason: 'syntax', offered: secret },
+				{ call: 1, reason: 'syntax', offered: 'maybe' },
+				{ call: 1, reason: 'syntax', size: 'huge' },
+				{ call: 1, reason: 'syntax', size: 10 },
+				{ call: 1, reason: 'syntax', remaining: { reads: 65, checks: 0, services: 0 } },
+				{ call: 1, reason: 'syntax', remaining: { reads: 8, checks: 4, services: 0 } },
+				{ call: 1, reason: 'syntax', remaining: { reads: 8, checks: 3, services: -1 } },
+				{ call: 1, reason: 'syntax', remaining: { reads: 8, checks: 3, services: 1.5 } },
+				{ call: 1, reason: 'syntax', remaining: { reads: 8, checks: 3, services: 0, extra: 1 } },
+				{ call: 1, reason: 'syntax', remaining: secret },
+				{ call: 1, reason: 'syntax', context: { offered: 'offered' } },
+			];
+			for (const item of badItems) {
+				assert.equal(write([item]), undefined, JSON.stringify(item));
+			}
+		} finally { store.close(); }
+	});
 	test("a settled operation leaves no run directory and keeps its evidence", () => {
 		const { runId, privateRunDir, store } = fixture();
 		try {

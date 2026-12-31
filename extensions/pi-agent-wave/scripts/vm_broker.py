@@ -98,6 +98,31 @@ def offered_tools(policy):
     return methods
 
 
+KNOWN_WAVE_TOOLS = frozenset((
+    'read_files', 'read_input', 'read_output', 'run_check', 'call_service', 'load_skill',
+    'submit_changes', 'submit_answer', 'submit_plan', 'submit_review',
+    'workspace_read', 'workspace_edit', 'workspace_run', 'request_clarification',
+))
+
+
+def size_bucket(nbytes):
+    if nbytes < 4096:
+        return 'lt-4k'
+    if nbytes < 32768:
+        return '4k-32k'
+    if nbytes < 131072:
+        return '32k-128k'
+    return '128k+'
+
+
+def rejection_context(error, offered_names, remaining):
+    raw_name = getattr(error, 'name', None)
+    name = raw_name if isinstance(raw_name, str) else ''
+    offered = 'offered' if name and name in offered_names else 'not-offered' if name in KNOWN_WAVE_TOOLS else 'unknown'
+    raw_bytes = getattr(error, 'raw_bytes', 0)
+    return dict(offered=offered, remaining=dict(remaining), size=size_bucket(raw_bytes if type(raw_bytes) is int else 0))
+
+
 def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=None, events=None, lease=None):
     provider, model = spec['model'].split('/', 1)
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'PI_CODING_AGENT_DIR') if key in os.environ}
@@ -195,7 +220,14 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
     if facts:
         facts.validating()
     publish('proposal', json.dumps(message.get('content')))
-    return decode(spec, deadline, policy, message, native)
+    try:
+        return decode(spec, deadline, policy, message, native)
+    except Rejection as error:
+        try:
+            error.raw_bytes = len(result.stdout.encode('utf-8', 'replace'))
+        except Exception:
+            pass
+        raise
 
 
 CHECK = ''' Before your final answer you may request up to three checks with run_check.
@@ -762,7 +794,18 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             reason = error.reason
             call = None if isinstance(error, CatalogFailure) else calls
             facts.observe(reason, error, catalog=call is None)
-            record_rejection(evidence_path, spec.get('attempt'), call, reason, detail=error.detail, shape=error.shape)
+            context = None
+            if call is not None:
+                try:
+                    offered_names = {t['name'] for t in schema(spec, deadline, policy=policy)}
+                except Exception:
+                    offered_names = set()
+                context = rejection_context(error, offered_names, dict(
+                    reads=max(0, min(64, policy['reads'] if type(policy.get('reads')) is int else 0)),
+                    checks=max(0, min(3, inspection.checks if inspection else 3 - len(checks))),
+                    services=max(0, min(3, 3 - len(exchanges)))))
+            record_rejection(evidence_path, spec.get('attempt'), call, reason, detail=error.detail, shape=error.shape,
+                             context=context)
             mark('rejected', reason=reason)
             if marked_planner:
                 if reason in ('stop', 'validator-failure'):

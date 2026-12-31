@@ -135,7 +135,7 @@ class ProposalFacts(unittest.TestCase):
             bundle = json.loads(core.write_failure_diagnostics(self.resource, 'failed').read_text())
             self.assertEqual(bundle['proposalDiagnostic'], facts)
             self.assertNotIn('proposalDiagnostic', bundle['untrustedDebugEvidence'])
-            self.assertEqual(set(bundle['untrustedDebugEvidence']['proposalRejections'][0]), {'reason', 'call', 'shape'})
+            self.assertEqual(set(bundle['untrustedDebugEvidence']['proposalRejections'][0]), {'reason', 'call', 'shape', 'offered', 'remaining', 'size'})
             core.retain_proposal_metrics(self.resource, aborted=True)
             self.assertEqual(json.loads(side.read_text())['coverage'], 'complete')
 
