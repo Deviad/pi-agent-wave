@@ -34,7 +34,9 @@ READ_ONLY = ' Use the offered submit tool for the final outcome. Never submit a 
 SYSTEM = '''Use submit_changes for the final answer and program.
 Provide complete Python source with actual line breaks. Encode tool arguments once; preserve intentional escapes inside strings.
 The program is Python 3.12 source, executed once in a disposable Linux workspace with no network,
-no host files and no feedback on the final execution. Use pathlib and assertions. Only edit owned text or binary files up to 4 MiB each (use write_bytes for binary);
+no host files and no feedback on the final execution. Use pathlib and assertions. In self-checks keep one backslash level: build expected strings with bs = chr(92) instead of retyping backslash literals,
+compare parsed values with json.loads(text) == expected rather than raw JSON substrings, and run these checks before write calls on the exact strings written.
+Only edit owned text or binary files up to 4 MiB each (use write_bytes for binary);
  protected paths are inert data even under owned directories. No deletes, mode changes or symlinks. State proposed checks accurately. Do not use Markdown fences.'''
 
 

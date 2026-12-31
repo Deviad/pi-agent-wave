@@ -2372,6 +2372,40 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             for rel, text in files.items():
                 self.assertEqual(files[rel], text)
 
+    def test_system_self_check_guidance_uses_chr92_and_parsed_values(self):
+        import vm_broker as broker
+
+        # Concise guidance phrases exist in SYSTEM and SYSTEM introduces no literal backslashes of its own.
+        self.assertIn('bs = chr(92)', broker.SYSTEM)
+        self.assertIn('json.loads(text) == expected', broker.SYSTEM)
+        self.assertIn('before write', broker.SYSTEM)
+        self.assertNotIn('\\', broker.SYSTEM)
+        self.assertLess(len(broker.SYSTEM), 2200)
+
+        # Behavioral proof: the guided self-check pattern passes on the exact backslash/quote/non-ASCII fixture
+        # where retyping literals at two escaping levels failed with AssertionError at line 48.
+        guided_program = '\n'.join([
+            'from pathlib import Path',
+            'import json',
+            'bs = chr(92)',
+            'expected = {',
+            '    "greeting": "Cáceres · Zürich",',
+            '    "quote": \'Ella dijo "hola" y él respondió "sí"\',',
+            '    "pathNote": "Ruta local C:" + bs + "proyectos" + bs + "notas" + bs + "resumen.txt",',
+            '}',
+            'text = json.dumps(expected, ensure_ascii=False, indent=2) + "\\n"',
+            'assert json.loads(text) == expected',
+            'assert json.loads(text)["pathNote"].count(bs) == 3',
+            'Path("ui").mkdir(exist_ok=True)',
+            'Path("ui/locale.json").write_text(text, encoding="utf-8")',
+        ])
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run([sys.executable, '-B', '-c', guided_program], cwd=td, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            written = json.loads((Path(td) / 'ui/locale.json').read_text('utf-8'))
+            self.assertEqual(written['pathNote'], 'Ruta local C:' + chr(92) + 'proyectos' + chr(92) + 'notas' + chr(92) + 'resumen.txt')
+
     def test_validator_output_is_not_a_proposal_on_protocol_failure(self):
         import vm_broker as broker
         import vm_evidence
