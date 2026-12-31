@@ -236,17 +236,41 @@ Option (a).
   directory) and, with real `agentfs`, "inside the sandbox the store, its evidence and a sibling run
   directory refuse writes; the own run directory accepts them" (graph home under `$HOME`, §3.5a). Both
   pin properties of the new location rather than new code, so they passed before the change too.
-- [ ] An attempt's stream and answer sink survive the death of the worker, the transport and the
-  supervisor. Proof: launch an attempt, kill the worker process group, and assert
-  `runtime-output/public-answer.txt` and `worker.stdout.ndjson` are still present and non-empty.
-  Not checked: what holds and what is missing. "what a worker wrote into its run directory survives the
-  worker being killed" runs a real `agentfs run` with the launcher's flags and a run directory under
-  the run root, SIGKILLs it, and finds `runtime-output/public-answer.txt` and `worker.stdout.ndjson`
-  intact. The process inside the sandbox is a shell standing in for `acpx-worker.ts`; no real attempt
-  (ACPX worker, model) was launched, which the criterion's wording asks for. Finding on the way: a
-  SIGKILL of the `agentfs run` process group does not reach the sandboxed command, which AgentFS runs
-  outside that group (an orphaned `sleep 300` survived until killed by name); cancellation already
-  goes through `acpx-cancel.ts`, but Issue 2 must not assume a group kill ends a worker.
+- [x] An attempt's stream and answer sink survive the death of the worker, the transport and the
+  supervisor. Proof: launch an attempt, kill each process group in turn, and assert
+  `runtime-output/public-answer.txt` and `worker.stdout.ndjson` are still present, non-empty and
+  replayable. (Scope updated 2026-12-31 to the VM-only / no-host-AgentFS architecture: both files are
+  written on the host filesystem by `lib/runtime-process.ts` `runRuntimeProcess` through
+  `lib/runtime-output.ts` `RuntimeOutputFiles` and `RuntimePublicCapture` inside the durable run root
+  `<graph home>/runs/...`, not by a host AgentFS mount; host AgentFS is not used for new workers and no
+  `agentfs` process is launched by this proof.)
+  Offline evidence: `test/runtime-output-survival.test.ts` (3/3 pass, also 15/15 across 5 consecutive
+  runs) spawns real child processes — a `python3` `os.setsid` worker group emitting real ACP JSON-RPC
+  `session/update` frames, a transport group running real `runRuntimeProcess` (transport either in its
+  own group or inside the supervisor group), and a supervisor group — under a temporary graph home's
+  `runs/` root. Each of worker group, transport group and supervisor group (with transport inside it)
+  is SIGKILLed in turn; non-zombie group death is verified via `ps` pgid/stat, and each time both files
+  remain non-empty with contiguous chunk prefixes, replay from `worker.stdout.ndjson` through
+  `RuntimePublicCapture` equals `public-answer.txt` byte-for-byte, and neither `runtime-output.json`
+  nor `runtime-output.pending` exists (proving `finish()` never ran).
+  Live paid evidence (2026-12-31, explicitly authorized by operator — one run on
+  `alibaba/deepseek-v4.1-flash`, 1 model attempt, no AgentFS): a real Pi SDK `createAgentSession` (no
+  tools, `thinkingLevel: "off"`) streamed ACP frames through real `runRuntimeProcess` /
+  `RuntimeOutputFiles` / `RuntimePublicCapture` while worker, transport and supervisor were three
+  separate process groups in `<graph home>/runs/.../attempt/runtime-output/`. Transport and supervisor
+  groups were SIGKILLed first while the model was still streaming, then the worker group was SIGKILLed
+  mid-prompt (`modelCompletedBeforeKills: false`, 11,940 ms total). Both files survived non-empty:
+  `public-answer.txt` 234 bytes (sha256 prefix `dbecd3ad22ab7b7e`), `worker.stdout.ndjson` 3,671 bytes
+  (sha256 prefix `bdf04bcaedf90ed8`); `RuntimePublicCapture` replay of `worker.stdout.ndjson` matched
+  `public-answer.txt` byte-for-byte (`replayedAnswerBytes: 234`, `unflushedTailDeltaBytes: 0`), the
+  pre-kill answer was a strict prefix of the retained answer, and `runtime-output.json` / `pending`
+  were both absent. Private retained artifacts and result JSON:
+  `agent-output/durable-issue2/box5-live-artifacts/` and `agent-output/durable-issue2/box5-live-result.json`.
+  Historical 2026-10-04 AgentFS note (kept for provenance, superseded as the launch path): an earlier
+  `agentfs run` sub-proof with a stand-in shell found both files intact after SIGKILL, and found that
+  SIGKILL of the `agentfs run` process group did not reach the sandboxed command (an orphaned `sleep
+  300` survived until killed by name). That orphan behavior was specific to host `agentfs run`, not
+  reproduced and not applicable to VM-only workers; it is not claimed re-tested here.
 - [x] `prune` still reclaims run directories in the new location.
   Proof: a test that prunes a terminal run and asserts its run directory under `<graph home>/runs/`
   is gone, alongside its `evidence/` and `failures/` entries.
