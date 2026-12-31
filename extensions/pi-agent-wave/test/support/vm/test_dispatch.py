@@ -427,6 +427,236 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                 self.assertEqual(list(project.iterdir()), [])
                 self.assertIsNone(store.read('host'))
 
+    def test_checker_partial_failure_cancellation_and_offline(self):
+        import argparse
+        import hashlib
+        import pty
+        import select
+        import signal
+        import time
+        import urllib.request
+        import checker_setup as setup
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project_a = home / 'project-a'
+            project_b = home / 'project-b'
+            project_c = home / 'project-c'
+            for directory in (project_a, project_b, project_c):
+                directory.mkdir()
+            images = home / 'images'
+            images.mkdir()
+            package = home / 'trusted-python'
+            package.write_bytes(b'#!/usr/bin/env python3\n# trusted fixture\n')
+            package.chmod(0o755)
+            digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            args = argparse.Namespace(package=package, sha256=digest, existing=False)
+
+            def printed(printer):
+                return '\n'.join(' '.join(str(arg) for arg in call.args) for call in printer.call_args_list)
+
+            with patch.object(Path, 'home', return_value=home), \
+                    patch('socket.socket.connect', side_effect=AssertionError('network access forbidden')), \
+                    patch('urllib.request.urlopen', side_effect=AssertionError('network access forbidden')), \
+                    patch.object(sys, 'stdin') as stdin, patch.object(sys, 'stdout'), \
+                    patch('builtins.print') as printer:
+                stdin.isatty.return_value = True
+                store_a = setup.Store(project_a, 'project', 'python')
+                # Destination partial failure: wave unavailable offline, host succeeds and is reported separately.
+                with patch.object(setup.prepared, 'prepare', side_effect=OSError('offline archive unavailable')), \
+                        patch('builtins.input', side_effect=['project', 'both', 'yes']):
+                    setup.install(args, project_a, 'python', [])
+                self.assertIsNone(store_a.read('wave'))
+                self.assertIsNotNone(store_a.read('host'))
+                self.assertEqual(store_a.cli.read_bytes(), package.read_bytes())
+                out = printed(printer)
+                self.assertIn('wave unavailable: OSError', out)
+                self.assertIn('Host bytes verified:', out)
+                self.assertNotIn('New run only:', out)
+                self.assertIsNone(setup.lookup(project_b, 'python', 'host'))
+                self.assertIsNotNone(setup.lookup(project_a, 'python', 'host'))
+
+                # Global scope persists across projects; project scope takes precedence.
+                setup.Store(project_a, 'global', 'python').install_host(package, digest, True)
+                self.assertIsNotNone(setup.lookup(project_b, 'python', 'host'))
+                self.assertEqual(setup.lookup(project_a, 'python', 'host')['path'], str(store_a.cli))
+
+                # Reuse is idempotent; a different package cannot replace an existing registration silently.
+                self.assertEqual(store_a.install_host(package, digest, False), store_a.install_host(package, digest, False))
+                other_package = home / 'other-python'
+                other_package.write_bytes(b'other checker bytes')
+                other_package.chmod(0o755)
+                with self.assertRaisesRegex(ValueError, 'remove previous registration'):
+                    store_a.install_host(other_package, setup.prepared.digest(other_package), True)
+
+                # list and remove manage persisted records without touching external tools or other scopes.
+                argv = ['checker_setup.py', 'list', 'python', '--scope', 'project']
+                printer.reset_mock()
+                with chdir(project_a), patch.object(sys, 'argv', argv):
+                    setup.main()
+                listed = json.loads(printer.call_args.args[0])
+                self.assertEqual(set(listed), {'wave', 'host', 'manual'})
+                self.assertEqual(listed['host']['digest'], digest)
+                with chdir(project_a), patch.object(sys, 'argv', ['checker_setup.py', 'remove', 'python', '--destination', 'host']), \
+                        patch('builtins.input', return_value='yes'):
+                    setup.main()
+                self.assertIsNone(store_a.read('host'))
+                self.assertFalse(store_a.cli.exists())
+                self.assertTrue(package.exists())
+                self.assertIsNotNone(setup.lookup(project_b, 'python', 'host'))
+
+                # Reverse partial failure: wave succeeds, host fails SHA-256 verification.
+                store_b = setup.Store(project_b, 'project', 'python')
+                bad_args = argparse.Namespace(package=package, sha256='0' * 64, existing=False)
+                printer.reset_mock()
+                with patch.object(setup.prepared, 'prepare', return_value='b' * 64), \
+                        patch.object(setup, 'verify_generation'), \
+                        patch('builtins.input', side_effect=['project', 'both', 'yes']):
+                    setup.install(bad_args, project_b, 'python', [])
+                self.assertEqual(store_b.read('wave')['pin'], 'b' * 64)
+                self.assertIsNone(store_b.read('host'))
+                self.assertFalse(store_b.cli.exists())
+                out = printed(printer)
+                self.assertIn('New run only: PI_WAVE_VM_GENERATION=' + 'b' * 64, out)
+                self.assertIn('host unavailable: ValueError', out)
+                self.assertNotIn('Host bytes verified:', out)
+
+                # In-process cancellation before confirmation and mid-destination never persists partial state.
+                store_c = setup.Store(project_c, 'project', 'python')
+                with patch('builtins.input', side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        setup.install(args, project_c, 'python', [])
+                with patch('builtins.input', side_effect=['project', 'both', 'yes']), \
+                        patch.object(setup.prepared, 'prepare', side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        setup.install(args, project_c, 'python', [])
+                self.assertIsNone(store_c.read('wave'))
+                self.assertIsNone(store_c.read('host'))
+                self.assertFalse(store_c.cli.exists())
+
+            # Real CLI process on a real pty interrupted by SIGINT at confirmation: non-zero exit, nothing installed.
+            project_pty = home / 'project-pty'
+            project_pty.mkdir()
+            master, slave = pty.openpty()
+            env = dict(HOME=str(home), PATH=os.environ['PATH'], PI_WAVE_VM_IMAGES=str(images))
+            proc = subprocess.Popen(
+                [sys.executable, '-I', '-B', str(SCRIPTS / 'checker_setup.py'), 'setup', 'python',
+                 '--package', str(package), '--sha256', digest],
+                cwd=str(project_pty), env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            os.close(slave)
+            captured = b''
+            try:
+                os.write(master, b'project\nhost\n')
+                deadline = time.monotonic() + 10
+                while b'Confirm these exact changes' not in captured:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, captured)
+                    ready, _, _ = select.select([master], [], [], remaining)
+                    if not ready:
+                        break
+                    chunk = os.read(master, 4096)
+                    self.assertTrue(chunk, captured)
+                    captured += chunk
+                self.assertIn(b'Confirm these exact changes', captured)
+                os.kill(proc.pid, signal.SIGINT)
+                proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                os.close(master)
+            self.assertNotEqual(proc.returncode, 0)
+            store_pty = setup.Store(project_pty, 'project', 'python')
+            self.assertIsNone(store_pty.read('wave'))
+            self.assertIsNone(store_pty.read('host'))
+            self.assertIsNone(store_pty.read('manual'))
+            self.assertFalse(store_pty.cli.exists())
+            listed = subprocess.run([sys.executable, '-I', '-B', str(SCRIPTS / 'checker_setup.py'), 'list', 'python'],
+                                    cwd=str(project_pty), env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertEqual(json.loads(listed.stdout), {'wave': None, 'host': None, 'manual': None})
+
+    def test_manual_report_never_satisfies_mandatory_source_checks(self):
+        import hashlib
+        import checker_setup as setup
+        from vm import prepared
+        from vm_dispatch import collected_delta
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            project = home / 'project'
+            root = home / 'run'
+            project.mkdir()
+            root.mkdir()
+            request = root / 'request.json'
+            request.write_text('{}')
+            edits = {'src/mod.py': 'print("ok")\n', 'notes.json': '{"ok": true}'}
+            base_spec = dict(revision='rev-1', attempt='attempt-1', readOnly=False, generation='gen-1',
+                             images=str(home / 'images'), owned=list(edits), policy={}, inputs={},
+                             buildInput={'snapshotSha256': 'c' * 64})
+            result = dict(owned=edits, excluded={}, policy={}, inputs={})
+            with patch.object(Path, 'home', return_value=home):
+                manual = setup.Store(project, 'project', 'python')
+                manual.save('manual', dict(
+                    origin='operator-reported', revision='rev-1',
+                    files={name: hashlib.sha256(value.encode()).hexdigest() for name, value in edits.items()},
+                    checker=dict(version=setup.VERSIONS['python']), result='valid'))
+
+                def run_delta(boot_value=None):
+                    resource = dict(vm_source_checks=1, vm_request=str(request))
+                    spec = dict(base_spec)
+                    options = dict(side_effect=boot_value) if isinstance(boot_value, Exception) else dict(return_value=boot_value)
+                    with patch.object(prepared, 'boot_generation', **options) as boot:
+                        excluded, delta = collected_delta(resource, spec, result)
+                    return resource, excluded, delta, boot
+
+                # Declined, unavailable or pending Wave checker installation blocks required known-source checks.
+                with self.assertRaisesRegex(ValueError, 'generated checker unavailable'):
+                    run_delta(RuntimeError('checker installation pending or unavailable'))
+                # Optional/unidentified files stay reported as unchecked and never reach the checker VM.
+                resource, _, _, _ = run_delta([['valid', 0, 0]])
+                by_path = {row['path']: row for row in resource['vm_source_reports']}
+                self.assertEqual(by_path['src/mod.py']['status'], 'valid')
+                self.assertEqual(by_path['notes.json']['status'], 'unchecked')
+                self.assertEqual(by_path['notes.json']['reason'], 'unidentified')
+                self.assertNotEqual(by_path['src/mod.py']['status'], 'unchecked')
+
+                # Declined Wave profile (no generation) marks required files unavailable and blocks too.
+                no_gen = {k: v for k, v in base_spec.items() if k != 'generation'}
+                resource = dict(vm_source_checks=1, vm_request=str(request))
+                with patch('source_checks.prepare', return_value=None), \
+                        patch('source_checks.boot', side_effect=ValueError('checker declined by operator')):
+                    with self.assertRaisesRegex(ValueError, 'generated checker unavailable'):
+                        collected_delta(resource, no_gen, result)
+                self.assertEqual({r['path']: r['status'] for r in resource['vm_source_reports']}['src/mod.py'], 'unavailable')
+
+                # A 'valid' operator-reported manual record never overrides an 'invalid' or unavailable automated gate.
+                with self.assertRaisesRegex(ValueError, 'generated source invalid'):
+                    run_delta([['invalid', 1, 7]])
+                self.assertEqual(manual.read('manual')['origin'], 'operator-reported')
+                self.assertEqual(manual.read('manual')['result'], 'valid')
+                # Malformed checker frame or unavailable boot also fails closed regardless of manual result.
+                for bad in ('not-a-list', [['maybe', 0, 0]], RuntimeError('boot timeout')):
+                    with self.assertRaisesRegex(ValueError, 'generated checker unavailable'):
+                        run_delta(bad)
+                # Assignment tampering or readOnly refusal cannot be bypassed.
+                for bad_resource, bad_spec in ((dict(vm_source_checks=2, vm_request=str(request)), base_spec),
+                                                (dict(vm_source_checks=1, vm_request=str(request)), dict(base_spec, readOnly=True))):
+                    with self.assertRaisesRegex(ValueError, 'source assignment changed'):
+                        collected_delta(bad_resource, bad_spec, result)
+
+                # When the automated VM check really passes, its authenticated reports carry attempt and revision.
+                resource, excluded, delta, boot = run_delta([['valid', 0, 0]])
+                self.assertEqual(excluded, {})
+                self.assertEqual(delta['edits'], edits)
+                self.assertEqual(resource['vm_snapshot_sha256'], 'c' * 64)
+                self.assertEqual(boot.call_args.kwargs['files'], [['python312', edits['src/mod.py']]])
+                report = next(r for r in resource['vm_source_reports'] if r['path'] == 'src/mod.py')
+                self.assertEqual(report['status'], 'valid')
+                self.assertEqual((report['revision'], report['attempt']), ('rev-1', 'attempt-1'))
+                self.assertNotIn('origin', report)
+                # Changing the manual result never alters automated acceptance.
+                manual.save('manual', dict(manual.read('manual'), result='invalid'))
+                run_delta([['valid', 0, 0]])
+
     def test_scoped_checker(self):
         import hashlib
         import shlex

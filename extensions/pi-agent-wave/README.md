@@ -42,6 +42,39 @@ For `wave-review/1`, submit one JSON array line in `submit_review.findings`, the
 
 Example: a design-only review can verify a static constraint from a cited spec and disclose unexecuted tests as optional risks. A required restart claim without execution evidence instead needs a required gap, incomplete report and REVISE/FAIL. High takes precedence (REJECT/FAIL); Medium also blocks. Complete Low-only reports use ACCEPT WITH NOTES/PASS; clean reports use ACCEPT/PASS with evidence.
 
+Each block below is a complete valid `submit_review` answer body (the JSON line plus `REVISION: …`, with Wave appending `VERDICT: …`), shown here with its final verdict line. Copy the `binding` array and `REVISION` value from your own attempt, never from an example; non-mandatory `UNVERIFIED`/`GAP` claims and `required: false` risks do not block `complete: true`.
+
+Example report (design-only):
+
+```text
+[["wave-review/1",1,"2ec4e36a2627d1f1c8fa5c3997244bf7d780c8ff216128e9eab3a6776271e37c","run_design_ex","op_review_design","att_review_design","rev-design-1"],"design-only","Preserve queued jobs across a supervisor restart using an append-only queue journal","AC1: queued jobs survive restart; AC2: duplicate slot claims are rejected by SQLite uniqueness",[["Design persists jobs before dispatch",true,"STATIC","VERIFIED","SOURCE","design.md:18-26"],["Restart preserves queued jobs under load",false,"BEHAVIOR","UNVERIFIED","GAP","Design-only review executes no runtime process; restart test deferred to test gate"]],[["A","CHECKED","design.md:4-8 maps AC1 and AC2 without dropped scope"],["B","CHECKED","design.md:20 commits the slot row before enqueue"],["C","CHECKED","design.md:29 truncates an uncommitted journal tail on restart"],["D","CHECKED","design.md:33 pins mode-0700 state directory"],["E","NA","no throughput or growth target in the stated acceptance criteria"],["F","CHECKED","design.md:37 adds one store.ts table without a second scheduler"],["G","CHECKED","design.md:41 names the restart integration test for implementation"],["H","CHECKED","design.md:45 leaves delegate_graph public operations unchanged"]],[],[],[],[["G",false,"restart integration test not executed","Design-only review is static; test gate must execute the restart case"]],true,"ACCEPT"]
+REVISION: rev-design-1
+VERDICT: PASS
+```
+
+Example report (implementation):
+
+```text
+[["wave-review/1",1,"2ec4e36a2627d1f1c8fa5c3997244bf7d780c8ff216128e9eab3a6776271e37c","run_impl_ex","op_review_impl","att_review_impl","rev-impl-1"],"implementation","Reject empty ownedPaths at delegate_graph dispatch","Empty ownedPaths fails with dispatch_precondition before worker launch",[["Empty ownedPaths refuses before run init",true,"BEHAVIOR","VERIFIED","EXECUTION","test/dispatch-precondition.test.ts empty-path case pass in offline gate log"],["Dispatch and audit share one path rule",true,"STATIC","VERIFIED","SOURCE","lib/agentfs-sandbox.ts:31 ownedRelativePaths imported by both"]],[["A","CHECKED","index.ts owned-path precondition matches task wording"],["B","CHECKED","lib/agentfs-sandbox.ts:35 handles dot and parent segments"],["C","CHECKED","refusal path creates no run directory and launches nothing"],["D","CHECKED","escaping and absolute paths refused before VM launch"],["E","CHECKED","linear path check bounded by owned list length"],["F","CHECKED","module ownership and public contracts unchanged"],["G","CHECKED","test/dispatch-precondition.test.ts asserts refusal and no run row"],["H","CHECKED","AGENTS.md owned-path rule and both error strings unchanged"]],[],[],[],[],true,"ACCEPT"]
+REVISION: rev-impl-1
+VERDICT: PASS
+```
+
+Example report (mixed):
+
+```text
+[["wave-review/1",1,"2ec4e36a2627d1f1c8fa5c3997244bf7d780c8ff216128e9eab3a6776271e37c","run_mixed_ex","op_review_mixed","att_review_mixed","rev-mixed-1"],"mixed","Add opt-in per-call deadlines to adaptive implement steps without breaking legacy runs","AC1: default off preserves legacy calls; AC2: timed-out call closes journal and reaps guest; AC3: README states scope",[["Legacy runs omit callPolicy",true,"STATIC","VERIFIED","SOURCE","lib/adaptive/automatic-init.ts:19 optional callPolicy field"],["Timed-out call closes journal and reaps guest",true,"BEHAVIOR","VERIFIED","EXECUTION","test/support/vm/test_call_deadlines.py timeout case OK in VM gate log"]],[["A","CHECKED","PRD and index.ts schema scope to adaptive implement only"],["B","CHECKED","call_allocator.py computes lease from step_end_ns and reserve_ns"],["C","CHECKED","vm_broker.py closes timed-out call before raising CallStop"],["D","CHECKED","provider_runner.py reaps child without host credentials"],["E","CHECKED","allocator avoids zero-leaf calls that waste model budget"],["F","CHECKED","module ownership and public contracts unchanged"],["G","CHECKED","offline Python suite covers deadline, partial pair and digest parity"],["H","CHECKED","specification.md and product.md record landed policy keys"]],[],[],[["README.md:42","CONFIRMED","operator enables callPolicy on a branch-model run","README notes adaptive implement steps but omits that branch runs also accept callPolicy","README.md:42 text compared with index.ts:258 optional schema","Add one clause noting branch runs also accept callPolicy",null]],[],true,"ACCEPT WITH NOTES"]
+REVISION: rev-mixed-1
+VERDICT: PASS
+```
+
+Example report (evidence-only):
+
+```text
+[["wave-review/1",1,"2ec4e36a2627d1f1c8fa5c3997244bf7d780c8ff216128e9eab3a6776271e37c","run_evidence_ex","op_indep_review","att_indep_review","rev-evidence-1"],"evidence-only","Independent evidence-only review of pinned revision diff without terminal access","Use only retained before/after text at the frozen revision; treat absent required files as gaps",[["Retained diff matches frozen revision",true,"STATIC","VERIFIED","SOURCE","supplied evidence manifest revision pin rev-evidence-1"],["Packaged install boots cleanly",false,"BEHAVIOR","UNVERIFIED","GAP","Evidence-only review forbids terminal access; boot check belongs to test node"]],[["A","CHECKED","retained task.md criteria compared against supplied diff"],["B","CHECKED","lib/parser.ts before/after hunk 1 bounds inspected statically"],["C","NA","no terminal or execution grant in evidence-only review"],["D","CHECKED","no credential paths or secret material in retained diff"],["E","NA","no throughput or growth target in the stated acceptance criteria"],["F","CHECKED","package.json public exports unchanged in supplied diff"],["G","CHECKED","supplied test diff adds assertions and removes none"],["H","CHECKED","index.ts entry point imports match changed module exports"]],[],[],[],[["C",false,"clean boot not executed","Evidence-only review is static; test node owns clean-install execution"]],true,"ACCEPT"]
+REVISION: rev-evidence-1
+VERDICT: PASS
+```
 Inspect the status and decision brief, then check the reasoning yourself. Accept a credible FAIL with its matching verdict for repair; independent FAIL closes only that revision. Reject malformed or inconsistent candidates without a verdict and use normal recovery. Never override findings or reuse a stale report. Review does not replace test or audit.
 
 ## Implementation specifications

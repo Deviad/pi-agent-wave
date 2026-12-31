@@ -4,7 +4,7 @@ For an edited move, own both paths in one ordinary repository implementation and
 
 Wave checks submitted Python before launch and can request one replacement within the existing correction budget. A generated-file syntax failure is different: the worker already ran. Inspect the output and repair it through the build gates; never replay an ambiguous launch. See [source checks and optional setup](extensions/pi-agent-wave/README.md#source-checks).
 
-**Adversarial review is the default** for new builds and independent reviews. Reviewers challenge the plan against the request as well as checking implementation evidence. High, Medium or missing required evidence means FAIL; complete Low-only reports can pass with notes. Accept credible FAIL reports to start repair, not malformed ones. Existing unmarked runs stay legacy. See the [review contract](extensions/pi-agent-wave/README.md#adversarial-review).
+**Adversarial review is the default** for new builds and independent reviews. Reviewers challenge the plan against the request as well as checking implementation evidence. High, Medium or missing required evidence means FAIL; complete Low-only reports can pass with notes. Accept credible FAIL reports to start repair, not malformed ones. Existing unmarked runs stay legacy. Valid design-only, implementation, mixed and evidence-only example reports and the full contract are in the [review contract](extensions/pi-agent-wave/README.md#adversarial-review).
 
 New adaptive implementation and repair steps default to **3 hours per step**. This is not a test timeout. Frozen runs keep their original budgets; cancellation and provider limits still apply.
 

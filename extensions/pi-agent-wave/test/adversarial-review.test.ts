@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { packagedReview, reviewIdentity, reviewContext, frozenReview, validateReview } from '../lib/adversarial-review.ts';
 import { exampleReport } from './support/review-report.ts';
 
@@ -43,6 +45,27 @@ test('reject unsupported clean reports, duplicate areas, replay and truncated tr
 	assert.throws(() => validateReview(bytes, reviewContext(packagedReview, 'build', 'review', 'replacement', 'revision')), /binding/);
 	for (const invalid of [bytes.subarray(0, -1), Buffer.alloc(32769), Buffer.concat([bytes, Buffer.from('\nVERDICT: PASS')])]) {
 		assert.throws(() => validateReview(invalid, context), /review_report/);
+	}
+});
+
+test('README ships valid example reports for design-only, implementation, mixed and evidence-only reviews', () => {
+	const readme = readFileSync(fileURLToPath(new URL('../README.md', import.meta.url)), 'utf8');
+	const pattern = /Example report \((design-only|implementation|mixed|evidence-only)\):\n\n```text\n([\s\S]*?)\n```/g;
+	const blocks = [...readme.matchAll(pattern)];
+	assert.deepEqual(blocks.map(match => match[1]).sort(), ['design-only', 'evidence-only', 'implementation', 'mixed']);
+	const expected = { 'design-only': [0, 'ACCEPT'], implementation: [0, 'ACCEPT'], mixed: [1, 'ACCEPT WITH NOTES'], 'evidence-only': [0, 'ACCEPT'] };
+	for (const match of blocks) {
+		const kind = match[1] as keyof typeof expected;
+		const bytes = Buffer.from(match[2]!, 'utf8');
+		const report = JSON.parse(match[2]!.split('\n')[0]!) as unknown[];
+		const binding = report[0] as string[];
+		assert.equal(report[1], kind);
+		assert.equal(binding[2], reviewIdentity.digest);
+		const context = reviewContext(packagedReview, binding[3]!, binding[4]!, binding[5]!, binding[6]!);
+		const result = validateReview(bytes, context);
+		assert.deepEqual([result.verdict, result.complete, result.high, result.medium, result.low, result.recommendation],
+			['PASS', true, 0, 0, expected[kind][0], expected[kind][1]]);
+		assert.throws(() => validateReview(Buffer.from(match[2]!.replace(`REVISION: ${binding[6]}`, 'REVISION: stale')), context), /revision/);
 	}
 });
 
