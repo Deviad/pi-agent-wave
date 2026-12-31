@@ -256,7 +256,7 @@ sibling checks remain strict. No commits are automatic.
 
 1. `op=next` returns pending operations with their frozen routes.
 2. `op=dispatch` launches one worker; the extension owns transport, private files, launch and registration.
-3. `op=collect` waits for the worker, settles the attempt from evidence, and returns the retained answer (bounded), its `VERDICT` line when the node has one, and a `decide` template.
+3. `op=collect` waits for the worker, settles the attempt from evidence, and returns the retained answer (bounded), its `VERDICT` line when the node has one, and a `decide` template. When a non-adaptive worker process died without a valid `worker-result.json`, `op=collect` also recovers its partial streamed answer (`captureStatus: "incomplete"`, `observation.recovered: true`) while keeping the real `failed` outcome, never auto-retries or auto-integrates it, and flags partial file byte sizes (including size-0 files) in the decision brief; only an explicit `op=decide` or `op=retry` moves the graph on it.
 4. `op=decide` accepts or rejects with a reason.
 5. `op=next` again; repeat until the run is terminal, blocked, deferred or awaiting the user.
 

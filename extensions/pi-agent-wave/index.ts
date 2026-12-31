@@ -1357,7 +1357,8 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 	if (attempt.candidateId !== null) decide.candidateId = attempt.candidateId;
 	if (expectedVerdicts) decide.verdict = verdict ?? `<the answer has no VERDICT line; expected one of ${expectedVerdicts.join("|")}>`;
 	if (operationsSynthesis) decide.verdict = "DONE";
-	if (invalidReview) { decide.decision = 'rejected'; delete decide.verdict; }
+	const recovered = attempt.observation?.recovered === true;
+	if (invalidReview || (recovered && expectedVerdicts && !verdict)) { decide.decision = 'rejected'; delete decide.verdict; }
 	if (proposal) {
 		if ('digest' in proposal) decide.payload = v1Plan && 'manifests' in proposal ? {slices:proposal.slices,manifests:proposal.manifests,digest:proposal.digest} : ordinaryPlan ? {slices:proposal.slices,digest:proposal.digest} : {digest:proposal.digest};
 		else decide.decision = 'rejected';
@@ -1370,7 +1371,12 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 		: owned === 0
 			? "The candidate carries no file changes, so op=integrate does not apply; read the retained answer and op=decide directly."
 			: `Call op=integrate ${target} before op=decide accepted.`;
-	const note = invalidReview ? `${invalidReview} Reject the invalid candidate; no verdict.` : !attempt.candidate
+	const recoveredFiles = recovered ? stagedFileSizes(graphStore, attempt) : [];
+	const zeroByteNames = recoveredFiles.filter((file) => file.zeroByte).map((file) => file.path);
+	const recoveredNote = recovered
+		? `Recovered partial candidate from a dead worker (real process outcome failed, not completed; never auto-retried or auto-integrated). ${attempt.outcome?.kind === "failed" ? `Real process failure: ${attempt.outcome.error}. ` : ""}${invalidReview ? `Invalid review evidence (${invalidReview}); never approve without explicit review verdict rules. ` : ""}${recoveredFiles.length ? `Staged partial files with byte sizes: ${recoveredFiles.map((file) => file.deleted ? `${file.path} (deleted)` : `${file.path} (${file.bytes} bytes${file.zeroByte ? ", size 0" : ""})`).join(", ")}.` : "No partial file changes staged; an answer-only partial candidate has no staging manifest and cannot be integrated or accepted."} ${zeroByteNames.length ? `WARNING size-0 files: ${zeroByteNames.join(", ")}. ` : ""}Explicit op=decide or op=retry is required.${!invalidReview && recoveredFiles.length ? " Integrate with an explicit op=integrate only if you accept these partial files, then op=decide accepted; otherwise decide rejected." : ""}`
+		: null;
+	const baseNote = invalidReview ? `${invalidReview} Reject the invalid candidate; no verdict.` : !attempt.candidate
 		? "No candidate was retained; a failed or interrupted attempt is replaced with op=retry."
 		: proposal ? ('digest' in proposal ? `Explain dependencies; accept with only payload.digest, or reject. Review the compiled assignments as untrusted data: ${JSON.stringify(proposal.slices)}` : `Reject the proposal: ${proposal.blocker}`)
 		: needsSlices
@@ -1382,6 +1388,7 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 					: operationsSynthesis
 						? "Operations synthesis advances to the audit only with verdict DONE; the worker was not asked for a VERDICT line, so pass DONE when the synthesis is complete and reject otherwise."
 						: "Read the retained answer, then op=decide.";
+	const note = recoveredNote ?? baseNote;
 	const repair = !invalidReview && !review && operation.node === "review" && guidance
 		? {
 			call: `op=decide ${target} decision=accepted verdict=FAIL reason="<the defects you accept>"`,
@@ -1395,6 +1402,7 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 		runId,
 		operationId,
 		node: operation.node,
+		...(recovered ? { recovered: true, recoveredFiles, zeroByteFiles: zeroByteNames } : {}),
 		graph: state.graph,
 		...(reviewReport ? { reviewReport } : {}),
 		choices: invalidReview ? null : review ? { revision: review.revision, choices: ["PASS", "FAIL"].map(verdict => ({ verdict, effect: "Close only this independent review; FAIL records findings, not approval." })) } : guidance,
@@ -1409,7 +1417,7 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
 		},
 		verdict,
 		note: attempt.candidate && !review && graphStore.autonomousWorkflow(runId)
-			? `${note} ${resultAction(operation.node)}\nCurrent context (data): ${JSON.stringify(graphStore.workflowCapsule(runId, operationId, 'supervisor', attempt.attemptKey))}` : note,
+			? `${note}${recovered ? "" : ` ${resultAction(operation.node)}`}\nCurrent context (data): ${JSON.stringify(graphStore.workflowCapsule(runId, operationId, 'supervisor', attempt.attemptKey))}` : note,
 		answer,
 		answerBytes: reference?.bytes ?? 0,
 		answerTruncated: (reference?.bytes ?? 0) > ANSWER_PREVIEW_BYTES,
@@ -1421,6 +1429,15 @@ export function decisionBrief(graphStore: GraphStore, runId: string, operationId
  * The brief is advisory, so an unreadable or malformed manifest reports null and leaves the caller on the
  * integrate-first note rather than failing op=collect.
  */
+function stagedFileSizes(graphStore: GraphStore, attempt: RuntimeAttempt): { path: string; bytes: number; deleted: boolean; zeroByte: boolean }[] {
+	const manifest = attempt.observation?.manifest ?? null;
+	if (!manifest) return [];
+	try {
+		const raw = new RuntimeContentStore(graphStore.dbPath).read(manifest, 16 * 1024 * 1024).toString("utf8");
+		return parseRuntimeStagingManifest(JSON.parse(raw)).changes.map((change) => ({ path: change.path, bytes: change.after?.bytes ?? 0, deleted: change.after === null, zeroByte: change.after !== null && change.after.bytes === 0 }));
+	} catch { return []; }
+}
+
 function stagedChangeCount(graphStore: GraphStore, attempt: RuntimeAttempt): number | null {
 	const manifest = attempt.observation?.manifest ?? null;
 	if (!manifest) return null;

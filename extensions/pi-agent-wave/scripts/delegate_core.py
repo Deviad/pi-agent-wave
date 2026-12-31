@@ -2849,6 +2849,67 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
     return config
 
 
+def recover_partial_attempt(
+    run_dir: Path,
+    resource: dict[str, Any],
+    kind: str,
+    evidence_path: Path,
+    failure_reason: str,
+) -> bool:
+    """Best-effort partial settlement of a provably dead worker's retained public stream.
+
+    Only runs after `wait_for_settled_agent` failed to observe `worker-result.json`, never when the
+    worker is still alive, never for adaptive runs, and never overwrites an existing settlement.
+    """
+    try:
+        if evidence_path.exists() or "vm_adaptive" in resource:
+            return False
+        pid = resource.get("worker_pid")
+        worker_dead = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not process_alive(pid)
+        provider_cause = vm_provider_failure(resource) if resource.get("vm_request") else None
+        if not (worker_dead or provider_cause):
+            return False
+        if kind in ("coding", "operational") and resource.get("read_only") is True:
+            return False
+        source = worker_stream_source(resource)
+        if source is None or not Path(source).is_file():
+            return False
+        config = runtime_settle_config(resource, kind, None, evidence_path)
+        if resource.get("vm_request"):
+            config["vmProof"] = json.dumps({
+                "backend": "diskless-linux",
+                "revision": resource.get("base_revision") or "unknown",
+                "partialRecovery": True,
+            }, sort_keys=True)
+            if kind in ("coding", "operational"):
+                from vm_dispatch import partial_collect
+                try:
+                    partial = partial_collect(resource)
+                except Exception:
+                    partial = None
+                if isinstance(partial, dict) and partial.get("edits"):
+                    config["vmDelta"] = partial
+                    config["ownedPaths"] = list(partial["ownedPaths"])
+        config.pop("adaptiveAnswer", None)
+        config["recoverStreamPath"] = str(source)
+        config["recoverFailureReason"] = redact_failure_text(failure_reason).strip()[:1800] or "worker died before publishing worker-result.json"
+        settle_config = Path(str(resource["attempt_dir"])) / "runtime-settle-recover.json"
+        settle_config.parent.mkdir(parents=True, exist_ok=True)
+        write_private(settle_config, json.dumps(config, sort_keys=True) + "\n")
+        settled = run(
+            [NODE, "--experimental-strip-types", str(RUNTIME_SETTLE)],
+            env={**os.environ, "PI_RUNTIME_SETTLE_CONFIG": str(settle_config)},
+            check=False,
+        )
+        return (
+            settled.returncode == 0
+            and parse_json_action(settled.stdout, "runtime_settled") is not None
+            and evidence_path.is_file()
+        )
+    except Exception:
+        return False
+
+
 def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout_ms: int | None = None) -> dict[str, Any]:
     """Retain the worker's answer and audited changes first; close, verify and clean up afterwards.
 
@@ -2862,60 +2923,68 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
     node_name = str(resource.get("node"))
     kind = "coding" if node_name == "implement" else "operational" if node_name == "source_search" else "research"
     post_settlement_failures: list[str] = []
+    recovered = False
     try:
-        wait_for_settled_agent(run_dir, resource, wait_timeout_ms)
-        snapshot: Path | None = None
-        vm_delta = None
-        if resource.get('vm_request') and not evidence_path.exists():
-            from vm_dispatch import collect
-            try:
-                resource['vm_exclusions'], vm_delta = collect(resource)
-            except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
-                from vm_diagnostic import settlement_code
-                code = settlement_code(error) if isinstance(error, ValueError) else type(error).__name__
-                missing_execution = (isinstance(error, FileNotFoundError) and
-                                     error.filename == str(Path(resource['vm_request']).with_suffix('.execution')))
-                if 'vm_adaptive' in resource:
-                    cause = adaptive_provider_cause(resource, error)
-                else:
-                    cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
-                resource['vm_failure_category'] = vm_failure_category(resource, error, code, cause)
-                if code == 'verification.guest-rejected' and resource['vm_failure_category'] == code:
-                    resource['vm_verifier_guest'] = getattr(error, 'vm_guest_detail', None)
-                resource['vm_failure_secondary'] = (
-                    code if code == 'journal.ambiguous-launch'
-                    else 'call.deadline' if 'call.deadline' in getattr(error, 'secondary', ()) else None)
-                from vm_evidence import settlement_trace
-                resource['vm_settlement_trace'] = settlement_trace(error, code)
-                if 'vm_adaptive' not in resource or not cause or not publish_adaptive_failure(resource, error, cause, evidence_path):
-                    raise DelegateError(cause or f'VM settlement refused: {code}') from None
-        if kind in ("coding", "operational"):
-            if resource.get("read_only") is True:
-                raise DelegateError(f"{kind} settlement requires an owned-write attempt")
-            require_settlement_base(resource, kind)
-            if not resource.get('vm_request'):
-                snapshot = snapshot_agentfs_db(resource)
-        settle_config = Path(str(resource["attempt_dir"])) / "runtime-settle.json"
-        if not evidence_path.exists():
-            config = runtime_settle_config(resource, kind, snapshot, evidence_path)
-            if vm_delta is not None:
-                config['vmDelta'] = vm_delta
-                if 'renames' in (resource.get('vm_build') or {}):
-                    config['vmRenames'] = resource['vm_build']['renames']
-                if 'vm_adaptive' in resource:
-                    config['adaptiveAnswer'] = resource['vm_adaptive_answer']
-            write_private(settle_config, json.dumps(config, indent=2, sort_keys=True) + "\n")
-            settled = run([NODE, "--experimental-strip-types", str(RUNTIME_SETTLE)], env={**os.environ, "PI_RUNTIME_SETTLE_CONFIG": str(settle_config)}, check=False)
-            if settled.returncode != 0 or parse_json_action(settled.stdout, "runtime_settled") is None:
-                reason = f"runtime settlement failed: {redact_failure_text(settled.stderr[-FAILURE_DIAGNOSTIC_STDERR_BYTES:]) or settled.returncode}"
-                resource.setdefault("first_failure_reason", redact_failure_text(reason)[:2000])
-                rejection = parse_json_action(settled.stdout, "cache_rejected")
-                if rejection and snapshot and kind == "coding":
-                    try:
-                        resource["cache_evidence"] = str(retain_cache_rejection(resource, snapshot, rejection))
-                    except (OSError, ValueError, KeyError) as error:
-                        resource["cache_evidence_error"] = type(error).__name__
-                raise DelegateError(reason)
+        try:
+            wait_for_settled_agent(run_dir, resource, wait_timeout_ms)
+        except DelegateError as wait_error:
+            if recover_partial_attempt(run_dir, resource, kind, evidence_path, str(wait_error)):
+                recovered = True
+            else:
+                raise
+        if not recovered:
+            snapshot: Path | None = None
+            vm_delta = None
+            if resource.get('vm_request') and not evidence_path.exists():
+                from vm_dispatch import collect
+                try:
+                    resource['vm_exclusions'], vm_delta = collect(resource)
+                except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    from vm_diagnostic import settlement_code
+                    code = settlement_code(error) if isinstance(error, ValueError) else type(error).__name__
+                    missing_execution = (isinstance(error, FileNotFoundError) and
+                                         error.filename == str(Path(resource['vm_request']).with_suffix('.execution')))
+                    if 'vm_adaptive' in resource:
+                        cause = adaptive_provider_cause(resource, error)
+                    else:
+                        cause = vm_provider_failure(resource) if missing_execution or code == 'journal.ambiguous-launch' else None
+                    resource['vm_failure_category'] = vm_failure_category(resource, error, code, cause)
+                    if code == 'verification.guest-rejected' and resource['vm_failure_category'] == code:
+                        resource['vm_verifier_guest'] = getattr(error, 'vm_guest_detail', None)
+                    resource['vm_failure_secondary'] = (
+                        code if code == 'journal.ambiguous-launch'
+                        else 'call.deadline' if 'call.deadline' in getattr(error, 'secondary', ()) else None)
+                    from vm_evidence import settlement_trace
+                    resource['vm_settlement_trace'] = settlement_trace(error, code)
+                    if 'vm_adaptive' not in resource or not cause or not publish_adaptive_failure(resource, error, cause, evidence_path):
+                        raise DelegateError(cause or f'VM settlement refused: {code}') from None
+            if kind in ("coding", "operational"):
+                if resource.get("read_only") is True:
+                    raise DelegateError(f"{kind} settlement requires an owned-write attempt")
+                require_settlement_base(resource, kind)
+                if not resource.get('vm_request'):
+                    snapshot = snapshot_agentfs_db(resource)
+            settle_config = Path(str(resource["attempt_dir"])) / "runtime-settle.json"
+            if not evidence_path.exists():
+                config = runtime_settle_config(resource, kind, snapshot, evidence_path)
+                if vm_delta is not None:
+                    config['vmDelta'] = vm_delta
+                    if 'renames' in (resource.get('vm_build') or {}):
+                        config['vmRenames'] = resource['vm_build']['renames']
+                    if 'vm_adaptive' in resource:
+                        config['adaptiveAnswer'] = resource['vm_adaptive_answer']
+                write_private(settle_config, json.dumps(config, indent=2, sort_keys=True) + "\n")
+                settled = run([NODE, "--experimental-strip-types", str(RUNTIME_SETTLE)], env={**os.environ, "PI_RUNTIME_SETTLE_CONFIG": str(settle_config)}, check=False)
+                if settled.returncode != 0 or parse_json_action(settled.stdout, "runtime_settled") is None:
+                    reason = f"runtime settlement failed: {redact_failure_text(settled.stderr[-FAILURE_DIAGNOSTIC_STDERR_BYTES:]) or settled.returncode}"
+                    resource.setdefault("first_failure_reason", redact_failure_text(reason)[:2000])
+                    rejection = parse_json_action(settled.stdout, "cache_rejected")
+                    if rejection and snapshot and kind == "coding":
+                        try:
+                            resource["cache_evidence"] = str(retain_cache_rejection(resource, snapshot, rejection))
+                        except (OSError, ValueError, KeyError) as error:
+                            resource["cache_evidence_error"] = type(error).__name__
+                    raise DelegateError(reason)
     except DelegateError as error:
         resource.setdefault("first_failure_reason", redact_failure_text(str(error))[:2000])
         cleanup_failures = abort_acpx_attempt(run_dir, resource)

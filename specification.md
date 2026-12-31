@@ -1621,18 +1621,12 @@ candidate (`retain_incomplete_capture`), writes a failure bundle when there is n
 `postSettlementFailures`. A failure after content retention is reported, never used to discard the
 candidate.
 
-**Recorded 2026-10-03, not yet implemented** (`tasks/handoff-durable-worker-record.md` §4):
-settlement gains a recovery branch for an attempt whose worker is not alive and whose
-`worker-result.json` is absent or unparseable — the file `acpx-worker.ts` writes only at the end of
-a prompt run, so a worker killed mid-turn writes none. The branch replays the retained
-`runtime-output/worker.stdout.ndjson` through `lib/runtime-capture.ts:RuntimePublicCapture` and
-settles from the replayed summary: the outcome stays the real process failure, a non-empty replayed
-answer is retained as a candidate with `captureStatus: "incomplete"` and an explicit recovered
-marker, and an empty replay stays the transient `worker-empty-answer` failure. A `VERDICT:` line is
-honored only when the worker itself wrote it; recovery never fabricates one, so a positive semantic
-verdict still never originates from the runtime. Recovery is reachable only through `op=collect`,
-adds no verb, and needs no schema change. It depends on §5.1's durable run root: without it there is
-nothing left to replay.
+**Partial-capture recovery after worker death** (`tasks/handoff-durable-worker-record.md` §4.6, implemented 2026-12-31 for VM-only attempts). Settlement (`scripts/delegate_core.py:settle_runtime_attempt`, reached only via `op=collect` → `delegate.ts wait`; `op=watch` is read-only and never recovers, and no verb is added) gains a recovery branch for an attempt whose recorded worker process is provably gone (`worker_pid` not alive, or recorded exit proof) and whose `worker-result.json` is absent or unparseable — `acpx-worker.ts` writes that file only at the end of a prompt run, so a worker killed mid-turn writes none. It requires §5.1's durable run root. Adaptive attempts (`vm_adaptive`) are excluded because adaptive answers are assembled from verified step outputs, never partial text. The branch replays the retained `worker.stdout.ndjson` through `lib/runtime-capture.ts:RuntimePublicCapture` and writes `evidence.json` atomically (mode 0600, exclusive link) before session close and teardown:
+
+- The outcome stays `failed` with the real process failure reason (`worker-empty-answer` when the replayed answer is empty, in which case no candidate is retained). `observation.captureStatus` is never `complete` (`incomplete` or `empty`), and `observation.recovered` is `true` only when set, so historical observations parse and serialize unchanged with no schema migration.
+- A non-empty replayed answer is retained as a candidate (`research`, `coding` or `operational`) with `captureStatus: "incomplete"` and `recovered: true`. A `VERDICT:` line is honored only when the worker itself wrote it: `checkedReview` still runs `validateReview` and `decideRuntimeCandidate` still checks `REVISION:`/`VERDICT:` and verdict gates, and `decisionBrief` steers a recovered review without a verdict to `decision: "rejected"`. Recovery never fabricates a verdict, so a positive semantic verdict still never originates from the runtime.
+- For owned non-adaptive coding/operational attempts, partial file edits come only from an already-stopped, checksum-authenticated VM journal inventory (`vm_dispatch.partial_collect`: never launches a VM, never runs guest checks, never opens guest-named paths on the host, filters to owned `stopped_tree`-valid paths). Staging runs through `stageVmDelta` inside a non-fatal try/catch; if staging fails, the answer is still retained and the attempt still settles `failed` with the recovered answer attached and `observation.manifest: null` (an answer-only coding candidate cannot be integrated or accepted). Retention precedes everything.
+- A recovered candidate is an image of the instant of death, not finished work: it is never auto-retried (`canRetryFailedAttempt` refuses attempts with a retained candidate) and never auto-integrated. `op=integrate` is never called by recovery and `decideRuntimeCandidate` requires an explicit `op=decide` (and an applied integration for coding candidates with staged changes). `decisionBrief` marks the candidate partial, names the real failure reason, and returns `recoveredFiles` with each staged file's byte size and `zeroByte` flag, a `zeroByteFiles` list of size-0 paths, and note warnings for size-0 files. Non-VM attempts recover answer text only and never read host AgentFS deltas or launch AgentFS during recovery (`snapshotPath` stays `null` and their manifest is `null`); partial file staging is VM-journal only (operator decision 2026-12-31, `m09042`). Explicit `op=retry` remains available.
 
 ### 5.6 Process outcome capture
 

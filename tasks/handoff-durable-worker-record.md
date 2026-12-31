@@ -349,30 +349,47 @@ Option (a), triggered only by `op=collect`. No new operator verb.
 
 ### 4.6 Acceptance criteria
 
-- [ ] A worker killed mid-answer settles through `op=collect` with its partial answer retained as a
+- [x] A worker killed mid-answer settles through `op=collect` with its partial answer retained as a
   candidate. Proof: an end-to-end test that launches a fake ACPX worker, kills it after it has
   emitted answer chunks, runs `collect`, and asserts a retained candidate whose content matches the
   emitted text and whose observation reports `captureStatus: "incomplete"` and the recovered marker.
-- [ ] The recorded outcome still reflects the real process failure, and the operation does not
+- [x] The recorded outcome still reflects the real process failure, and the operation does not
   advance on it. Proof: the same test asserts the attempt's outcome and that the graph state is
   unchanged until an explicit `op=decide` or `op=retry`.
-- [ ] A recovered answer with no `VERDICT:` line parks a verdict node instead of advancing it, and
+- [x] A recovered answer with no `VERDICT:` line parks a verdict node instead of advancing it, and
   one that contains the line is honored as the worker's own statement. Proof: two cases in a focused
   test over the verdict extraction path.
-- [ ] A killed worker that emitted no answer text still settles as the existing transient
+- [x] A killed worker that emitted no answer text still settles as the existing transient
   `worker-empty-answer` failure, with no candidate. Proof: a case in the same test.
-- [ ] Recovery is reachable only through `op=collect`; no new verb and no change to `op=watch`'s
+- [x] Recovery is reachable only through `op=collect`; no new verb and no change to `op=watch`'s
   read-only contract. Proof: the tool-surface test that already pins the verb list.
-- [ ] The decision brief names a recovered candidate as partial. Proof: an assertion on the brief
+- [x] The decision brief names a recovered candidate as partial. Proof: an assertion on the brief
   text in the collect test.
-- [ ] A recovered coding candidate is snapshotted and staged from a SIGKILLed session, is never
+- [x] A recovered coding candidate is snapshotted and staged from a SIGKILLed session, is never
   integrated without an explicit `op=decide`, and its brief lists each recovered file with its byte
-  size and flags a size-0 file. Proof: a test over a real AgentFS session killed mid-write (the
-  `midwrite-probe.py` shape in `agent-output/durable-worker-record-20261003/`), asserting the staged
-  changes, the size-0 flag when present, and that no integration journal entry exists before the
-  decision. If the host refuses AgentFS, record the blocker here rather than faking the delta.
-- [ ] `specification.md` §5.5 describes the recovery branch; the README states that a dead worker's
+  size and flags a size-0 file. Proof (VM-only scope per operator 2026-12-31 `m09042`):
+  `test/recovered-partial-settlement.test.ts` "Box 7 (VM journal)..." kills a real fake-ACPX coding
+  worker mid-answer with real `SIGKILL`, supplies an already-stopped checksum-authenticated VM
+  journal inventory (built by `vm.replay.recover` with an injected stopped tree, no VM launched),
+  and asserts `stageVmDelta` staging (`pkg/always-empty.txt` at 0 bytes, `pkg/stable.txt` at exact
+  byte size), `recoveredFiles` sizes/`zeroByte` flags, the `zeroByteFiles` list and `WARNING size-0
+  files` in the brief, that `runtime_integrations` is empty before an explicit `op=integrate`, and
+  that even explicit `op=integrate` (`integration.state: "applied"`) never advances the graph until
+  an explicit `op=decide`. The original host-AgentFS `midwrite-probe.py` proof shape is superseded
+  and NOT claimed run: on 2026-12-31 the operator explicitly rejected host AgentFS for recovery
+  (`m09042`: "did you use agentfs? Because we decided not to use that."), so non-VM attempts recover
+  answer text only and recovery never calls `snapshot_agentfs_db` or `stageRuntimeAgentFs`.
+- [x] `specification.md` §5.5 describes the recovery branch; the README states that a dead worker's
   partial answer is recoverable through `collect`.
+
+### 4.6 Implementation evidence (recorded 2026-12-31, VM-only partial recovery)
+
+- **Recovery entry (collect-only):** `settle_runtime_attempt` (`scripts/delegate_core.py`) delegates to `recover_partial_attempt` only when `worker_pid` is provably dead (or SIGKILL exit proof), `worker_result` is absent/unparseable, and the attempt is non-adaptive (`kind` `research` or `coding` — adaptive excluded explicitly). `op=watch` and `decisionBrief` never recover; the tool's 15-verb list is unchanged. Replay uses `RuntimePublicCapture` over `runtime-output/worker.stdout.ndjson` and atomically publishes mode-0600 exclusive-linked `evidence.json` before session close and cleanup (run-dir removal tolerates missing cleanup proof for a killed worker).
+- **Outcome, verdict and graph gates:** `settleRecoveredWorker` (`scripts/runtime-settle.ts`) records real `failed` outcome (`worker-empty-answer` error and no candidate when answer empty), `captureStatus: "incomplete"`, `recovered: true`. `store.ts:settleRuntimeAttempt` accepts settlement for a `failed` attempt only when `observation.recovered === true` (or exact `worker-empty-answer` with no candidate). `canRetryFailedAttempt` refuses attempts with a retained candidate so they are never auto-retried (explicit `op=retry` still works). `decisionBrief` (`index.ts`) marks the brief partial (`recovered: true`), steers missing-`VERDICT` verdict nodes to `decide.rejected` (deleting `verdict`), honors a worker-written valid `VERDICT` line via normal `checkedReview`/`decide` gates, and advances only through explicit `op=decide`.
+- **VM-only file staging (no host AgentFS):** `vm_dispatch.partial_collect(resource)` opens the journal SQLite file read-only (`mode=ro`), verifies `phase == 'stopped'`, `checksum == digest(binding, tree)`, matching `attempt`/`revision` and non-`readOnly` flags, and filters to `owned` `stopped_tree`-valid paths — never launching a VM, never running guest checks, never touching guest-named host paths. Staging uses `stageVmDelta` inside a non-fatal try/catch: on failure `manifest` is `null` and the answer-only candidate still settles `failed`. Host AgentFS delta reading (`snapshot_agentfs_db` branch in `recover_partial_attempt`) and `stageRuntimeAgentFs` in `settleRecoveredWorker` were explicitly removed per operator `m09042`.
+- **Tests and evidence:** `extensions/pi-agent-wave/test/recovered-partial-settlement.test.ts` (6 tests, VM-only) passes 6/6. Cases cover real SIGKILLed fake-ACPX research workers with exact retained partial text and `captureStatus: "incomplete"` / `recovered: true` and real `failed` outcome, empty-answer `worker-empty-answer` with no candidate, Box 3 verdict park vs worker-written `GREEN` honored, unchanged 15-verb tool surface with `op=watch` read-only, VM-journal partial staging plus non-fatal staging-failure fallback (`manifest: null` answer-only candidate), and Box 7 size-0/byte-size flags (`zeroByteFiles`) plus explicit-only integration/decision.
+- **Gates:** `npm run typecheck` pass; `git diff --check` clean; full isolated suite `scripts/test-isolated.sh` exit 0 (1845 tests, 115 suites, 1838 pass, 0 fail, 7 skips — all 7 are known opt-in/host skips (2 pinned-VM-image write-fix checks, 2 `# SKIP` Python seal/revoke cases, live preflight `PI_RUN_LIVE_PREFLIGHT`, real Herdr tabs, and M30 packaged Coder needing `WAVE_TEST_IMAGE_DIR`/`WAVE_TEST_RUNTIME_DIR`); our new test file had 0 skips — scratch removed `(pass)`). Private evidence: `agent-output/durable-issue2/evidence.md`.
+- **Not claimed:** no paid live provider calls, no real VM boot / offline VM gate (`test-vm.sh`), and no host AgentFS session test (excluded by operator instruction `m09042`). Box 7's original host-AgentFS proof shape is explicitly marked superseded above, not silently claimed.
 
 ## 4a. Issue 3 — the package's SQLite wrapper ignores `readonly`
 

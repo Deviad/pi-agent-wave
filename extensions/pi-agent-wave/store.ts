@@ -1563,7 +1563,7 @@ export class GraphStore {
 		this.checkReview(attempt.runId);
 		const row = this.db.query<{examined_revision:string|null},[string]>('SELECT examined_revision FROM runtime_attempts WHERE attempt_key=?').get(attempt.attemptKey);
 		if (this.workspaceModel(attempt.runId) === 'branch' && row?.examined_revision !== context.revision) throw new Error('[review_report] stale branch revision');
-		if (attempt.candidate?.kind !== 'research' || !attempt.candidate.answer || attempt.observation?.captureStatus !== 'complete') throw new Error('[review_report] incomplete capture');
+		if (attempt.candidate?.kind !== 'research' || !attempt.candidate.answer || (attempt.observation?.captureStatus !== 'complete' && attempt.observation?.recovered !== true)) throw new Error('[review_report] incomplete capture');
 		return validateReview(new RuntimeContentStore(this.dbPath).read(attempt.candidate.answer, 32768), context);
 	}
 
@@ -3366,7 +3366,7 @@ export class GraphStore {
 				this.event({ runId: run.id, type: "startup_failure_repeated", node: operation.node, operationId: operation.id, agentId: previous?.agentId ?? undefined, fromAgent: role, toAgent: "user", replyTo: "user", payload: { ...policyFields(operation.model_attempt, operation.transient_attempts, classification.reason, null), classification: classification.reason, error, evidenceDirectories, attemptKey: previous?.attemptKey ?? null } });
 				return result(null, classification.reason, true);
 			}
-			if (classification.kind === "transient" && operation.transient_attempts < 3) {
+			if ((classification.kind === "transient" || (previous?.observation?.recovered === true && !automatic && !input.approved)) && operation.transient_attempts < 3) {
 				const attempt = operation.transient_attempts + 1;
 				const retryReason = input.retryReason?.trim() || classification.reason;
 				const delayMs = retryDelayMs(operation.transient_attempts, this.random);
@@ -3559,6 +3559,7 @@ export class GraphStore {
 
 	/** Read-only recovery hint; the retry transaction rechecks the frozen budget. */
 	canRetryFailedAttempt(runId: string, operation: OperationRow, error: string): boolean {
+		if (this.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM runtime_attempts WHERE operation_id=? AND superseded_at IS NULL AND candidate_json IS NOT NULL").get(operation.id)?.n) return false;
 		const failure = classifyFailure(error);
 		if (failure.kind !== "transient") return false;
 		if (failure.reason === "worker-startup-failure" && operation.classifier_reason === failure.reason && operation.last_error && startupFailureSignature(operation.last_error) === startupFailureSignature(error)) return false;

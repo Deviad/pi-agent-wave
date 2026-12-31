@@ -394,6 +394,76 @@ def adaptive_binding(spec):
     return digest(spec)
 
 
+def partial_collect(resource):
+    """Read only an already-stopped authenticated journal inventory for dead-worker partial recovery.
+
+    Never boots a VM, never runs guest checks, never resolves or mutates the journal and never opens a
+    guest-named path on the host. Returns a vmDelta-shaped dict or None when no owned edit exists.
+    """
+    import sqlite3
+    from stopped_tree import encode_file, source_bytes, valid
+    from vm.replay import digest
+
+    request_path = Path(resource['vm_request'])
+    spec = json.loads(request_path.read_bytes())
+    if (spec.get('attempt') != resource['acpx_attempt_key']
+            or spec.get('revision') != resource['base_revision']
+            or spec.get('readOnly') or resource.get('read_only')
+            or 'adaptive' in spec or 'vm_adaptive' in resource):
+        raise ValueError('partial recovery requires non-adaptive owned VM attempt')
+    owned = sorted(str(root) for root in spec.get('owned', []))
+    if not owned:
+        raise ValueError('partial recovery requires explicit owned roots')
+    db_path = request_path.with_suffix('.db')
+    if not db_path.is_file():
+        raise ValueError('no stopped VM journal')
+    conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        row = conn.execute('SELECT binding, phase, tree, checksum FROM fixture WHERE id=1').fetchone()
+    finally:
+        conn.close()
+    if not row or row[1] != 'stopped' or row[2] is None:
+        raise ValueError('journal has no stopped inventory')
+    binding, _, tree_json, checksum = row
+    exec_path = request_path.with_suffix('.execution')
+    exec_request = json.loads(exec_path.read_bytes())
+    expected_binding = digest('vm-v3-authenticated', json.dumps(exec_request, sort_keys=True))
+    if binding != expected_binding or checksum != digest(binding, tree_json):
+        raise ValueError('journal checksum or binding mismatch')
+    tree = json.loads(tree_json)
+    if not isinstance(tree, dict):
+        raise ValueError('journal inventory is not an object')
+    source = spec.get('source') or {}
+    edits = {}
+    for path, encoded in sorted(tree.items()):
+        if encoded is None or not isinstance(encoded, str):
+            continue
+        if not valid(path):
+            raise ValueError('unsafe path in partial inventory')
+        parts = path.lower().split('/')
+        if '__pycache__' in parts or path.lower().endswith(('.pyc', '.pyo')):
+            continue
+        if not any(path == root or path.startswith(root + '/') for root in owned):
+            continue
+        data = base64.b64decode(encoded, validate=True)
+        if len(data) > 4 * 1024 * 1024:
+            continue
+        if path in source and data == source_bytes(source[path]):
+            continue
+        edits[path] = encode_file(data)
+    if not edits or len(edits) > 128:
+        return None
+    return {
+        'attemptKey': spec['attempt'],
+        'baseRevision': spec['revision'],
+        'ownedPaths': owned,
+        'edits': edits,
+        'excluded': [],
+        'policy': spec['policy'],
+        'inputsDigest': hashlib.sha256(json.dumps(spec.get('inputs', {}), sort_keys=True).encode()).hexdigest(),
+    }
+
+
 def collect(resource):
     path = Path(resource['vm_request'])
     spec = json.loads(path.read_bytes())

@@ -81,6 +81,8 @@ export interface RuntimeObservation {
 	readonly captureStatus: "complete" | "incomplete" | "empty";
 	/** Staging manifest retained among a coding candidate's artifacts, when one was produced. */
 	readonly manifest: RuntimeContent | null;
+	/** Set only when a dead worker's stream was replayed into a partial candidate; omitted on every ordinary observation. */
+	readonly recovered?: true;
 }
 
 export interface RuntimeSettlementInput {
@@ -291,7 +293,7 @@ export function parseRuntimeObservation(value: unknown): RuntimeObservation {
 	if (status !== "complete" && status !== "incomplete" && status !== "empty") throw new Error("invalid runtime capture status");
 	if (input.requestId !== null && typeof input.requestId !== "string") throw new Error("invalid runtime request id");
 	const proof = input.buildProof === undefined ? {} : { buildProof: parseBuildProof(input.buildProof) };
-	return { ...proof, sessionId: nonempty(input.sessionId), requestId: input.requestId, sessionOrigin: origin, captureStatus: status, manifest: input.manifest === null || input.manifest === undefined ? null : parseRuntimeContent(input.manifest) };
+	return { ...proof, sessionId: nonempty(input.sessionId), requestId: input.requestId, sessionOrigin: origin, captureStatus: status, manifest: input.manifest === null || input.manifest === undefined ? null : parseRuntimeContent(input.manifest), ...(input.recovered === true ? { recovered: true as const } : {}) };
 }
 
 export function parseRuntimeDecisionKind(value: unknown): RuntimeDecisionKind {

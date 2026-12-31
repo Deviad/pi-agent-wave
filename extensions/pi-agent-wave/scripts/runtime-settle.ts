@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { DEFAULT_DB_PATH } from "../store.ts";
 import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { type RuntimeStagingInput, stageRuntimeAgentFs, stageVmDelta } from "../lib/runtime-staging.ts";
+import { RuntimePublicCapture } from "../lib/runtime-capture.ts";
 import { parseRuntimeCandidate, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeCandidate, type RuntimeCheckpoint, type RuntimeContent, type RuntimeObservation, type RuntimeOutcome } from "../lib/runtime-results.ts";
 import { isAbsolute, relative } from "node:path";
 
@@ -33,6 +34,9 @@ export interface RuntimeSettleConfig {
 	readonly vmRenames?: unknown;
 	readonly adaptiveAnswer?: string;
 	readonly vmProof?: string;
+	/** Dead-worker partial recovery: replay this retained ACPX stream instead of reading worker-result.json or an overlay. */
+	readonly recoverStreamPath?: string;
+	readonly recoverFailureReason?: string;
 	/** Accepted postimages projected into this attempt; staging compares a second write against them. */
 	readonly vmAppliedBase?: readonly { readonly path: string; readonly revision: string; readonly text: string }[];
 	/** A home run (workspace mode `home`) owns its whole working directory; see runtime-staging.ts. */
@@ -65,8 +69,9 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 	if (value.snapshotPath !== null && typeof value.snapshotPath !== "string") throw new Error("runtime settle config snapshotPath must be a path or null");
 	if (value.vmProof !== undefined || value.vmDelta !== undefined) {
 		if (typeof value.vmProof !== "string" || value.snapshotPath !== null || value.ownWholeBase ||
-			(value.kind !== "research" ? value.readOnly || !isRecord(value.vmDelta) : !value.readOnly || value.vmDelta !== undefined)) throw new Error("invalid VM settlement configuration");
-	} else if ((value.kind === "coding" || value.kind === "operational") && (value.readOnly || value.snapshotPath === null)) throw new Error(`${value.kind} settlement requires an owned-write AgentFS snapshot`);
+			(value.kind !== "research" ? (value.recoverStreamPath !== undefined ? value.readOnly : value.readOnly || !isRecord(value.vmDelta)) : !value.readOnly || value.vmDelta !== undefined)) throw new Error("invalid VM settlement configuration");
+	} else if ((value.kind === "coding" || value.kind === "operational") && (value.readOnly || (value.snapshotPath === null && value.recoverStreamPath === undefined))) throw new Error(`${value.kind} settlement requires an owned-write AgentFS snapshot`);
+	if (value.recoverStreamPath !== undefined && (typeof value.recoverStreamPath !== "string" || !value.recoverStreamPath.trim() || typeof value.recoverFailureReason !== "string" || !value.recoverFailureReason.trim())) throw new Error("invalid recovery stream configuration");
 	if (value.dbPath !== undefined && typeof value.dbPath !== "string") throw new Error("runtime settle config dbPath must be a string");
 	if (value.ownWholeBase !== undefined && typeof value.ownWholeBase !== "boolean") throw new Error("runtime settle config ownWholeBase must be a boolean");
 	if (value.ownWholeBase === true && value.kind !== "coding") throw new Error("whole-base ownership is only for coding settlement in a home run");
@@ -86,6 +91,7 @@ export function parseRuntimeSettleConfig(value: unknown): RuntimeSettleConfig {
 		evidencePath: resolve(text(value.evidencePath, "evidencePath")), dbPath: value.dbPath === undefined ? undefined : resolve(value.dbPath),
 		ownWholeBase: value.ownWholeBase === true,
 		vmProof: value.vmProof === undefined ? undefined : text(value.vmProof, "vmProof"),
+		...(value.recoverStreamPath !== undefined ? { recoverStreamPath: resolve(value.recoverStreamPath as string), recoverFailureReason: value.recoverFailureReason as string } : {}),
 		...(vmAppliedBase ? { vmAppliedBase } : {}),
 	};
 }
@@ -114,6 +120,7 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit
 	// here, by name, rather than after parsing an answer that a retry will then have to re-settle.
 	const dbPath = config.dbPath ?? process.env.DELEGATE_GRAPH_DB ?? DEFAULT_DB_PATH;
 	const content = new RuntimeContentStore(dbPath);
+	if (config.recoverStreamPath) return settleRecoveredWorker(config, content);
 	const result: unknown = JSON.parse(readFileSync(config.workerResultPath, "utf8"));
 	if (!isRecord(result) || result.schemaVersion !== 2 || result.resultContract !== "runtime-v1") throw new Error("runtime settlement requires a schema 2 runtime-v1 worker result");
 	if (result.attemptKey !== config.attemptKey) throw new Error("worker result attempt does not match the settling attempt");
@@ -181,6 +188,69 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit
  * absence rather than a truncated record; a retained answer or staged file is content-addressed and
  * simply re-retained on replay. An existing complete record for the same attempt is left untouched.
  */
+/**
+ * Replays a dead worker's public ACPX stream into a point-in-time partial candidate. The outcome stays
+ * `failed` for the real process failure, the capture status is never `complete`, and file staging is
+ * best-effort: a partial file-set that cannot be staged never discards an already-retained answer.
+ */
+export function settleRecoveredWorker(config: RuntimeSettleConfig, content: RuntimeContentStore): RuntimeSettlementEvidence {
+	const streamBytes = readFileSync(config.recoverStreamPath as string);
+	const chunks: string[] = [];
+	const capture = new RuntimePublicCapture({ attemptKey: config.attemptKey, sessionId: "recovered", requestId: null }, (text) => { chunks.push(text); });
+	capture.write(streamBytes);
+	const summary = capture.finish();
+	const text = chunks.join("");
+	const answer = text.trim().length ? content.retain(Buffer.from(text, "utf8")) : null;
+	let manifest: RuntimeContent | null = null;
+	let files: readonly RuntimeContent[] = [];
+	if (answer && config.kind !== "research" && config.vmDelta !== undefined) {
+		try {
+			const staged = stageVmDelta(config, config.vmDelta, content);
+			manifest = staged.manifest;
+			files = staged.files;
+		} catch {
+			manifest = null;
+			files = [];
+		}
+	}
+	const baseRevision = config.baseRevision;
+	let candidate: RuntimeCandidate | null = null;
+	if (answer) {
+		if (config.kind === "research") candidate = parseRuntimeCandidate({ kind: "research", answer, sources: [] });
+		else if (config.kind === "coding") candidate = parseRuntimeCandidate({ kind: "coding", answer, artifacts: manifest ? [manifest, ...files] : [], baseRevision });
+		else candidate = parseRuntimeCandidate({ kind: "operational", answer, artifacts: manifest ? [manifest, ...files] : [], baseRevision, checkpoint: null });
+	}
+	const reason = config.recoverFailureReason as string;
+	const outcome = parseRuntimeOutcome({
+		kind: "failed",
+		exitCode: null,
+		error: candidate ? reason : "worker exited without a candidate",
+	});
+	const observation = parseRuntimeObservation({
+		sessionId: summary.sessionId || "recovered",
+		requestId: summary.requestId,
+		sessionOrigin: summary.sessionOrigin,
+		captureStatus: summary.captureStatus === "complete" ? "incomplete" : summary.captureStatus,
+		manifest: candidate && manifest ? manifest : null,
+		recovered: true,
+	});
+	const evidence: RuntimeSettlementEvidence = {
+		schemaVersion: 1,
+		resultContract: "runtime-v1",
+		attemptKey: config.attemptKey,
+		outcome,
+		candidate,
+		observation,
+		answer,
+		stagedFiles: files.length,
+		diagnostics: [...summary.diagnostics, reason],
+		...(config.vmProof ? { vmProof: config.vmProof } : {}),
+	};
+	publishEvidence(config.evidencePath, evidence);
+	return evidence;
+}
+
+
 function publishEvidence(evidencePath: string, evidence: RuntimeSettlementEvidence): void {
 	const dir = dirname(evidencePath);
 	const stalePrefix = `${basename(evidencePath)}.tmp-`;
