@@ -2,7 +2,9 @@
 
 ## Introduction
 
-**Status: proposed, not implemented.** Written 2026-12-17 against `f8d6f15` on `main`. It replaces `tasks/prd-escape-safe-worker-dispatch.md`, which targeted Herdr `pane run` and would not have fixed the symptom below.
+**Status: implemented and shipped.**
+
+> **2026-12-31 status audit (offline, HEAD `24706abbeff7e79767c38b933de6b8128e3921bf`):** Status corrected from the 2026-12-17 proposal. Wave no longer calls `pi.sendUserMessage`: worker-result wake-ups, both contracts and the `/graph resume` prompt are `pi.sendMessage` custom messages (`customType: "delegate-graph"`, `lib/supervisor-messages.ts`). They never enter the `Follow-up:` list and are never recalled to the editor by Escape or Up-arrow; a dropped wake-up is resubmitted once and then held for the operator's next prompt; nothing is submitted during compaction. Fresh offline verification on this revision: `node --experimental-strip-types --test test/supervisor-message-delivery.test.ts test/supervisor-messages.test.ts test/capability-output-tools.test.ts test/capability-input.test.ts` passed 59/59 (0 failed, 0 skipped); automatic-collection custom-message tests also passed (`node-wake-extra.log`, 80 pass / 80 tests). All 84 checkboxes in this document were already `[x]` (0 unchecked). The proposal text below is kept as historical record as of 2026-12-17. Written 2026-12-17 against `f8d6f15` on `main`. It replaces `tasks/prd-escape-safe-worker-dispatch.md`, which targeted Herdr `pane run` and would not have fixed the symptom below.
 
 Wave talks to the supervising model by sending it messages. Today all four kinds are sent with `pi.sendUserMessage`, so Pi treats them as text the operator typed:
 

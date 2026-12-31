@@ -24,36 +24,48 @@ Implement in order inside each phase. One story per reviewable change. Each stor
 
 **Description:** As a coder I want direct access to approved input text so that I can reserve checks for verification.
 
-- [ ] M01: expose a separate input inventory and paged `read_input`; reconstruct both fixtures exactly, preserving the existing `/inputs` files and all check slots.
-- [ ] M02: reject forged keys, modified data and invalid cursors without falling back to host files; legacy runs retain their original contract.
+> **2026-12-31 tick-audit for M01–M10 (offline-focused, HEAD `24706abbeff7e79767c38b933de6b8128e3921bf`):** Verified with real temporary directories, SQLite and real guest VMs where indicated; no product code changed. Python unit suites run via `python3 -I -B -m unittest discover -s test/support/vm -p <file>.py` all passed: 18 suites / 136 tests OK (plus `test_proposal_facts.py` 10/10 and `test_call_deadlines.py` 22/22 OK). Node tests (`node --experimental-strip-types --test`, isolated home): capability suites in `node-cap.log` 68/70 pass (2 opt-in skips; the real guest cases pass separately in `node-cap-retry-guest.log`); `capability-checkpoint-retry.test.ts` with `WAVE_TEST_IMAGE_DIR`/`WAVE_TEST_RUNTIME_DIR` (real clean guest recovery + Python seal tests) 14/14 pass, 0 skips; input/output/workspace tools (`node-wake-cap-final.log`) 59/59 pass; `vm-snapshot.test.ts` wrappers incl. `test_dispatch.py (MandatoryVM)` 35/35 pass (`node-py-wrappers.log`). `npm run typecheck` exit 0. Mapping of ticked boxes to proving tests:
+> - **M01** (`test_frozen_input_reader.py` 8/8 OK: `test_m01_exact_pages`; `test_input_broker.py` 3/3 OK: `test_read_input_does_not_run_check` proving paged `read_input` leaves `checks == []` and `remaining.checks > 0` and never runs the guest callback, plus legacy `/inputs` preserved in `MandatoryVM` tests).
+> - **M02** (`test_m02_visibility_and_legacy` with `open`/`io.open` patched to raise on host fallback and legacy `inventory=[]` blocked; `test_m02_invalid_freezes` tamper rejection; `test_m02_cursor_binding` forged/cross-key/cross-attempt cursors refused; legacy `vm-snapshot.test.ts` 35/35 pass).
+> - **M03** (`test_output_reader.py` 6/6 OK: `test_gap_is_not_a_join` asserts `kind == 'partial'`, `omittedBytes == 123`, `complete == False` across the omitted gap; `test_output_reader.py` expiry `output_expired` and `remaining.outputBytes` budget assertions).
+> - **M04** (`test_inspection.py` 3/3 OK: `test_serial_last_bytes` concurrent last-bytes race and `test_replay_and_conflict` replay without double debit; `test_frozen_input_reader.py` `test_allowance_and_small_pages` byte allowance exhaustion on opted-in attempt; `inspection.py` sets `self.deadline` only in `__init__` so repeated requests never extend the deadline).
+> - **M05** (`test_attempt_policy.py` 4/4 OK: `test_denial_precedes_adapter_even_after_success` `adapter.assert_not_called()` for unknown method / expired / wrong epoch; `test_attempt_binding.py` 8/8 OK: `test_exact_private_binding_and_prelaunch_check` and `test_failed_prelaunch_validation_revokes_epoch` prelaunch identity/policy/digest checks before epoch write).
+> - **M06** (`test_attempt_binding.py` `test_no_legacy_review_or_wrong_attempt_binding` for legacy `readableInputs={}` and `evidenceOnly` independent review, `test_replacement_does_not_inherit_grant` and `test_rereads_files_and_rejects_altered_spec_or_pin`; `test_attempt_policy.py` `_METHODS` allowlist local-only with external methods, network flag and offline-external grants rejected).
+> - **M07** (`test_workspace_files.py` 7/7 OK compare-and-swap digest, `'absent'` create precondition, read result, virtual root/ownership refusal; `test_guest_workspace.py` `test_serialized_compare_and_swap` `[True, False]` stale rejection; `test_workspace_command.py` 5/5 OK AST-pinned direct `os.execvp` argv with no shell, `ITIMER_REAL` timeout and guest-only execution).
+> - **M09** (`test_checkpoint_verifier.py` 5/5 OK reconstructs verified owned delta in clean guest, rejects tamper/foreign identities; real clean guest recovery with `WAVE_TEST_IMAGE_DIR` in `capability-checkpoint-retry.test.ts` — `Python seal and clean guest recovery across a registered GraphStore retry` PASS).
+> - **M10** (`capability-checkpoint-retry.test.ts` 14/14 pass: resume only through eligible registered replacement transitions, failed/exited and revoked attempts refused, `branch`/services/launch-gap refused; `test_workspace_link.py` `test_interruption_without_edits_preserves_failure` (`publish.assert_not_called()`) and `test_interruption_then_verified_scratch_only`; `test_workspace_recovery.py` 4/4 OK).
+
+- [x] M01: expose a separate input inventory and paged `read_input`; reconstruct both fixtures exactly, preserving the existing `/inputs` files and all check slots.
+- [x] M02: reject forged keys, modified data and invalid cursors without falling back to host files; legacy runs retain their original contract.
 
 ### US-002: Page observations and expose budgets
 
 **Description:** As a worker I want to inspect the useful part of a long result without rerunning the command.
 
-- [ ] M03: read head, middle and tail from one retained result; explicitly report truncation, expiry and remaining budgets.
-- [ ] M04: repository and input reads use the new byte allowance on opted-in attempts; a repeated request cannot double debit or extend a deadline.
+- [x] M03: read head, middle and tail from one retained result; explicitly report truncation, expiry and remaining budgets.
+- [x] M04: repository and input reads use the new byte allowance on opted-in attempts; a repeated request cannot double debit or extend a deadline.
 
 ### US-003: Bind capabilities to attempts (phase 2)
 
 **Description:** As an operator I want authority to follow the actual assignment rather than the worker's claims.
 
-- [ ] M05: validate a versioned manifest before launch; reject unknown methods, expired attempts, stale epochs and mismatched identities before adapter invocation.
-- [ ] M06: legacy, independent review and offline-only attempts gain no external tools, including after replacement or resume.
+- [x] M05: validate a versioned manifest before launch; reject unknown methods, expired attempts, stale epochs and mismatched identities before adapter invocation.
+- [x] M06: legacy, independent review and offline-only attempts gain no external tools, including after replacement or resume.
 
 ### US-004: Edit a private workspace
 
 **Description:** As a coder I want to edit the same working tree between tool calls without touching the checkout.
 
-- [ ] M07: apply an exact preconditioned edit, read the result, reject stale writes and prevent writes outside ownership. Run a bounded argv command in the guest only.
+- [x] M07: apply an exact preconditioned edit, read the result, reject stale writes and prevent writes outside ownership. Run a bounded argv command in the guest only.
 - [ ] M08: test failure leaves edits inspectable, cancellation reaps descendants, and another attempt cannot observe mutable state.
+  - **2026-12-31 tick-audit note (left `[ ]`):** Proven by passing offline tests: `test_guest_workspace.py` `test_isolation_and_failed_command` (a failed command leaves edits inspectable by that attempt and another attempt observes only its own `before` state — 7/7 suite tests OK) and `test_abort_during_check_suppresses_result` (cancellation during an in-flight check suppresses its result and blocks subsequent access). **Unproven clause:** `cancellation reaps descendants` — `GuestWorkspace.abort()` only sets `_aborted` and defers to the broker VM process-group handling (comment: "Do not wait behind a running VM. Its process group belongs to the broker."); the test's delayed check finishes normally and returns `late` without asserting descendant termination.
 
 ### US-005: Seal and verify a checkpoint
 
 **Description:** As a supervisor I want verified progress to survive an interruption without trusting a worker's filesystem.
 
-- [ ] M09: reconstruct an owned delta in a clean verification guest, verify identities and rerun required checks. Reject tampered or foreign checkpoints.
-- [ ] M10: resume only through an eligible graph transition. A checkpoint cannot become a candidate, decision or publication by itself.
+- [x] M09: reconstruct an owned delta in a clean verification guest, verify identities and rerun required checks. Reject tampered or foreign checkpoints.
+- [x] M10: resume only through an eligible graph transition. A checkpoint cannot become a candidate, decision or publication by itself.
 
 ### US-006: Store the operator's web mode (phase 3)
 
