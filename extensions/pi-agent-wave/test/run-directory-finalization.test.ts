@@ -121,7 +121,7 @@ describe("run directory finalization", () => {
 		try {
 			const identity = { runId, operationId: 'op_rr', attemptKey: 'attempt-rr' };
 			const binding = createHash('sha256').update(identity.attemptKey).digest('hex');
-			const expectedItem = { call: 1, reason: 'schema-policy', detail: 'review-report', offered: 'offered', remaining: { reads: 0, checks: 3, services: 0 }, size: 'lt-4k' };
+			const expectedItem = { call: 1, reason: 'schema-policy', detail: 'review-report', field: 'attempt or policy binding', offered: 'offered', remaining: { reads: 0, checks: 3, services: 3 }, size: 'lt-4k' };
 			const path = store.retainRunEvidence(runId, 'failure-op_rr.json', JSON.stringify({
 				...identity, vmFailure: 'proposal.invalid',
 				untrustedDebugEvidence: {
@@ -130,11 +130,13 @@ describe("run directory finalization", () => {
 			}));
 			assert.deepEqual(retainedDebugEvidence(store, runId, identity.operationId, identity.attemptKey, path)?.proposalRejections, [expectedItem]);
 			const report = failureDiagnostic(store.dbPath, identity, 'proposal.invalid');
-			assert.match(report, /call 1: review-report/);
+			assert.match(report, /call 1: review-report .*field:attempt or policy binding/);
 			for (const bad of [
 				[{ call: 1, reason: 'syntax', detail: 'review-report' }],
 				[{ call: 1, reason: 'schema-policy', detail: 'review-report-secret' }],
 				[{ call: 1, reason: 'schema-policy', detail: 'review-report', extra: 'canary-review-secret' }],
+				[{ call: 1, reason: 'schema-policy', detail: 'review-report', field: 'canary-review-secret-field' }],
+				[{ call: 1, reason: 'schema-policy', detail: 'tool-unavailable', field: 'JSON' }],
 			]) {
 				store.retainRunEvidence(runId, 'failure-op_rr.json', JSON.stringify({
 					...identity, vmFailure: 'proposal.invalid',

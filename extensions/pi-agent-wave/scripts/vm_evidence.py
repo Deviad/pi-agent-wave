@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, quote_plus
 
 from stopped_tree import valid
-from vm_diagnostic import DETAIL_HINTS, HINTS
+from vm_diagnostic import DETAIL_HINTS, HINTS, REVIEW_REPORT_FIELDS
 
 MASK = '[redacted]'
 LIMIT = 65536
@@ -197,12 +197,14 @@ def _publish(target, state):
     os.replace(out.name, target)
 
 
-def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, namespace=None, context=None):
+def record_rejection(path, attempt, call, reason, *, detail=None, shape=None, namespace=None, context=None, field=None):
     if path is None or reason not in HINTS:
         return
     category = dict(call=call if type(call) is int and call > 0 else None, reason=reason)
     if reason == 'schema-policy' and detail in DETAIL_HINTS:
         category['detail'] = detail
+    if category.get('detail') == 'review-report' and field in REVIEW_REPORT_FIELDS:
+        category['field'] = field
     if reason == 'blocks' and shape and re.fullmatch(r'empty|(?:text|toolCall|other)(?:\+(?:text|toolCall|other)){0,2}(?:\+more)?', shape):
         category['shape'] = shape
     if reason == 'snapshot.unknown-key' and namespace in ('declared-input', 'tracked-but-absent', 'unknown'):

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { RuntimeAttempt } from './runtime-results.ts';
+import { REVIEW_REPORT_FIELDS } from './adversarial-review.ts';
 
 export function readPublishedRecord(path: string, limit = 16 * 1024 * 1024): Buffer {
 	if (!lstatSync(path).isFile()) throw new Error('expected regular settlement record');
@@ -146,11 +147,12 @@ export function rejectionHistory(value: unknown): string[] | undefined {
 	const history: string[] = [];
 	for (const item of value) {
 		if (!record(item)) return undefined;
-		const { call, reason, detail, shape, namespace, offered, remaining, size } = item;
+		const { call, reason, detail, shape, namespace, offered, remaining, size, field } = item;
 		const legacy = Object.keys(item).length === 1 && (shape !== undefined || namespace !== undefined);
 		if (!legacy && (typeof reason !== 'string' || !proposalReasons.has(reason) || (call !== null && (typeof call !== 'number' || !Number.isSafeInteger(call) || call < 1)))) return undefined;
-		if (Object.keys(item).some(k => !['call', 'reason', 'detail', 'shape', 'namespace', 'offered', 'remaining', 'size'].includes(k))) return undefined;
+		if (Object.keys(item).some(k => !['call', 'reason', 'detail', 'shape', 'namespace', 'offered', 'remaining', 'size', 'field'].includes(k))) return undefined;
 		if (detail !== undefined && (reason !== 'schema-policy' || (detail !== 'tool-unavailable' && detail !== 'missing-field' && detail !== 'review-report'))) return undefined;
+		if (field !== undefined && (reason !== 'schema-policy' || detail !== 'review-report' || typeof field !== 'string' || !(REVIEW_REPORT_FIELDS as readonly string[]).includes(field))) return undefined;
 		if (shape !== undefined && ((!legacy && reason !== 'blocks') || typeof shape !== 'string' || !/^(?:empty|(?:text|toolCall|other)(?:\+(?:text|toolCall|other)){0,2}(?:\+more)?)$/.test(shape))) return undefined;
 		if (namespace !== undefined && ((!legacy && reason !== 'snapshot.unknown-key') || !['declared-input', 'tracked-but-absent', 'unknown'].some(n => n === namespace))) return undefined;
 		if (offered !== undefined && (legacy || typeof offered !== 'string' || !rejectionOfferedClasses.has(offered))) return undefined;
@@ -163,6 +165,7 @@ export function rejectionHistory(value: unknown): string[] | undefined {
 			extras.push(`remaining:${remaining.reads}/${remaining.checks}/${remaining.services}`);
 		}
 		if (size !== undefined) extras.push(`size:${size}`);
+		if (field !== undefined) extras.push(`field:${field}`);
 		const suffix = extras.length ? ` (${extras.join(', ')})` : '';
 		history.push(`call ${call ?? 'unknown'}: ${detail ?? reason ?? (shape ? 'blocks' : 'snapshot.unknown-key')}${suffix}`);
 	}

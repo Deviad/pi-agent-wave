@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vm_diagnostic import DETAIL_HINTS, HINTS, PROVIDER_FAILURE, broker_code
+from vm_diagnostic import DETAIL_HINTS, HINTS, PROVIDER_FAILURE, REVIEW_FIELD_HINTS, broker_code
 from vm_progress import activity, mark, tracking, provider_call, work_begin, work_complete, work_inspection, work_offered
 from vm_draft import begin, preview, publish
 from vm_proposal_facts import ProposalFacts
@@ -360,11 +360,11 @@ def marked_correction_claim(spec, state, issues, request, instructions, deadline
 def marked_review_guide(review_report):
     binding = json.dumps(review_report['binding'], separators=(',', ':'))
     revision = review_report['revision']
-    return (f'Marked submit_review: findings must have exactly two lines: line 1 is one compact 12-field JSON report tuple line '
-            f'(copy your Binding array {binding} as its first element), line 2 is REVISION: {revision}. '
-            'verdict is PASS only when recommendation is ACCEPT or ACCEPT WITH NOTES (no High, no Medium, complete=true with checked areas); '
-            'otherwise verdict is FAIL. Never include a VERDICT line or extra prose in findings; Wave appends VERDICT on line 3. '
-            f'Example: submit_review(findings="<compact 12-field JSON tuple line>\\nREVISION: {revision}", verdict=<PASS or FAIL>).')
+    return (f'Marked submit_review: pass report as a JSON object with the 12 named keys binding, scope, goal, criteria, claims, areas, High, Medium, Low, risks, complete, recommendation, plus verdict (PASS or FAIL). '
+            f'Set report.binding to your exact Binding array {binding}. Wave maps the keys to the rubric tuple, sets line 1 compact JSON and line 2 REVISION: {revision} itself. '
+            'Every string inside report (including inside rows) must be one line: no newlines, tabs or control characters. '
+            'verdict is PASS only when recommendation is ACCEPT or ACCEPT WITH NOTES (no High, no Medium, complete=true with checked areas); otherwise verdict is FAIL. '
+            f'Example: submit_review(report={{"binding":{binding},"scope":"<scope>","goal":"<goal>","criteria":"<criteria>","claims":[],"areas":[["A","CHECKED","<evidence>"],... 8 rows A-H ...],"High":[],"Medium":[],"Low":[],"risks":[],"complete":true,"recommendation":"ACCEPT"}}, verdict="PASS").')
 
 
 def workflow_system(spec, policy, checks, exchanges, check_guide):
@@ -824,7 +824,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     checks=max(0, min(3, inspection.checks if inspection else 3 - len(checks))),
                     services=max(0, min(3, 3 - len(exchanges)))))
             record_rejection(evidence_path, spec.get('attempt'), call, reason, detail=error.detail, shape=error.shape,
-                             context=context)
+                             context=context, field=getattr(error, 'field', None))
             mark('rejected', reason=reason)
             if marked_planner:
                 if reason in ('stop', 'validator-failure'):
@@ -862,6 +862,10 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             mark('correcting')
             category = f'{reason}: {error.detail}' if error.detail else reason
             hint = f' Your previous reply was invalid ({category}). {DETAIL_HINTS.get(error.detail, HINTS[reason])}'
+            if error.detail == 'review-report' and getattr(error, 'field', None) in REVIEW_FIELD_HINTS:
+                hint += f' Failing check: {error.field}. {REVIEW_FIELD_HINTS[error.field]}'
+            if reason == 'argument-integrity' and getattr(error, 'name', None) == 'submit_review' and policy.get('reviewReport'):
+                hint = ' Your previous tool call had malformed or incomplete JSON arguments. Re-issue one complete JSON object to submit_review with report as an object containing all 12 named keys and verdict as PASS or FAIL: properly escape quotes and backslashes inside strings, use no trailing commas and no truncation, and keep every string single-line and concise.'
             continue
         hint = ''
         if replacement and (not isinstance(content, dict) or replacement not in content):

@@ -78,7 +78,33 @@ HINTS = {
 DETAIL_HINTS = {
     'tool-unavailable': 'Choose only from the tools offered this turn. If no further inspection is available, submit the final response.',
     'missing-field': 'Include every required field, including those in nested objects and array items.',
-    'review-report': 'Submit findings of exactly two lines: line 1 is the compact 12-field JSON report tuple (first element is your Binding array verbatim), line 2 is REVISION: followed by your REVISION hash. Match verdict to rubric: High, Medium or incomplete claims/risks mean FAIL; otherwise PASS. Do not include a VERDICT line inside findings; Wave appends it.',
+    'review-report': 'Pass report as a 12-item JSON array (not a string) and verdict as PASS or FAIL. Wave serializes compact JSON on line 1, sets REVISION from your attempt on line 2 and appends VERDICT on line 3. Verdict is PASS only when recommendation is ACCEPT or ACCEPT WITH NOTES (no High, no Medium, complete=true); otherwise FAIL.',
+}
+# Exact labels from lib/adversarial-review.ts REVIEW_REPORT_FIELDS (parity tested). Closed set, never model text.
+REVIEW_REPORT_FIELDS = (
+    'answer size', 'UTF-8', 'revision or trailer', 'JSON', 'report sections', 'attempt or policy binding',
+    'scope, goal or criteria', 'duplicate claim', 'claims', 'claim evidence', 'severity group', 'finding',
+    'areas', 'A-H coverage', 'risks', 'risk', 'completeness or verification evidence', 'recommendation or verdict',
+)
+REVIEW_FIELD_HINTS = {
+    'answer size': 'Keep report compact and under 32768 UTF-8 bytes after serialization.',
+    'UTF-8': 'Use valid UTF-8 text without lone surrogates.',
+    'revision or trailer': 'Wave sets trailers; match verdict to report recommendation so line 3 is consistent.',
+    'JSON': 'report items must be plain JSON values.',
+    'report sections': 'report must be an array of exactly 12 items in the documented order.',
+    'attempt or policy binding': 'Set report[0] to the exact Binding array copied verbatim from your prompt Binding line (7 elements in exact order).',
+    'scope, goal or criteria': 'report[1], report[2] and report[3] must each be nonempty strings without newlines or control characters.',
+    'duplicate claim': 'Each claim text in claims must be distinct.',
+    'claims': 'report[4] claims must be an array of distinct 6-element rows [claim,mandatoryBool,STATIC|BEHAVIOR,VERIFIED|REFUTED|UNVERIFIED,SOURCE|EXECUTION|GAP,evidence].',
+    'claim evidence': 'In claims, UNVERIFIED is required iff SOURCE=GAP; BEHAVIOR VERIFIED requires SOURCE=EXECUTION; all text fields nonempty without control chars.',
+    'severity group': 'report[6], report[7] and report[8] must each be arrays of distinct 7-element finding rows.',
+    'finding': 'Severity rows are [location,CONFIRMED|SUSPECTED,trigger,impact,evidence,fix,null-or-reason]: null iff CONFIRMED, nonempty reason iff SUSPECTED, and no duplicate [location,trigger].',
+    'areas': 'report[5] areas must be an array of 3-element rows.',
+    'A-H coverage': 'report[5] must have exactly eight rows A,B,C,D,E,F,G,H in order, each [letter,CHECKED or NA,evidenceOrSpecificReason] with nonempty reason without control chars.',
+    'risks': 'report[9] risks must be an array of distinct 4-element rows.',
+    'risk': 'Each risks row is [letter A-H, requiredBoolean, untestedRiskText, reasonText].',
+    'completeness or verification evidence': 'complete (report[10]) is true iff no required=true risk and every mandatory claim is VERIFIED; if true at least one area must be CHECKED.',
+    'recommendation or verdict': 'Align report[11] and verdict: High>0 -> REJECT and FAIL; Medium>0 or complete=false -> REVISE and FAIL; Low>0 -> ACCEPT WITH NOTES and PASS; else ACCEPT and PASS.',
 }
 REASON = '(?:' + '|'.join(map(re.escape, HINTS)) + ')'
 SHAPE = r'(?:empty|fence|object|array|prose)'

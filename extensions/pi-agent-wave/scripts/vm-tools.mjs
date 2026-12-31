@@ -105,9 +105,21 @@ export function toolsFor(policy) {
 		tools.push(plan);
 	} else if (policy.verdicts?.length) {
 		if (policy.reviewReport) {
-			const findingsDesc = 'Exactly two lines: line 1 is one compact 12-field JSON report tuple array line (first element is the Binding tuple verbatim), line 2 is REVISION: <revision from your REVISION header>.';
-			tools.push(tool('submit_review', `Submit marked review findings (${findingsDesc}) Wave appends the VERDICT on line 3.`, {
-				findings: Type.String({ pattern: '\\S', description: findingsDesc }), verdict: choices(policy.verdicts),
+			const rowArray = (arity, description, count) => Type.Array(Type.Array(Type.Any(), { minItems: arity, maxItems: arity }), count ? { minItems: count, maxItems: count, description } : { description });
+			tools.push(tool('submit_review', 'Submit marked review as structured report object and verdict. Wave maps the 12 named report keys to the rubric tuple, builds line 1 via JSON.stringify, line 2 REVISION: from attempt binding and line 3 VERDICT: from verdict, then validates with the frozen rubric.', {
+				report: Type.Object({
+					binding: Type.Array(Type.Any(), { minItems: 7, maxItems: 7, description: 'Exact 7-element Binding array copied verbatim from your prompt Binding line (no newlines in strings).' }),
+					scope: text, goal: text, criteria: text,
+					claims: rowArray(6, 'Rows [claim,mandatoryBool,STATIC|BEHAVIOR,VERIFIED|REFUTED|UNVERIFIED,SOURCE|EXECUTION|GAP,evidenceOrReason]; UNVERIFIED iff GAP; BEHAVIOR VERIFIED requires EXECUTION; distinct claims; [] for none. All strings single-line with no newlines/tabs/control chars.'),
+					areas: rowArray(3, 'Exactly 8 rows A through H in order: [letter,CHECKED|NA,evidenceOrSpecificReason]. All strings single-line, no newlines/tabs/control chars.', 8),
+					High: rowArray(7, 'Rows [location,CONFIRMED|SUSPECTED,trigger,impact,evidence,oneLineFix,null-for-CONFIRMED-or-reason-if-SUSPECTED]; distinct location+trigger; strings single-line no newlines/tabs; [] for none.'),
+					Medium: rowArray(7, 'Same 7-element severity row format as High; [] for none. Single-line strings, no newlines/tabs.'),
+					Low: rowArray(7, 'Same 7-element severity row format as High; [] for none. Single-line strings, no newlines/tabs.'),
+					risks: rowArray(4, 'Rows [areaLetter A-H,requiredBool,untestedRisk,reason]; include unexecuted tests; distinct rows; single-line strings no newlines/tabs; [] for none.'),
+					complete: Type.Boolean({ description: 'true iff no required=true risk and every mandatory claim is VERIFIED; false otherwise.' }),
+					recommendation: choices(['ACCEPT', 'ACCEPT WITH NOTES', 'REVISE', 'REJECT']),
+				}, { additionalProperties: false, description: '12 named report fields; every string field and row string must be single-line with no newlines, tabs or control characters. Wave serializes compact JSON itself.' }),
+				verdict: choices(policy.verdicts),
 			}));
 		} else {
 			tools.push(tool('submit_review', 'Submit findings without a VERDICT line. Wave appends the verdict.', {
@@ -122,11 +134,12 @@ const SPEC_CODE = /^SPEC_[A-Z_]+$/;
 const SPEC_UNIT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 
 class InvalidProposal extends Error {
-	constructor(reason = 'schema-policy', specCode, unitId) {
+	constructor(reason = 'schema-policy', specCode, unitId, field) {
 		super('Invalid VM tool proposal');
 		this.reason = reason;
 		this.specCode = typeof specCode === 'string' && SPEC_CODE.test(specCode) ? specCode : undefined;
 		this.unitId = typeof unitId === 'string' && SPEC_UNIT_ID.test(unitId) ? unitId : undefined;
+		this.field = reason === 'review-report' && typeof field === 'string' ? field : undefined;
 	}
 }
 
@@ -211,16 +224,24 @@ export function normalize(tools, call, policy) {
 			return { answer: JSON.stringify(args), program: '' };
 		}
 		case 'submit_review': {
-			const answer = `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`;
 			if (policy?.reviewReport) {
+				const r = args.report;
+				const tuple = [r.binding, r.scope, r.goal, r.criteria, r.claims, r.areas, r.High, r.Medium, r.Low, r.risks, r.complete, r.recommendation];
+				const answer = `${JSON.stringify(tuple)}\nREVISION: ${policy.reviewReport.revision}\nVERDICT: ${args.verdict}`;
 				try {
-					const { validateReview } = load('../lib/adversarial-review.ts');
-					validateReview(Buffer.from(answer, 'utf8'), { binding: policy.reviewReport.binding, revision: policy.reviewReport.revision });
-				} catch {
+					const { validateReview, reviewReportField } = load('../lib/adversarial-review.ts');
+					try {
+						validateReview(Buffer.from(answer, 'utf8'), { binding: policy.reviewReport.binding, revision: policy.reviewReport.revision });
+					} catch (error) {
+						throw new InvalidProposal('review-report', undefined, undefined, reviewReportField(error));
+					}
+				} catch (error) {
+					if (error instanceof InvalidProposal) throw error;
 					throw new InvalidProposal('review-report');
 				}
 				return { answer, program: '' };
 			}
+			const answer = `${args.findings.trimEnd()}\nVERDICT: ${args.verdict}`;
 			if (/^\s*VERDICT:/im.test(args.findings)) throw new InvalidProposal();
 			return { answer, program: '' };
 		}
@@ -237,9 +258,11 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 		try { console.log(JSON.stringify(normalize(tools, call, policy))); }
 		catch (error) {
 			if (!(error instanceof InvalidProposal)) throw error;
+			const safeField = error.reason === 'review-report' && typeof error.field === 'string'
+				? load('../lib/adversarial-review.ts').REVIEW_REPORT_FIELDS.find(f => f === error.field) : undefined;
 			console.log(JSON.stringify(error.specCode
 				? { rejected: 'schema-policy', specCode: error.specCode, ...(error.unitId ? { unitId: error.unitId } : {}) }
-				: { rejected: error.reason }));
+				: { rejected: error.reason, ...(safeField ? { field: safeField } : {}) }));
 		}
 	}
 }

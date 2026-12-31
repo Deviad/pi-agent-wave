@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from subprocess import SubprocessError, TimeoutExpired, run
 
-from vm_diagnostic import DETAIL_HINTS, HINTS
+from vm_diagnostic import DETAIL_HINTS, HINTS, REVIEW_REPORT_FIELDS
 
 
 class ProposalDeadline(TimeoutError):
@@ -14,8 +14,9 @@ class ProposalDeadline(TimeoutError):
 
 
 class Rejection(ValueError):
-    def __init__(self, reason, blocks=None, *, detail=None, spec_code=None, unit_id=None):
+    def __init__(self, reason, blocks=None, *, detail=None, spec_code=None, unit_id=None, field=None):
         self.detail = detail if reason == 'schema-policy' and detail in DETAIL_HINTS else None
+        self.field = field if self.detail == 'review-report' and field in REVIEW_REPORT_FIELDS else None
         self.spec_code = spec_code if isinstance(spec_code, str) and re.fullmatch(r'SPEC_[A-Z_]+', spec_code) else None
         self.unit_id = unit_id if isinstance(unit_id, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', unit_id) else None
         self.shape = self.count = self.kinds = None
@@ -68,6 +69,10 @@ def schema(spec, deadline, **request):
         if tag == 'schema-policy' and set(value) in ({'rejected', 'specCode'}, {'rejected', 'specCode', 'unitId'}) \
                 and isinstance(value.get('specCode'), str) and re.fullmatch(r'SPEC_[A-Z_]+', value['specCode']):
             raise Rejection('schema-policy', spec_code=value['specCode'], unit_id=value.get('unitId'))
+        if tag == 'review-report':
+            if set(value) in ({'rejected'}, {'rejected', 'field'}) and (value.get('field') is None or (isinstance(value.get('field'), str) and value['field'] in REVIEW_REPORT_FIELDS)):
+                raise Rejection('schema-policy', detail='review-report', field=value.get('field'))
+            raise Rejection('validator-failure')
         if len(value) != 1 or (tag != 'schema-policy' and tag not in DETAIL_HINTS):
             raise Rejection('validator-failure')
         raise Rejection('schema-policy', detail=tag)
@@ -145,7 +150,9 @@ def decode(spec, deadline, policy, message, native):
         raise Rejection('blocks', blocks)
     if block['type'] == 'toolCall' and native:
         if not isinstance(block.get('rawArguments'), str) or block.get('argumentsParseError'):
-            raise Rejection('argument-integrity')
+            error = Rejection('argument-integrity')
+            error.name = block['name'] if isinstance(block.get('name'), str) else None
+            raise error
         args = parse(block['rawArguments'])
         if args != block.get('arguments'):
             raise Rejection('argument-integrity')

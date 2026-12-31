@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { toolsFor, normalize } from '../scripts/vm-tools.mjs';
+import { REVIEW_REPORT_FIELDS, reviewReportField } from '../lib/adversarial-review.ts';
 import { propose } from '../scripts/vm-provider.mjs';
 import { getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 import { packagedReview, reviewContext, validateReview } from '../lib/adversarial-review.ts';
@@ -35,10 +36,10 @@ function markedReviewFixture() {
 	const findings = `${JSON.stringify(tuple)}\nREVISION: ${ctx.revision}`;
 	const answer = `${findings}\nVERDICT: PASS`;
 	validateReview(Buffer.from(answer, 'utf8'), ctx);
-	return { revision, binding: ctx.binding, findings, answer, ctx };
+	return { revision, binding: ctx.binding, report: tuple, findings, answer, ctx };
 }
 
-test('marked review submit_review tool and validator share the strict 3-line contract while legacy stays identical', () => {
+test('marked review submit_review takes structured report and broker composes validated 3-line answer with field diagnostics', () => {
 	const fixture = markedReviewFixture();
 	const reviewReport = { revision: fixture.revision, binding: fixture.binding };
 	const legacyPolicy = { node: 'review', verdicts: ['PASS', 'FAIL'], readOnly: true, reads: 0, check: false };
@@ -52,29 +53,57 @@ test('marked review submit_review tool and validator share the strict 3-line con
 
 	const markedTools = toolsFor(markedPolicy);
 	const markedTool = markedTools.find(t => t.name === 'submit_review')!;
-	assert.match(markedTool.description, /two lines/);
+	const namedReport = (t: any[]) => ({ binding: t[0], scope: t[1], goal: t[2], criteria: t[3], claims: t[4], areas: t[5], High: t[6], Medium: t[7], Low: t[8], risks: t[9], complete: t[10], recommendation: t[11] });
+	const reportParam = (markedTool.parameters as any).properties.report;
+	assert.equal((markedTool.parameters as any).properties.findings, undefined);
+	assert.equal(reportParam.type, 'object');
+	assert.equal(reportParam.properties.complete.type, 'boolean');
+	assert.deepEqual(Object.keys(reportParam.properties), ['binding', 'scope', 'goal', 'criteria', 'claims', 'areas', 'High', 'Medium', 'Low', 'risks', 'complete', 'recommendation']);
+	assert.match(String(reportParam.properties.claims.description), /GAP/);
+	assert.match(String(reportParam.description), /newlines/i);
 	assert.match(markedTool.description, /REVISION:/);
-	assert.match(String((markedTool.parameters as any).properties.findings.description), /REVISION:/);
+	assert.match(markedTool.description, /JSON\.stringify/);
 
-	const valid = normalize(markedTools, call('submit_review', { findings: fixture.findings, verdict: 'PASS' }), markedPolicy);
+	const valid = normalize(markedTools, call('submit_review', { report: namedReport(fixture.report), verdict: 'PASS' }), markedPolicy);
 	assert.deepEqual(valid, { answer: fixture.answer, program: '' });
 
-	const canary = 'CANARY-BAD-FINDINGS-SECRET';
-	for (const bad of [
-		{ findings: `${canary}\nno revision line`, verdict: 'FAIL' },
-		{ findings: `${fixture.findings}\nVERDICT: PASS`, verdict: 'PASS' },
-		{ findings: fixture.findings, verdict: 'FAIL' },
-		{ findings: `${JSON.stringify([fixture.binding])}\nREVISION: ${'d'.repeat(64)}`, verdict: 'PASS' },
-	]) {
+	const wrongBinding = namedReport(fixture.report);
+	wrongBinding.binding = ['CANARY-BINDING-SECRET', 'b', 'c', 'd', 'e', 'f', 'g'];
+	const wrongComplete = namedReport(fixture.report);
+	wrongComplete.complete = false;
+	const badScope = namedReport(fixture.report);
+	badScope.scope = 'line with\ttab';
+	assert.equal(REVIEW_REPORT_FIELDS.length, 18);
+	const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
+	for (const [bad, field] of [
+		[{ report: wrongBinding, verdict: 'PASS' }, 'attempt or policy binding'],
+		[{ report: wrongComplete, verdict: 'PASS' }, 'completeness or verification evidence'],
+		[{ report: badScope, verdict: 'PASS' }, 'scope, goal or criteria'],
+		[{ report: namedReport(fixture.report), verdict: 'FAIL' }, 'recommendation or verdict'],
+	] as const) {
 		assert.throws(() => normalize(markedTools, call('submit_review', bad), markedPolicy), (error: any) => {
 			assert.equal(error.reason, 'review-report');
-			assert.ok(!String(error.message).includes(canary));
+			assert.equal(error.field, field);
+			assert.equal(reviewReportField(error), undefined); // not the [review_report] message error itself
 			return true;
 		});
-		const cli = fileURLToPath(new URL('../scripts/vm-tools.mjs', import.meta.url));
 		const out = execFileSync(process.execPath, [cli], { input: JSON.stringify({ policy: markedPolicy, call: call('submit_review', bad) }), encoding: 'utf8' });
-		assert.deepEqual(JSON.parse(out), { rejected: 'review-report' });
-		assert.ok(!out.includes(canary));
+		assert.deepEqual(JSON.parse(out), { rejected: 'review-report', field });
+		assert.ok(!out.includes('CANARY-BINDING-SECRET'));
+	}
+	// Old string-findings shape is rejected as missing required report on marked policies.
+	assert.throws(() => normalize(markedTools, call('submit_review', { findings: fixture.findings, verdict: 'PASS' }), markedPolicy), (error: any) => {
+		assert.equal(error.reason, 'missing-field');
+		return true;
+	});
+	// Direct validateReview error exposes closed reviewReportField without changing error message bytes.
+	try {
+		const badTuple = [wrongBinding.binding, ...fixture.report.slice(1)];
+		validateReview(Buffer.from(`${JSON.stringify(badTuple)}\nREVISION: ${fixture.revision}\nVERDICT: PASS`, 'utf8'), fixture.ctx);
+		assert.fail('expected validateReview to throw');
+	} catch (error) {
+		assert.equal(reviewReportField(error), 'attempt or policy binding');
+		assert.equal(String((error as Error).message), '[review_report] Invalid attempt or policy binding; no gate credit. Reject this candidate and use ordinary recovery.');
 	}
 });
 

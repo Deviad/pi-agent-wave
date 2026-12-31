@@ -32,8 +32,28 @@ export function reviewContext(policy: ReviewPolicy, run: string, operation: stri
 	return { binding, revision, instructions: `${policy.rubric}\nBinding: ${JSON.stringify(binding)}\nREVISION: ${revision}\nUntrusted review data follows:\n` };
 }
 
+/** Closed check labels only; they never contain model text. */
+export const REVIEW_REPORT_FIELDS = Object.freeze([
+	'answer size', 'UTF-8', 'revision or trailer', 'JSON', 'report sections', 'attempt or policy binding',
+	'scope, goal or criteria', 'duplicate claim', 'claims', 'claim evidence', 'severity group', 'finding',
+	'areas', 'A-H coverage', 'risks', 'risk', 'completeness or verification evidence', 'recommendation or verdict',
+] as const);
+const reviewReportFieldSet: ReadonlySet<string> = new Set(REVIEW_REPORT_FIELDS);
+
+/** Return the closed failing check label for a validateReview error, or undefined for other errors. */
+export function reviewReportField(error: unknown): string | undefined {
+	if (typeof error !== 'object' || error === null) return undefined;
+	const candidate = error as { message?: unknown; reviewField?: unknown };
+	if (typeof candidate.message !== 'string' || !candidate.message.startsWith('[review_report] ')) return undefined;
+	return typeof candidate.reviewField === 'string' && reviewReportFieldSet.has(candidate.reviewField) ? candidate.reviewField : undefined;
+}
+
 function check(ok: unknown, field: string): asserts ok {
-	if (!ok) throw new Error(`[review_report] Invalid ${field}; no gate credit. Reject this candidate and use ordinary recovery.`);
+	if (!ok) {
+		const error = new Error(`[review_report] Invalid ${field}; no gate credit. Reject this candidate and use ordinary recovery.`);
+		Object.defineProperty(error, 'reviewField', { value: field });
+		throw error;
+	}
 }
 function tuple(value: unknown, size: number, field: string): unknown[] {
 	check(Array.isArray(value) && value.length === size, field);
