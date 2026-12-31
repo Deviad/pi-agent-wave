@@ -2,7 +2,7 @@
 
 Status: implemented locally on `0d2f2c4`; focused offline verification passed, broader VM dispatch verification incomplete. Scope: Wave, not the Legal Assistant UI.
 
-**Audit update (2026-12-31, offline on `3d4801e`):** acceptance checks 68–73 re-verified offline and ticked. Open follow-up boxes 29–33 (public-text-only live draft) left unticked as **superseded** by the 2026-12-14 operator decision in `tasks/handoff-vm-full-transcript.md` and `AGENTS.md`. Live-provider behavior of the original delayed-loopback comparison remains untested as recorded at line 81.
+**Audit update (2026-12-31, offline on `3d4801e`):** acceptance checks 68–73 re-verified offline and ticked. The 5 public-text-only live-draft boxes formerly numbered 29–33 were removed as **superseded** by the 2026-12-14 operator decision in `tasks/handoff-vm-full-transcript.md` and `AGENTS.md`. Live-provider behavior of the original delayed-loopback comparison remains untested as recorded in the acceptance table below.
 
 ## Open follow-up — read the model’s output while it is being written
 
@@ -27,18 +27,7 @@ Working-tree trace, paths under `extensions/pi-agent-wave/`:
 - [`scripts/vm_broker.py:355`](../extensions/pi-agent-wave/scripts/vm_broker.py#L355): the ACP `agent_message_chunk` carries the completed answer. A faster viewer refresh cannot recover deltas that were never forwarded.
 
 ### Requested behavior and proof
-> **Superseded (operator decision 2026-12-14, `tasks/handoff-vm-full-transcript.md` and `AGENTS.md` "VM transcripts are untrusted display-only data"):** the live transcript intentionally renders requests, reasoning, tool arguments and proposal envelopes with credential/host-path redaction and control stripping, rather than a public-text-only "live draft" channel that hides reasoning and tool arguments. Boxes 29–33 below are retained as historical text and left unticked; the later 2026-12-14 transcript contract governs instead.
-
-- [ ] **Red test first:** a loopback provider emits two distinct public text fragments, pausing behind a test barrier after each. Assert the first is readable **before releasing the second**, then both before completion, in the independent Herdr viewer and `/graph watch --follow` or inline detail. Capture before/after transcripts. Exercise native catalog and CLI paths; explicitly label a genuinely non-streaming route as final-only.
-  - Audit note (2026-12-31, offline on `3d4801e`): Left unticked: superseded by the 2026-12-14 operator decision above (public-text-only draft is not the shipped live-transcript contract).
-- [ ] Keep the trusted phase header visible above a labelled, scrollable **live draft**. Wrap long lines, preserve Unicode across chunk boundaries, allow reading earlier lines without stealing scroll position, and resume tailing on request. Show separate call boundaries. For silent or tool-only calls show “No public text yet” and the actual phase, not invented narration. Never expose private reasoning, tool arguments, raw proposal envelopes, prompts, credentials or provider wire data.
-  - Audit note (2026-12-31, offline on `3d4801e`): Left unticked: superseded by the 2026-12-14 operator decision above.
-- [ ] Forward only eligible public text through a bounded, private, nonblocking preview channel separate from result stdout, ACP capture and `vm-progress.json`. Bind to attempt, call and sequence. Treat text as untrusted display data: neutralize terminal controls, handle sensitive strings split across chunks, and suppress ambiguous structured content rather than leaking it. Never interpret text as progress, instructions or a verdict.
-  - Audit note (2026-12-31, offline on `3d4801e`): Left unticked: superseded by the 2026-12-14 operator decision above.
-- [ ] Reconnect mid-call without duplicate or stale text, indicate truncated history, and discard late events after completion or retry. A slow, absent or closed viewer must not stall execution. On failure mark the draft incomplete; on success show the authoritative answer once, without appending a duplicate preview to capture.
-  - Audit note (2026-12-31, offline on `3d4801e`): Left unticked: superseded by the 2026-12-14 operator decision above.
-- [ ] Compare preview enabled/disabled on the same fixtures: identical provider requests, deadlines, candidate bytes, graph decisions and settlement. Include secret/escape injection, disconnect, tool-only and interrupted streams. Extend the focused offline tests listed below. No live spend or new model calls to generate summaries.
-  - Audit note (2026-12-31, offline on `3d4801e`): Left unticked: superseded by the 2026-12-14 operator decision above.
+> **Superseded (operator decision 2026-12-14, `tasks/handoff-vm-full-transcript.md` and `AGENTS.md` "VM transcripts are untrusted display-only data"):** the live transcript intentionally renders requests, reasoning, tool arguments and proposal envelopes with credential/host-path redaction and control stripping, rather than a public-text-only "live draft" channel that hides reasoning and tool arguments. The 5 public-text-only preview acceptance boxes that stood here were removed as superseded on 2026-12-31; the 2026-12-14 transcript contract governs.
 
 ## Problem and evidence
 

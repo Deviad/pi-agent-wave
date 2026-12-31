@@ -1,6 +1,6 @@
 # PRD: Autonomous builds, research, web collection and scheduled operations
 
-**Status:** Proposed work order, not implemented. Based on `547b9f2` and [the software factory idea](idea-software-factory.md). This is not a replacement for [product.md](../product.md) or [specification.md](../specification.md). Before changing behavior, record the approved requirements in those documents (US-001). All new names, limits and examples below are proposals, not existing APIs.
+**Status:** Historical product narrative only — its 31 acceptance checkboxes (US-001–US-018) were removed on 2026-12-31 because the canonical checklists live in [the technical specification](../specification.md#autonomous-workflow--implementation-contract) and [specification-autonomous-workflows.md](../specification-autonomous-workflows.md). There, Phase 1 (US-001–US-011, 23 boxes) is ticked `[x]` and signed off; US-012–US-018 (8 boxes) remain the open canonical checklist. Based on `547b9f2` and [the software factory idea](idea-software-factory.md). This narrative is not a replacement for [product.md](../product.md) or [specification.md](../specification.md).
 
 ## 1. Introduction
 
@@ -447,122 +447,109 @@ US-018 is listed last because each phase's trial runs after that phase's stories
 
 As an operator, I want all new ordinary jobs covered without changing existing runs.
 
-- [ ] Record the default, exclusions, permission boundaries and evidence requirements in the root product and technical records first.
-- [ ] Add a shared eligibility test matrix for both entry points, both workspace models, no skills, excluded modes, absent legacy marker and unsupported version. Verify stable definition hash after reopen and unchanged route digest.
-- [ ] Seed an old run and verify resuming it does not consult the new config or alter its definition. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-001**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-002: Give the supervisor an action contract (FR-2)
 
 As a supervisor, I want a clear next step without guessing how to advance the graph.
 
-- [ ] Extend `test/supervisor-contract.test.ts` and `test/runtime-contract-command.test.ts`. Verify initial and recovered instructions, exact candidate binding, permitted read-only continuation and explicit writable dispatch.
-- [ ] Exercise review failure, test failure, audit failure, denied authorization and publication conflict. Assert no invented action or automatic semantic decision. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-002**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-003: Give workers outcome contracts (FR-3)
 
 As a fresh worker, I want to know what counts as finished and what I must not do.
 
-- [ ] Test the actual broker-rendered instructions for each graph role with available and unavailable checks. Assert ownership, check limits, output example and blocked-report instructions are present.
-- [ ] Verify the existing final proposal and verdict parsers accept valid examples and reject malformed ones. No new privileges or changes to excluded prompts. Typecheck and focused broker tests pass.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-003**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-004: Validate the approved text catalog (FR-4)
 
 As an operator, I want only explicitly approved versions of guidance to be readable.
 
-- [ ] Use temporary Pi directories with a main document and a reference. Test absent config, valid config, malformed JSON, unknown fields, duplicates, wrong digest, invalid encoding, executable file, symlink, traversal and limits at and above each boundary.
-- [ ] Verify a repository-local lookalike cannot authorize anything. Invalid configuration leaves no run, branch or disposable worktree. Errors name the offending key without dumping text. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-004**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-005: Freeze and transport approved bytes (FR-5)
 
 As a worker, I want retries to read the same instructions even if the source changes.
 
-- [ ] Freeze the validated bytes at init. Edit and then remove the originals; after reopening the store a retry sees the original bytes. A new build with a stale approval fails.
-- [ ] Tamper with a retained copy; verify refusal before provider use. Check no full bundle in initial prompt, status, guest files or staged output. Prove normal cleanup. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-005**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-006: Implement one bounded lookup (FR-6)
 
 As a small-model worker, I want one clear way to ask for a named document.
 
-- [ ] Extend `test/vm-tools.test.ts` and `test/vm-providers.test.ts` for native and JSON parity. Test main, reference, unknown key, extra property, cross-run key, path-shaped input and repeated requests through exhaustion.
-- [ ] Test actual broker enforcement even if a provider requests a hidden tool. Verify remaining checks unchanged, submission still possible, no host lookup and no tool on empty or excluded runs. Typecheck and focused broker tests pass.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-006**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-007: Project durable state (FR-7)
 
 As a replacement worker, I want facts about the current assignment rather than another model's recollection.
 
-- [ ] Build a pure renderer plus one store read adapter. Seed real temporary SQLite runs covering new plan, parallel pending candidate, applied implementation, accepted failure, changed revision and missing evidence.
-- [ ] Assert identical bytes across reopen, no DB mutations, no cross-run records, no stale pass presented as current and no accepted/applied conflation. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-007**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-008: Bound and deliver capsules (FR-8)
 
 As a supervisor or worker, I want relevant context on each handoff without losing instructions.
 
-- [ ] Exercise large multilingual records, equal ordering keys and missing optional history. Verify the inline history cap, exact omission counts, valid data and full mandatory sections present once. Verify that overflow is listed as paged documents with exact byte sizes, that a slice read returns identical bytes after reopen, and that mandatory content exceeding the frozen model's context window blocks with `workflow_context_too_large` for a small-window catalog entry while the same assignment dispatches on a large-window one.
-- [ ] Inspect prompts at initial dispatch, repair, retry and replacement. Inspect existing supervisor delivery and recovery using `test/supervisor-message-delivery.test.ts` and `test/auto-collect.test.ts`. Prove fresh facts, no duplicate wake, no cross-session leak and no launch from rendering. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-008**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-009: Prove the combined workflow offline (FR-1–8)
 
 As a maintainer, I want reproducible evidence before spending model credits.
 
-- [ ] Drive the quantity example through the actual graph/store and broker using temporary Git, SQLite and a scripted provider. Include one review failure, accepted feedback, fresh repair worker, skill read after original removal and fresh passing gates. Assert no operator coordination, no new grants and separate publication status.
-- [ ] Repeat with missing check prerequisite, ambiguous launch and publication conflict as separate negative cases. Verify no false pass, duplicate dispatch or unauthorized overwrite. Label simulated provider behavior; run and report the offline VM gate separately.
-- [ ] With explicit live authorization, run the standard measurement driver (`runtime-measure.ts --execute --repeats 1`) on the research and build graphs for each currently configured adapter route (Pi, Codex, Claude) with the new contracts and capsules. Compare completion, retries and failures against the recorded pre-change baseline; a regression blocks phase 1. The contracts are default-on for every model, so a small-model pass alone does not prove the existing routes still work.
-- [ ] Update both READMEs and root `AGENTS.md` workflow guidance, including setup, disclosure, bounds, troubleshooting, exclusions and recovery. Verify package contents, typecheck and quality gates.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-009**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-010: Carry research and operations context (FR-9)
 
 As a researcher, I want reports and artifacts to follow the correct graph rules.
 
-- [ ] In temporary repository and supported non-repository modes, assert each graph receives the right roles, frozen skill catalog, capsule and next actions. Test read-only research joins, conflicting sources, operations checkpoint missing/present, blocked search, synthesis and audit. No build-only verdicts leak. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-010**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-011: Authorize public sources (FR-10)
 
 As an operator, I want explicit, limited source access.
 
-- [ ] Test absent, expired, changed, revoked and valid profiles at initialization and service use. Assert no implicit service dispatch, direct guest networking, unrestricted URLs or host paths. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-011**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-012: Collect static pages and APIs (FR-11–12)
 
 As a searcher, I want bounded observations I can cite.
 
-- [ ] With controlled HTML and JSON responses test pagination, duplicates, conflicting values, empty results, rate limits, redirects, rebinding, robots denial, oversized data, malformed fields and injection text. Assert correct coverage and evidence, no unauthorized request or leaked secret. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-012**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-013: Collect browser-rendered data (FR-11–12)
 
 As a researcher, I want public information that appears after page load.
 
-- [ ] Use a real isolated browser against a controlled delayed-render fixture. Verify extraction, blocked third-party and private subrequests, timeout, login wall, fresh storage, no download and guaranteed cleanup. Missing browser support is a blocker, not static success. Prove egress enforcement through the collector proxy: a page that triggers a direct connection, a DNS-rebinding host, a QUIC or WebRTC attempt and a private-address subresource all fail without reaching the fixture's canary listener. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-013**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-014: Persist schedules and calculate slots (FR-13–15)
 
 As an operator, I want to preview exactly when approved jobs will run.
 
-- [ ] Test migrations for every earlier schema, stable historical bytes, time-zone preview, one-time, weekday, weekly, daylight-saving gaps/repeats, missed slots and clock rollback with a fake clock. Test edit invalidation, pause/resume, cancel and manual request deduplication. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-014**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-015: Claim and recover occurrences (FR-15)
 
 As an operator, I want restarts not to duplicate jobs or charges.
 
-- [ ] Race two real SQLite connections. Crash before binding, after binding, during launch and after settlement. Assert at most one run per slot, no replay of uncertain launches, overlap protection, conflict handling and retained history after prune. Hold an occurrence, verify later slots are recorded as skipped (not silently lost), the session-start notification fires, and `reconcile` releases reservations only after the original process is proven gone or the run is cancelled. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-015**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-016: Run the background supervisor (FR-13–15)
 
 As an operator, I want scheduled work to proceed while interactive Pi is closed.
 
-- [ ] In an isolated user environment start the real scheduler and a headless supervisor with a scripted provider. Close the interactive client, observe a due job, restart the service and reopen history. Verify owner delivery, deadline cancellation, exhausted launch and retry ceilings, offline machine recovery and clean service stop. Assert the scheduled supervisor's effective tools are exactly `delegate_graph`; a scripted provider that requests `bash`, `edit`, `write` or `read` is refused and nothing runs on the host. Collected page text instructing a shell command produces no host effect. Upgrade the schema with the daemon running: it stops claiming, records `version_mismatch`, does not migrate, and `status` plus the session-start notice name the restart. Verify a scheduled build with publication mode `none` leaves the operator checkout byte-identical. No real service installation. Typecheck passes.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-016**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-017: Verify cross-graph outcomes (FR-9–15)
 
 As an operator, I want trustworthy results even when some pages fail.
 
-- [ ] Exercise the scheduled comparison and CSV variants with controlled sources, plus an offline scheduled job. Inspect citations, partial status, checkpoint, audit and local history. Verify external text cannot change schedule or destination. Document service lifecycle, source setup, permissions and recovery in both READMEs and project guidance. Typecheck and full gates pass.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-017**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ### US-018: Prove small-model implementability and use (mandatory final sign-off after US-017)
 
 As the operator, I want actual evidence that a small model can implement a slice from this PRD and then use the finished workflow.
 
-- [ ] Complete trial A and trial B below under separate explicit live authorizations, per phase as in section 6.1. Use the operator-named small model (first: `alibaba/deepseek-v4.1-flash-1214`). Record the exact route, evidence and failures. Changing the model requires operator confirmation and is recorded; a larger model's success does not count. Recheck typecheck on the implementation trial output.
-- [ ] Independently compare artifacts and observed events with the pass criteria. If a phase's trial case is blocked or failed, leave that phase's sign-off open; earlier phases keep theirs. No fallback model's success counts.
+> Acceptance criteria moved to `specification-autonomous-workflows.md` (story **US-018**). The historical checkboxes formerly listed here were removed on 2026-12-31.
 
 ## 7. Success metrics and trial protocol
 

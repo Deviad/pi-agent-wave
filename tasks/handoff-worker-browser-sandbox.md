@@ -99,25 +99,9 @@ Out of scope: the Crashpad warning; Linux hosts (untested).
 
 ## 5. Acceptance criteria (option 1, superseded)
 
-Option 1 was reverted; criteria 1 and 4 record what that implementation proved before the revert, and option 2's
+Option 1 was reverted; criteria 1 and 4 (removed as superseded) recorded what that implementation proved before the revert, and option 2's
 criteria belong to its own work order.
 
-- [ ] ~~On macOS, `doctor` reports a `worker-browser-startup` check from a real probe: `IORegisterForSystemPower`
-  called through JXA (`osascript -l JavaScript`, present on every macOS, unlike `python3`, which opens an
-  installer dialog without the Command Line Tools), first on the host as a control and then inside `agentfs run`
-  with the worker's flags and a temporary `HOME`. It is `warn`, never fatal: when denied, it names the cause
-  and the workaround; when the control fails, it says the probe is unavailable instead of blaming the sandbox.
-  It leaves nothing behind. Proof: a test in `test/` that runs the real probe under real AgentFS, skipping only off
-  macOS or without `agentfs`, asserts the host control succeeds and the check agrees with the sandboxed probe,
-  plus the `doctor` output from this host. Evidence: `test/doctor.test.ts` "the probe works on the host, and the
-  check agrees with the probe inside agentfs run and leaves nothing behind" (red on `53398ef` with no
-  `probeSystemPower` export, green after; it also asserts no `dg-doctor-browser-*` directory survives under
-  `SCRATCH_ROOT`). Mutations: a probe that always prints `root=0` fails the host-control assertion, and reporting
-  `ok` for a denied call fails the agreement assertion. `node scripts/doctor.mjs` on this host prints `[warn]
-  worker-browser-startup: browsers cannot start in graph workers on this host: agentfs run denies
-  IORegisterForSystemPower, …`. The scratch directory comes from `lib/agent-paths.mjs:makeScratchDir`, as the
-  package's no-`os.tmpdir()` rule requires; the session's delta lands under that directory's `HOME` and is removed
-  with it. The existing "is read-only" doctor test still passes.~~ Reverted; the implementation is in stash `91a9e70`.
 - [x] The background-process claim in §3 is reproduced or refuted, and the part (Pi's bash tool, ACPX or AgentFS)
   that kills the process is named. Proof: a bounded experiment recorded here. Refuted (§3): nothing kills a plain
   background process between calls; Pi's bash tool kills a call's tree only on abort or timeout.
@@ -125,12 +109,6 @@ criteria belong to its own work order.
   graph worker on an affected host. Evidence (after the revert): README "Known limitations" ("No browser inside
   a worker on macOS"), `AGENTS.md` "Known open limit, verified 2026-10-04", `specification.md` §5.3 "What the sandbox
   denies that a worker may need".
-- [ ] ~~Gate: `node --experimental-strip-types --test extensions/pi-agent-wave/test/*.test.ts` and `git diff --check`
-  green, with counts from the run made. 2026-10-04 on `53398ef` plus this change: 655 tests, 643 passed, 0 failed,
-  12 skipped (the 11 opt-in skips and "is not reported off macOS"); `git diff --check` clean; `npm run typecheck`
-  exit 0. The first run failed 1 test, "no shipped module reaches for tmpdir()", which this change then obeyed.
-  Bun package checks not run: `bun` is not installed on this host.~~ Superseded with option 1; the gate after the
-  revert is recorded under Status.
 
 ## 6. What to do now
 
