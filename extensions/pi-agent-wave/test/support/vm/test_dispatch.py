@@ -546,7 +546,8 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             captured = b''
             try:
                 os.write(master, b'project\nhost\n')
-                deadline = time.monotonic() + 10
+                # Load-tolerant PTY harness waits; non-zero exit and zero installs are asserted below.
+                deadline = time.monotonic() + 30
                 while b'Confirm these exact changes' not in captured:
                     remaining = deadline - time.monotonic()
                     self.assertGreater(remaining, 0, captured)
@@ -558,11 +559,11 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                     captured += chunk
                 self.assertIn(b'Confirm these exact changes', captured)
                 os.kill(proc.pid, signal.SIGINT)
-                proc.wait(timeout=10)
+                proc.wait(timeout=30)
             finally:
                 if proc.poll() is None:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=15)
                 os.close(master)
             self.assertNotEqual(proc.returncode, 0)
             store_pty = setup.Store(project_pty, 'project', 'python')

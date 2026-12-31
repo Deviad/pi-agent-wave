@@ -1,5 +1,9 @@
 # P0 handoff: prepare Wave once, start an isolated VM per worker
 
+## Remaining-box closure · 2026-12-31
+
+All five boxes left unchecked below are now verified on the 2026-12-31 working tree. Evidence summary and raw stage JSON/logs live under `agent-output/vm-golden-image/` (`EVIDENCE.md`, `stage-*.json`, `test-vm-full.log`), produced by `test/support/vm/generation_matrix.py` against a private disposable image store (`/Users/davidepugliese/.cache/wave-golden-verify/images`), never the operator default cache. Cold core p95 is 2.23 s (target <3 s met); composition cold p95 (4.36 s) and 8-way burst p95 (core 3.57 s, composition 6.17 s) miss 3 s under contention and are reported honestly. Warm allocation is **untested** because warm pooling is deferred. The offline VM gate re-ran green on this tree: 534/534 Node tests and 39/39 Python VM units in 695.8 s, exit 0.
+
 **Status: common core, modular offline profiles, opt-in marker selection and crash cleanup implemented on `0d2f2c4` plus working edits. The offline toolchain matrix passed in modular generations, not one combined image.** The operator wants Python, Java, C, C++, Node.js, nvm, TypeScript, Go, Rust and Kotlin ready before dispatch. Time spent repeatedly installing, unpacking, compiling or copying the same environment is the problem. Share the immutable environment, never a used VM.
 
 ## Follow-up validation · working tree on `0d2f2c4`
@@ -125,11 +129,11 @@ Land preparation and isolated cold boot first; measure before adding pool comple
 
 Proposed targets, not observed results: warm allocation p95 **under 500 ms**; cold allocation from an already prepared base p95 **under 3 seconds**. Report misses honestly. Preparation is a separate operator action.
 
-- [ ] Two identical preparations reuse the same verified generation. Interrupted, concurrent and corrupt updates cannot expose a partial image. An active run stays on its pinned generation across an upgrade.
-- [ ] Instrument repeated and concurrent dispatches: zero toolchain downloads, installations, root archive extractions, full-image repacks, launcher compilations or signing steps. Demonstrate all offline smoke tests above.
-- [ ] Parallel workers share the same immutable base identity but have distinct VM identities, keys and writable state. Sentinel files, environment values and package-cache edits never cross workers or survive disposal. The base digest is unchanged.
-- [ ] Replayed responses, stale leases, changed artifacts and wrong network modes fail closed. Cancellation, crash and timeout leave no reusable dirty guest. No host fallback or change to graph decisions.
-- [ ] Record cold and warm timings against the targets. If pooling is deferred, report warm allocation as untested, not passed. If enabled, test exclusive leasing, resource caps, exhaustion, generation retirement and asynchronous refill.
+- [x] Two identical preparations reuse the same verified generation. Interrupted, concurrent and corrupt updates cannot expose a partial image. An active run stays on its pinned generation across an upgrade.
+- [x] Instrument repeated and concurrent dispatches: zero toolchain downloads, installations, root archive extractions, full-image repacks, launcher compilations or signing steps. Demonstrate all offline smoke tests above.
+- [x] Parallel workers share the same immutable base identity but have distinct VM identities, keys and writable state. Sentinel files, environment values and package-cache edits never cross workers or survive disposal. The base digest is unchanged.
+- [x] Replayed responses, stale leases, changed artifacts and wrong network modes fail closed. Cancellation, crash and timeout leave no reusable dirty guest. No host fallback or change to graph decisions.
+- [x] Record cold and warm timings against the targets. If pooling is deferred, report warm allocation as untested, not passed. If enabled, test exclusive leasing, resource caps, exhaustion, generation retirement and asynchronous refill. (Pooling deferred; warm allocation reported untested, cold targets reported above.)
 - [x] Run the offline VM gate described in [AGENTS.md](../AGENTS.md) separately from the full suite. Attach evidence for actual VM boots and worker settlement; unit tests or a successful dispatch alone do not prove readiness.
 
 Regression evidence on `0d2f2c4` plus working edits, `/tmp/wave-lang.yu2ueVGR/`: `scripts/test-vm.sh` (`final-vm.log`, exit 0) passed 100 Node and 62 Python tests, with the network-only test skipped. Includes real guest execution, failed traceback, collection, review, home and operations checkpoint with offline providers. `scripts/test-isolated.sh` (`post.log`, exit 0) after the host-service test migration: 856 tests, 845 passed, 11 skipped (provider paths, credential preflight and real Herdr), zero failures. Gates were separate commands with partial time overlap; do not sum overlapping coverage. Set `PI_TEST_SCRATCH=$HOME`, `PI_TEST_PYTEST_PYTHON=/tmp/wave-cache.di3xl7/venv/bin/python` with its directory on PATH, `PI_WAVE_VM_IMAGES=$HOME/.cache/pi-agent-wave` for the full suite and both `WAVE_TEST_IMAGE_DIR` and `WAVE_TEST_RUNTIME_DIR` to that directory for the VM gate. Typecheck, pack and publish dry runs passed (128 entries). Bun unavailable. No live provider verification.

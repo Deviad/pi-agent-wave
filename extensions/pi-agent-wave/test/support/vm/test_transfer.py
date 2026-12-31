@@ -1,13 +1,20 @@
 """Opt-in, synthetic, offline Apple silicon VM tests. Run directly, never during discovery."""
+import base64
 import hmac
+import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
-from vm.transfer import decode, rehearsal
+from vm import transfer
+from vm.guest import ERROR_DOMAIN, Tracker, error_frame
+from vm.transfer import decode, rehearsal, verified_error
 
 
 class Transport(unittest.TestCase):
@@ -84,6 +91,107 @@ print('WAVE_TREE:{}')
                             "import pkg.module; open('pkg/__pycache__/hidden','w').write('other')"]:
                 with self.subTest(command=command), self.assertRaises(ValueError):
                     run(baseline, "import sys; sys.dont_write_bytecode=False; open('screen.py','w').write('edited')\n" + command)
+
+    def test_error_frame_key_request_kind_and_program_binding(self):
+        key = os.urandom(32)
+        request = {'kind': 'check', 'source': {}, 'command': 'print(1)'}
+        encoded = json.dumps(request).encode()
+        track = Tracker(request)
+        line = error_frame(key, encoded, track, ValueError('bad')).splitlines()[-1].encode('ascii')
+        detail = verified_error(line, key, encoded, request)
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail['kind'], 'check')
+
+        # Replay across keys, across serialized requests, or against a different kind/program yields no detail.
+        self.assertIsNone(verified_error(line, os.urandom(32), encoded, request))
+        other_encoded = json.dumps({'kind': 'check', 'source': {}, 'command': 'print(2)'}).encode()
+        self.assertIsNone(verified_error(line, key, other_encoded, request))
+        self.assertIsNone(verified_error(line, key, encoded, dict(request, kind='execute')))
+        self.assertIsNone(verified_error(line, key, encoded, dict(request, command='print(12345)')))
+        self.assertIsNone(verified_error(line + b'extra', key, encoded, request))
+
+        # Cross-request replay from a differently keyed line is also rejected.
+        encoded_b = json.dumps(dict(request, command='print(9)')).encode()
+        track_b = Tracker(dict(request, command='print(9)'))
+        line_b = error_frame(key, encoded_b, track_b, ValueError('other')).splitlines()[-1].encode('ascii')
+        self.assertIsNone(verified_error(line_b, key, encoded, request))
+        self.assertIsNotNone(verified_error(line_b, key, encoded_b, dict(request, command='print(9)')))
+
+    def test_launch_network_policy_expired_deadline_and_verified_error_only(self):
+        with tempfile.TemporaryDirectory(prefix='wave-launch-mock-') as tmp:
+            root = Path(tmp)
+            (root / 'ram').mkdir()
+            (root / 'ram' / 'init').write_bytes(b'init')
+            key = os.urandom(32)
+            captured = []
+
+            def fake_run(argv, **kwargs):
+                captured.append((list(argv), kwargs))
+                if len(captured) % 2 == 1:  # cpio
+                    return type('R', (), {'stdout': b'', 'stderr': b''})()
+                # boot: return a validly authenticated empty tree frame
+                req = (root / 'ram' / 'wave-fixture').read_bytes()
+                body = b'{"owned":{},"excluded":[]}'
+                tag = hmac.digest(key, req + b'\0' + body, 'sha256').hex().encode()
+                return type('R', (), {'stdout': b'VZ_STOPPED true\n',
+                                      'stderr': b'WAVE_TREE:' + tag + b':' + body + b'\n'})()
+
+            # 1. network=True on kind=verify NEVER enables --nat or bootTime.
+            with patch.object(transfer.subprocess, 'run', side_effect=fake_run):
+                captured.clear()
+                transfer.launch(root, key, {'kind': 'verify', 'name': 'x', 'source': 'pass', 'cache': 'x.pyc', 'payload': '',
+                                            'network': True})
+                boot_argv = captured[1][0]
+                self.assertNotIn('--nat', boot_argv)
+                self.assertNotIn('bootTime', json.loads((root / 'ram' / 'wave-fixture').read_text()))
+
+            # 2. network=True on kind=check enables --nat, bootTime and bounded online timeout.
+            with patch.object(transfer.subprocess, 'run', side_effect=fake_run):
+                captured.clear()
+                deadline = time.monotonic_ns() + 200_000_000_000
+                transfer.launch(root, key, {'kind': 'check', 'command': 'true', 'source': {}, 'network': True},
+                                work_deadline=deadline)
+                self.assertIn('--nat', captured[1][0])
+                self.assertIn('bootTime', json.loads((root / 'ram' / 'wave-fixture').read_text()))
+                self.assertLessEqual(captured[1][1]['timeout'], 160)
+                self.assertGreater(captured[1][1]['timeout'], 150)
+
+            # 3. Expired work_deadline refuses before any subprocess is spawned (no VM started).
+            with patch.object(transfer.subprocess, 'run', side_effect=fake_run) as run_mock:
+                run_mock.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'adaptive_parent_time'):
+                    transfer.launch(root, key, {'kind': 'execute', 'command': 'true', 'source': {}},
+                                    work_deadline=time.monotonic_ns() - 1)
+                run_mock.assert_not_called()
+
+            # 4. Authenticated guest error attaches vm_guest_detail ONLY with clean VZ_STOPPED true proof.
+            err_req = {'kind': 'check', 'command': 'raise SystemExit(1)', 'source': {}}
+            err_encoded = json.dumps(err_req).encode()
+            t = Tracker(err_req)
+            t.phase, t.reason, t.timeout = 'wait', 'wait.timeout', 1000
+            err_line = error_frame(key, json.dumps(err_req).encode(), t, subprocess.TimeoutExpired(cmd='x', timeout=1)).splitlines()[-1]
+
+            def error_run(argv, **kwargs):
+                if len(argv) and str(argv[0]).endswith('boot'):
+                    return type('R', (), {'stdout': b'VZ_STOPPED true\n', 'stderr': err_line.encode('ascii') + b'\n'})()
+                return type('R', (), {'stdout': b'', 'stderr': b''})()
+
+            with patch.object(transfer.subprocess, 'run', side_effect=error_run):
+                with self.assertRaises(ValueError) as caught:
+                    transfer.launch(root, key, dict(err_req))
+                self.assertTrue(hasattr(caught.exception, 'vm_guest_detail'))
+                self.assertEqual(caught.exception.vm_guest_detail['reason'], 'wait.timeout')
+
+            # 5. Same signed error WITHOUT clean shutdown marker attaches NO detail (ambiguous boot is untrusted).
+            def ambiguous_run(argv, **kwargs):
+                if len(argv) and str(argv[0]).endswith('boot'):
+                    return type('R', (), {'stdout': b'', 'stderr': err_line.encode('ascii') + b'\n'})()
+                return type('R', (), {'stdout': b'', 'stderr': b''})()
+
+            with patch.object(transfer.subprocess, 'run', side_effect=ambiguous_run):
+                with self.assertRaises(ValueError) as caught:
+                    transfer.launch(root, key, dict(err_req))
+                self.assertFalse(hasattr(caught.exception, 'vm_guest_detail'))
 
 
 if __name__ == '__main__':

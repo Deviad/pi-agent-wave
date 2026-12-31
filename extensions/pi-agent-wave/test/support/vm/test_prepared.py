@@ -215,5 +215,84 @@ with prepared.allocate(pathlib.Path(sys.argv[2]),sys.argv[3]) as root:
             self.assertFalse(published.exists())
 
 
+    def test_concurrent_prepare_publishes_once_and_cleans_staging(self):
+        import base64
+        from concurrent.futures import ThreadPoolExecutor
+
+        def fake_prepare(root, images_dir, runtime):
+            (root / 'Image').write_bytes(b'fake-image')
+            (root / 'boot').write_bytes(b'fake-boot')
+            (root / 'ram').mkdir()
+            (root / 'ram' / 'pip.whl').write_bytes(b'fake-pip')
+            (root / 'ram' / 'npm').mkdir()
+
+        def fake_decode(stopped, stream, key, request):
+            self.assertEqual(stopped, b'VZ_STOPPED true\n')
+            marker = base64.b64decode(json.loads(request)['inputs']['marker']).decode()
+            return dict(status=0, output=marker + '\n', tree={})
+
+        with tempfile.TemporaryDirectory(prefix='wave-concurrent-') as tmp:
+            images = Path(tmp)
+            with patch.object(prepared.transfer, 'prepare', side_effect=fake_prepare), \
+                    patch.object(prepared.transfer, 'node_runtime', return_value=None), \
+                    patch.object(prepared, 'pack', side_effect=lambda ram, out: Path(out).write_bytes(b'packed-cpio')), \
+                    patch.object(prepared.subprocess, 'run', return_value=type('R', (), {'stdout': b'VZ_STOPPED true\n', 'stderr': b''})()), \
+                    patch.object(prepared.transfer, 'decode', side_effect=fake_decode):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(lambda _: prepared.prepare(images), range(4)))
+                self.assertEqual(len(set(results)), 1, f'all concurrent callers receive the same pin: {results}')
+                pin = results[0]
+                self.assertEqual(os.listdir(images / 'generations'), [pin], 'only final pin remains; staging cleaned')
+                with prepared.allocate(images / 'generations', pin):
+                    pass
+
+    def test_corrupt_or_preexisting_directory_never_exposes_partial_generation(self):
+        import base64
+
+        def fake_prepare(root, images_dir, runtime):
+            (root / 'Image').write_bytes(b'fake-image')
+            (root / 'boot').write_bytes(b'fake-boot')
+            (root / 'ram').mkdir()
+            (root / 'ram' / 'pip.whl').write_bytes(b'fake-pip')
+            (root / 'ram' / 'npm').mkdir()
+
+        def fake_decode(stopped, stream, key, request):
+            marker = base64.b64decode(json.loads(request)['inputs']['marker']).decode()
+            return dict(status=0, output=marker + '\n', tree={})
+
+        with tempfile.TemporaryDirectory(prefix='wave-corrupt-') as tmp:
+            images = Path(tmp)
+            with patch.object(prepared.transfer, 'prepare', side_effect=fake_prepare), \
+                    patch.object(prepared.transfer, 'node_runtime', return_value=None), \
+                    patch.object(prepared, 'pack', side_effect=lambda ram, out: Path(out).write_bytes(b'packed-cpio')), \
+                    patch.object(prepared.subprocess, 'run', return_value=type('R', (), {'stdout': b'VZ_STOPPED true\n', 'stderr': b''})()), \
+                    patch.object(prepared.transfer, 'decode', side_effect=fake_decode):
+                pin = prepared.prepare(images)
+                base_cpio = images / 'generations' / pin / 'base.cpio'
+                os.chmod(base_cpio, 0o600)
+                base_cpio.write_bytes(b'tampered-base')
+                with self.assertRaises(ValueError):
+                    with prepared.allocate(images / 'generations', pin):
+                        pass
+                with self.assertRaises(ValueError):
+                    prepared.prepare(images, reuse=pin)
+                # Fresh prepare cannot silently replace a corrupt pre-existing published directory.
+                with self.assertRaises(ValueError):
+                    prepared.prepare(images)
+                self.assertEqual(base_cpio.read_bytes(), b'tampered-base', 'foreign/corrupt cache not clobbered')
+
+        with tempfile.TemporaryDirectory(prefix='wave-preexist-') as tmp:
+            images = Path(tmp)
+            # Pre-create the exact target directory with unrelated partial bytes before any build.
+            expected_pin = '0' * 64
+            prepared.generation_directory(images)
+            target = images / 'generations' / expected_pin
+            target.mkdir(mode=0o700)
+            (target / 'partial-file').write_bytes(b'partial')
+            with self.assertRaises((ValueError, OSError)):
+                prepared.allocate(images / 'generations', expected_pin).__enter__()
+            self.assertTrue((target / 'partial-file').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
