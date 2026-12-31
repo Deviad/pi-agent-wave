@@ -2,6 +2,8 @@
 
 **Status: steps 1–3 and supervisor guidance committed in `51d1b65`; proposal deadline follow-up implemented locally; live acceptance pending.** Step 4 is not approved. The incident analysis below describes the pre-fix behavior. Two separate runs died with the identical error on the same model. This is a recurring class, not bad luck.
 
+**Audit update (2026-12-31, offline):** Decision 4 **single-action decoding** (one native `toolCall` plus one string commentary block, two tool calls rejected, JSON path unchanged) is implemented and recorded in `product.md`, `specification.md` and `AGENTS.md`; box 73 is now ticked. **Separate correction budgets** (Decision 4 second bullet) remain unapproved and unimplemented — the "Step 4 is not approved" line above applies to that unimplemented remainder and Decision 3, not to single-action decoding. The live Legal Assistant US-006 dispatch in box 74 remains unperformed.
+
 - `run_671ba9e0-4951-4b5b-8b56-cef8efa9ace4` / `op_80b264ac-8082-4ef1-8df6-a434d5fd6b64`
 - `run_65568024-06f2-480f-8508-eef101982464` / `op_790121b4-89f5-46d2-8ec8-2b8489f47d94` (Legal Assistant US-006, `alibaba/deepseek-v4.1-flash`)
 
@@ -70,8 +72,10 @@ Stop writing "Read `/inputs/<name>`" in worker tasks; say "inspect with `run_che
 - [x] A `provider-proposal-invalid` failure advances the frozen chain within budget and never loops; ownership, approval and unlaunched-command classifications are unchanged.
 - [x] Retained metadata distinguishes input-namespace misses from unknown keys and records block shape, with a redaction test proving no draft text or credentials survive.
 - [x] `VM proposal deadline exceeded` classifies as a bounded transient timeout and advances the frozen chain, asserted through `classifyFailure` rather than by reading the pattern list.
-- [ ] If decision 4 is approved: `text+toolCall` accepted, two tool calls rejected, JSON path unchanged, and the amended invariant updated in both records and the locking test in the same change.
+- [x] If decision 4 is approved: `text+toolCall` accepted, two tool calls rejected, JSON path unchanged, and the amended invariant updated in both records and the locking test in the same change.
+  - Audit note (2026-12-31, offline on `3d4801e`): Records updated (`product.md` commentary rule, `specification.md` `proposal.decode` rule, `AGENTS.md` accompanying-text rule). Locking test `MandatoryVM.test_native_commentary_never_selects_an_ambiguous_or_invalid_call` now also asserts native positive acceptance of `[text, tool]` and `[tool, text]` plus unchanged JSON two-text rejection — 1/1 OK (`agent-output/task-audit/native-commentary.log`). Separate correction budgets remain untouched/unapproved.
 - [ ] Offline VM gate per [AGENTS.md](../AGENTS.md) reported separately from the full suite, then one real Legal Assistant US-006 dispatch with retained evidence of worker start, proposal acceptance, settlement and integration. Dispatch alone is not success.
+  - Audit note (2026-12-31, offline on `3d4801e`): Offline VM gate (`scripts/test-vm.sh`) was reported separately in `handoff-vm-golden-image.md` and is NOT re-run end-to-end in this audit; focused real VM offline loopback checks re-run today passed (`Dispatch.test_collection` and `Dispatch.test_applied_review`, 2 tests OK, 0 cloud-hypervisor processes left). The Legal Assistant US-006 live dispatch with retained start/acceptance/settlement/integration evidence still needs explicit operator authorization and the external repository.
 
 ## Deadline follow-up evidence
 

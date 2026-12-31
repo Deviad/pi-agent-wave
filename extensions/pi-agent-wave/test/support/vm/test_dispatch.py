@@ -2630,6 +2630,15 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
                     proposal.decode({}, 0, {}, dict(content=blocks, stopReason='stop'), native)
                 self.assertEqual(raised.exception.reason, reason)
             validate.assert_not_called()
+        import time
+        expected = {'name': 'submit_answer', 'arguments': {}}
+        with patch.object(proposal, 'schema', return_value=expected) as validate:
+            for blocks in ([text, tool], [tool, text]):
+                self.assertIs(proposal.decode({}, time.time() + 60, {}, dict(content=blocks, stopReason='toolUse'), True), expected)
+            self.assertEqual(validate.call_count, 2)
+        with self.assertRaises(proposal.Rejection) as json_bad:
+            proposal.decode({}, time.time() + 60, {}, dict(content=[text, text], stopReason='stop'), False)
+        self.assertEqual(json_bad.exception.reason, 'blocks')
 
     def test_native_planner_correction_never_runs_an_unvalidated_call(self):
         import vm_broker as broker
