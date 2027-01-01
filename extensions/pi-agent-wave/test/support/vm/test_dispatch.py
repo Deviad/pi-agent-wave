@@ -1262,6 +1262,90 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             with self.subTest(outcome='setup failure'), patch.object(os, 'set_blocking', side_effect=OSError):
                 self.assertEqual(worker(path, None), 'authoritative')
 
+    def test_transcript_partial_idle_flush_and_secret_ticks(self):
+        import threading
+        import time
+        import vm_draft as draft
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'providers/pi-agent').mkdir(parents=True)
+            (root / 'providers/pi-agent/auth.json').write_text(json.dumps({'test': {'key': 'hunter2-canary-xyz'}}))
+            path = root / 'request.json'
+            seen = []
+            stop = threading.Event()
+
+            def collect():
+                while not stop.is_set():
+                    try:
+                        raw = (root / 'vm-draft.json').read_text()
+                        if raw and (not seen or seen[-1] != raw):
+                            seen.append(raw)
+                    except OSError:
+                        pass
+                    time.sleep(0.01)
+
+            sampler = threading.Thread(target=collect, daemon=True)
+            sampler.start()
+            try:
+                with patch.object(draft, 'provider_call', return_value=1), draft.preview(path, 'digest'):
+                    draft.begin(1, True, {})
+                    pipe = draft._pipe.get()
+                    def send(mode, text):
+                        payload = ''.join(json.dumps([1, mode, text[i:i + 64]]) + '\n' for i in range(0, len(text), 64)) or (json.dumps([1, mode, '']) + '\n')
+                        for line in payload.splitlines(True):
+                            os.write(pipe.fd, line.encode())
+                    send('reasoning', 'Investigating parser boundaries without newline')
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline:
+                        texts = [e['text'] for s in map(json.loads, seen) for e in s.get('entries', [])]
+                        if any('Investigating parser' in t for t in texts):
+                            break
+                        time.sleep(0.02)
+                    texts = [e['text'] for s in map(json.loads, seen) for e in s.get('entries', [])]
+                    self.assertTrue(any('Investigating parser' in t for t in texts), f'idle partial line never published: {texts}')
+                    time.sleep(0.35)
+                    partial_states = list(seen)
+                    send('reasoning', ' and finishing the last words now')
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline:
+                        texts = [e['text'] for s in map(json.loads, seen) for e in s.get('entries', [])]
+                        if any('Investigating parser boundaries without newline and finishing the last words' in t for t in texts):
+                            break
+                        time.sleep(0.02)
+                    final_mid = [e['text'] for s in map(json.loads, seen) for e in s.get('entries', []) if e['kind'] == 'reasoning']
+                    self.assertTrue(any('Investigating parser boundaries without newline and finishing the last words' in t for t in final_mid), final_mid)
+                    for t in final_mid:
+                        self.assertEqual(t.count('Investigating parser'), 1, t)
+                    send('reasoning', '')
+
+                    secrets = [
+                        'Authorization: Bearer canary-bearer-secret-12345\n',
+                        'config = {"api_key": "canary-key-secret-98765"} done_marker\n',
+                        '-----BEGIN PRIVATE KEY-----\ncanary-pem-secret-body\n-----END PRIVATE KEY-----\n',
+                        'https://user:canary-pass-secret@example.invalid/x done_marker\n',
+                        'value is hunter2-canary-xyz next_marker\n',
+                    ]
+                    for text in secrets:
+                        pos = 0
+                        while pos < len(text):
+                            step = text[pos:pos + 7]
+                            os.write(pipe.fd, json.dumps([1, 'reasoning', step]).encode() + b'\n')
+                            pos += 7
+                            time.sleep(0.06)
+                        time.sleep(0.3)
+            finally:
+                stop.set()
+                sampler.join(1)
+            all_text = '\n'.join(e['text'] for raw in seen for e in json.loads(raw).get('entries', []))
+            texts_only = [e['text'] for raw in seen for e in json.loads(raw).get('entries', [])]
+            for canary in ('canary-bearer-secret-12345', 'canary-key-secret-98765', 'canary-pem-secret-body', 'canary-pass-secret', 'hunter2-canary-xyz'):
+                self.assertNotIn(canary, all_text)
+                grams = {canary[i:i + 5] for i in range(len(canary) - 4)}
+                leaked = [g for g in grams if any(g in t for t in texts_only)]
+                self.assertEqual(leaked, [], f'secret fragment leaked for {canary}: {leaked[:4]}')
+            self.assertIn('done_marker', all_text)
+            self.assertIn('next_marker', all_text)
+
     def test_transcript_is_lossy_private_and_redacted(self):
         import io
         import vm_draft as draft
@@ -1512,6 +1596,92 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             big = replay(*[[1, 'proposal', 'x' * 16384], [1, 'proposal', '']] * 4)
             self.assertTrue(big['truncated'])
             self.assertLessEqual(sum(len(e['text']) for e in big['entries']), 48000)
+
+    def test_transcript_canary_matrix_every_split_with_idle_ticks(self):
+        import threading
+        import time
+        import vm_draft as draft
+        canaries = [
+            ('bearer', 'Authorization: Bearer canarybearer7777', ('canarybearer7777',)),
+            ('quoted assignment', 'password = "quotedcanary8888"', ('quotedcanary8888',)),
+            ('sk- token', 'sk-canarysk0000111122223333', ('canarysk0000', 'sk-canarysk')),
+            ('sk-ant- token', 'sk-ant-canaryant000044445555', ('canaryant0000', 'sk-ant-canary')),
+            ('URL userinfo', 'https://canaryuser:canarypass6666@example.invalid/x', ('canarypass6666', 'canaryuser')),
+            ('PEM key', '-----BEGIN PRIVATE KEY-----\npemcanaryline1abc\npemcanaryline2def\n-----END PRIVATE KEY-----', ('pemcanaryline1', 'pemcanaryline2')),
+            ('folded header', 'X-Api-Key: foldedhdrAAAA0000\r\n foldedtailBBBB1111', ('foldedhdrAAAA', 'foldedtailBBBB')),
+            ('multiline known', 'knownfirst9999\nknownsecond8888', ('knownfirst9999', 'knownsecond8888')),
+        ]
+        old_idle = draft._IDLE_SECONDS
+        orig_write = draft._write
+        published = []
+        def capture(target_arg, state):
+            published.append(dict(state))
+            return orig_write(target_arg, state)
+        draft._IDLE_SECONDS = 0.002
+        draft._write = capture
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / 'vm-draft.json'
+                (root / 'providers/pi-agent').mkdir(parents=True)
+                (root / 'providers/pi-agent/auth.json').write_text(json.dumps({'token': 'knownfirst9999\nknownsecond8888'}))
+                cases = []
+                meta = {}
+                next_call = [500]
+
+                def add_case(name, leaks, line):
+                    call_no = next_call[0]
+                    next_call[0] += 1
+                    cases.append(call_no)
+                    meta[call_no] = (name, leaks)
+                    return call_no
+
+                whole_cases = []
+                for name, secret, leaks in canaries:
+                    line = 'Start safe ' + secret + ' end safe'
+                    whole_cases.append((add_case(name, leaks, line), line))
+                split_cases = []
+                for name, secret, leaks in canaries:
+                    line = 'Start safe ' + secret + ' end safe'
+                    for cut in range(1, len(line)):
+                        call_no = add_case(name, leaks, line)
+                        split_cases.append((call_no, line[:cut], line[cut:]))
+
+                r_fd, w_fd = os.pipe()
+                def feed():
+                    try:
+                        for call_no, text in whole_cases:
+                            os.write(w_fd, (json.dumps([call_no, 'text', text]) + '\n').encode())
+                            os.write(w_fd, (json.dumps([call_no, 'text', '']) + '\n').encode())
+                        for call_no, first, second in split_cases:
+                            os.write(w_fd, (json.dumps([call_no, 'text', first]) + '\n').encode())
+                            time.sleep(0.005)
+                            os.write(w_fd, (json.dumps([call_no, 'text', second]) + '\n').encode())
+                            os.write(w_fd, (json.dumps([call_no, 'text', '']) + '\n').encode())
+                            time.sleep(0.0015)
+                    finally:
+                        os.close(w_fd)
+                thread = threading.Thread(target=feed)
+                thread.start()
+                draft._listen(os.fdopen(r_fd, 'rb'), target, 'digest')
+                thread.join()
+
+                by_call = {}
+                for state in published:
+                    by_call.setdefault(state['call'], []).append(state)
+                for call_no in cases:
+                    snaps = by_call.get(call_no, [])
+                    self.assertTrue(snaps, f'case {call_no} published nothing')
+                    name, leaks = meta[call_no]
+                    for snap in snaps:
+                        raw = json.dumps(snap)
+                        for leak in leaks:
+                            self.assertNotIn(leak, raw, f'{name} call {call_no} leaked {leak} in {raw[:300]}')
+                    final_text = ''.join(e['text'] for e in snaps[-1]['entries'])
+                    self.assertIn('Start safe', final_text, f'{name} call {call_no} lost safe prefix')
+        finally:
+            draft._IDLE_SECONDS = old_idle
+            draft._write = orig_write
 
     def test_native_activity_is_live_private_and_call_bound(self):
         import hashlib

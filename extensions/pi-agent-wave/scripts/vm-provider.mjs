@@ -106,45 +106,56 @@ export async function propose(binding, systemPrompt, content, apiKey, thinking, 
 	const fragments = new Map();
 	const fd = Number(process.env.WAVE_DRAFT_FD), call = Number(process.env.WAVE_DRAFT_CALL);
 	let preview = Number.isInteger(fd) && fd >= 3 && Number.isInteger(call) && call > 0;
-	let remaining = 49152;
-	// Display-only forwarding of the model's own stream. Lossy: a full pipe disables the
-	// preview for the rest of this call; it never waits for a reader or alters the proposal.
-	const send = (mode, text) => {
+	const openModes = new Set();
+	const writeFrame = (mode, text) => {
 		if (!preview) return;
+		const frame = Buffer.from(JSON.stringify([call, mode, text]) + '\n');
 		try {
-			for (const part of text.matchAll(/[\s\S]{1,64}/gu)) {
-				const frame = Buffer.from(JSON.stringify([call, mode, part[0]]) + '\n');
-				remaining -= frame.length;
-				if (remaining < 0 || writeSync(fd, frame) !== frame.length) { preview = false; return; }
-			}
-		} catch { preview = false; }
+			const written = writeSync(fd, frame);
+			// Short nonblocking writes drop only this frame; a later frame still gets through.
+			if (written !== frame.length) return;
+		} catch (error) {
+			const code = error && typeof error === 'object' ? error.code : undefined;
+			if (code === 'EAGAIN' || code === 'EWOULDBLOCK') return;
+			if (code === 'EPIPE' || code === 'EBADF' || code === 'ENXIO') preview = false;
+		}
+	};
+	// Display-only forwarding of the model's own stream. Lossy: a full pipe drops frames
+	// without waiting or disabling later frames; it never alters the proposal.
+	const send = (mode, text) => {
+		if (typeof text !== 'string' || !text) return;
+		openModes.add(mode);
+		for (const part of text.matchAll(/[\s\S]{1,64}/gu)) writeFrame(mode, part[0]);
 	};
 	const end = (mode) => {
-		if (!preview) return;
-		try {
-			const frame = Buffer.from(JSON.stringify([call, mode, '']) + '\n');
-			remaining -= frame.length;
-			if (remaining < 0 || writeSync(fd, frame) !== frame.length) preview = false;
-		} catch { preview = false; }
+		if (!openModes.delete(mode)) return;
+		writeFrame(mode, '');
 	};
 	const activity = Number(process.env.WAVE_ACTIVITY_FD);
 	let nextSignal = Number.isSafeInteger(activity) && activity >= 3 ? 0 : Infinity;
-	for await (const event of events) {
-		const now = performance.now();
-		if (now >= nextSignal) {
-			nextSignal = now + 1000;
-			try { writeSync(activity, '.'); } catch { /* Nonblocking, display only. Drop this sample. */ }
+	try {
+		for await (const event of events) {
+			const now = performance.now();
+			if (now >= nextSignal) {
+				nextSignal = now + 1000;
+				try { writeSync(activity, '.'); } catch { /* Nonblocking, display only. Drop this sample. */ }
+			}
+			if (event.type === 'text_delta') send('text', event.delta);
+			else if (event.type === 'thinking_delta') send('reasoning', event.delta);
+			else if (event.type === 'thinking_end') end('reasoning');
+			else if (event.type === 'text_end') end('text');
+			else if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);
+			else if (event.type === 'toolcall_end') {
+				const raw = fragments.get(event.contentIndex);
+				let args = raw;
+				try { args = raw === undefined ? event.toolCall.arguments : JSON.parse(raw); } catch { /* keep raw text */ }
+				send('tool', JSON.stringify({ name: event.toolCall.name, arguments: args }));
+				end('tool');
+			}
 		}
-		if (event.type === 'text_delta') send('text', event.delta);
-		else if (event.type === 'thinking_delta') send('reasoning', event.delta);
-		else if (event.type === 'toolcall_delta') fragments.set(event.contentIndex, (fragments.get(event.contentIndex) ?? '') + event.delta);
-		else if (event.type === 'toolcall_end') {
-			const raw = fragments.get(event.contentIndex);
-			let args = raw;
-			try { args = raw === undefined ? event.toolCall.arguments : JSON.parse(raw); } catch { /* keep raw text */ }
-			send('tool', JSON.stringify({ name: event.toolCall.name, arguments: args }));
-			end('tool');
-		}
+	} finally {
+		end('reasoning');
+		end('text');
 	}
 	const message = await events.result();
 	if (message.stopReason === 'error') {

@@ -8,7 +8,7 @@ import { GraphStore } from '../store.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { liveViewFor, refreshLiveView } from '../lib/live-stream.ts';
-import { terminalText, viewerExitDecision, viewerPlan, viewerSidebar, viewerState, viewerTimingsFromEnv } from '../lib/worker-view.ts';
+import { renderViewerFrame, terminalText, viewerExitDecision, viewerPlan, viewerSidebar, viewerState, viewerTimingsFromEnv } from '../lib/worker-view.ts';
 
 async function display(path: string, key: string): Promise<void> {
 	const db = new DatabaseSync(path, { readOnly: true });
@@ -102,7 +102,8 @@ async function display(path: string, key: string): Promise<void> {
 				if (!incomplete) layout = { width, height };
 				rows.push(...draftViewport(view, width, height).lines);
 			} else if (live) rows.push(...wrap(live.lines.length ? live.lines.join('\n') : live.note ?? ''));
-			process.stdout.write('\x1b[2J\x1b[H' + [...rows, ...footer].join('\n') + '\n');
+			const frameLines = [...rows, ...footer];
+			process.stdout.write(process.stdout.isTTY ? renderViewerFrame(frameLines) : frameLines.join('\n') + '\n');
 			await sidebar(state);
 			await sleep(Math.min(decision.delayMs, 250));
 		}

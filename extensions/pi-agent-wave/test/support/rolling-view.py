@@ -36,10 +36,14 @@ def capture(label, *markers, width=None):
     while time.monotonic() < deadline:
         if not select.select([master], [], [], 0.2)[0]:
             continue
-        buf = (buf + os.read(master, 65536)).split(b'\x1b[2J\x1b[H')[-1]
-        if not buf.endswith(b'\n'):
+        raw_buf = os.read(master, 65536)
+        buf = (buf + raw_buf).split(b'\x1b[H')[-1]
+        if not buf.endswith(b'\x1b[J'):
             continue
-        text = buf.decode().replace('\r', '')
+        clean = buf.replace(b'\x1b[K', b'').replace(b'\x1b[J', b'')
+        if b'\x1b' in clean:
+            continue
+        text = clean.decode().replace('\r', '')
         assert not re.search(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]|stuck|retry|cancellation', text, re.I)
         if width and any(len(line) > width for line in text.splitlines()):
             continue

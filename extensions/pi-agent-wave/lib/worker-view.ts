@@ -19,6 +19,11 @@ export function viewerLabel(view: Viewer): string {
 	return `Wave ${view.role} ${id}`;
 }
 
+export function renderViewerFrame(rows: string[]): string {
+	const body = rows.map((row) => `${row.replace(/[\r\n]+/g, '\n').replace(/\n/g, '\x1b[K\n')}\x1b[K`).join('\n');
+	return `\x1b[H${body}\x1b[J`;
+}
+
 export function terminalText(text: string): string {
 	return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
 }

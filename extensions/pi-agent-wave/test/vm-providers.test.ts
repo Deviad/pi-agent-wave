@@ -229,3 +229,118 @@ for (const selected of ['claude-code/claude-sonnet-4-6', 'openai-codex/gpt-5.6-l
 		}
 	});
 }
+
+test('native preview streams beyond 48 KiB and closes reasoning and text modes at boundaries', () => {
+	const script = `
+import { closeSync } from 'node:fs';
+import { propose, route } from './vm-provider.mjs';
+const binding = route('openai-codex/gpt-5.6-luna');
+const reasoningPrefix = Array.from({ length: 2000 }, (_, i) => 'think-' + i + ' ' + 'x'.repeat(75) + '\\n');
+const message = await propose(binding, '', '', 'synthetic', 'off', () => ({
+	async *[Symbol.asyncIterator]() {
+		for (const delta of reasoningPrefix) yield { type: 'thinking_delta', contentIndex: 0, delta };
+		yield { type: 'thinking_delta', contentIndex: 0, delta: 'tail-unterminated-reasoning' };
+		yield { type: 'thinking_end', contentIndex: 0 };
+		yield { type: 'text_delta', contentIndex: 1, delta: 'public answer line\\npartial answer end' };
+		yield { type: 'text_end', contentIndex: 1 };
+		yield { type: 'toolcall_end', contentIndex: 2, toolCall: { name: 'submit_changes', arguments: { answer: 'ok' } } };
+	},
+	result: async () => ({ role: 'assistant', provider: binding.model.provider, model: binding.model.id,
+		stopReason: 'toolUse', content: [{ type: 'toolCall', name: 'submit_changes', arguments: { answer: 'ok' }, rawArguments: '{"answer":"ok"}' }] }),
+}), [{ name: 'submit_changes' }]);
+closeSync(Number(process.env.WAVE_DRAFT_FD));
+console.log(JSON.stringify(message));`;
+	const driver = `import json, os, subprocess, sys, threading
+r, w = os.pipe()
+os.set_blocking(w, False)
+buf = bytearray()
+def drain():
+    while True:
+        chunk = os.read(r, 65536)
+        if not chunk: break
+        buf.extend(chunk)
+t = threading.Thread(target=drain)
+t.start()
+env = dict(os.environ, WAVE_DRAFT_FD=str(w), WAVE_DRAFT_CALL='1')
+p = subprocess.run([sys.argv[1], '--experimental-strip-types', '--input-type=module', '-e', sys.argv[2]],
+                   env=env, pass_fds=(w,), capture_output=True, text=True, timeout=30)
+os.close(w)
+t.join(5)
+os.close(r)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr)
+    sys.exit(1)
+frames = [json.loads(line) for line in buf.decode().splitlines() if line]
+reasoning = ''.join(f[2] for f in frames if f[1] == 'reasoning' and f[2])
+texts = [i for i, f in enumerate(frames) if f[1] == 'text' and f[2]]
+reasons = [i for i, f in enumerate(frames) if f[1] == 'reasoning' and f[2]]
+out = {
+    'reasonCount': len(reasons),
+    'lastThinkPresent': 'think-1999' in reasoning,
+    'reasonTailPresent': 'tail-unterminated-reasoning' in reasoning,
+    'reasonTerminator': bool(reasons) and any(i > reasons[-1] and frames[i][1] == 'reasoning' and frames[i][2] == '' for i in range(len(frames))),
+    'textTailPresent': any('partial answer end' in frames[i][2] for i in texts),
+    'textTerminator': bool(texts) and any(i > texts[-1] and frames[i][1] == 'text' and frames[i][2] == '' for i in range(len(frames))),
+}
+print(json.dumps(out))`;
+	const out = JSON.parse(execFileSync('python3', ['-IB', '-c', driver, process.execPath, script], {
+		cwd: new URL('../scripts/', import.meta.url), env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: 'utf8',
+	}));
+	assert.ok(out.reasonCount > 1500, `expected continuous reasoning frames past 48 KiB, got ${out.reasonCount}`);
+	assert.deepEqual({ ...out, reasonCount: undefined }, {
+		lastThinkPresent: true, reasonTailPresent: true, reasonTerminator: true,
+		textTailPresent: true, textTerminator: true,
+		reasonCount: undefined,
+	}, JSON.stringify(out));
+});
+
+test('native preview recovers after EAGAIN pipe backpressure instead of latching off', () => {
+	const script = `
+import { closeSync } from 'node:fs';
+import { propose, route } from './vm-provider.mjs';
+const binding = route('openai-codex/gpt-5.6-luna');
+const message = await propose(binding, '', '', 'synthetic', 'off', () => ({
+	async *[Symbol.asyncIterator]() {
+		for (let i = 0; i < 250; i++) yield { type: 'thinking_delta', contentIndex: 0, delta: 'early-' + i + ' ' + 'y'.repeat(40) + '\\n' };
+		await new Promise(r => setTimeout(r, 500));
+		yield { type: 'thinking_delta', contentIndex: 0, delta: 'LATE_AFTER_EAGAIN_MARKER unwound line\\n' };
+		yield { type: 'thinking_end', contentIndex: 0 };
+	},
+	result: async () => ({ role: 'assistant', provider: binding.model.provider, model: binding.model.id,
+		stopReason: 'stop', content: [{ type: 'text', text: 'done' }] }),
+}), []);
+if (process.env.WAVE_DRAFT_FD) closeSync(Number(process.env.WAVE_DRAFT_FD));
+console.log(JSON.stringify(message));`;
+	const driver = `import os, subprocess, sys, threading, time
+cmd = [sys.argv[1], '--experimental-strip-types', '--input-type=module', '-e', sys.argv[2]]
+base_env = {k: v for k, v in os.environ.items() if k not in ('WAVE_DRAFT_FD', 'WAVE_DRAFT_CALL')}
+baseline = subprocess.check_output(cmd, env=base_env, timeout=20)
+r, w = os.pipe()
+os.set_blocking(w, False)
+try:
+    while True: os.write(w, b'x')
+except BlockingIOError: pass
+os.read(r, 6144)
+seen = []
+def drain():
+    time.sleep(0.25)
+    while True:
+        chunk = os.read(r, 65536)
+        if not chunk: break
+        seen.append(chunk)
+t = threading.Thread(target=drain)
+t.start()
+env = dict(base_env, WAVE_DRAFT_FD=str(w), WAVE_DRAFT_CALL='1')
+p = subprocess.run(cmd, env=env, pass_fds=(w,), capture_output=True, timeout=20)
+os.close(w)
+t.join(5)
+os.close(r)
+assert p.returncode == 0, p.stderr
+assert p.stdout == baseline, (p.stdout[:200], baseline[:200])
+data = b''.join(seen)
+print('LATE_PRESENT=' + str(b'LATE_AFTER_EAGAIN_MARKER' in data))`;
+	const out = execFileSync('python3', ['-IB', '-c', driver, process.execPath, script], {
+		cwd: new URL('../scripts/', import.meta.url), env: { PATH: process.env.PATH, HOME: process.env.HOME }, encoding: 'utf8',
+	}).trim();
+	assert.equal(out, 'LATE_PRESENT=True');
+});

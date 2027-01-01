@@ -11,7 +11,7 @@ import { createHeadlessAcpxAttemptIdentity } from '../lib/acpx-types.ts';
 import { renderStatus } from '../commands.ts';
 import { blockerFor, lifecycleFor } from '../lib/worker-lifecycle.ts';
 import assert from 'node:assert/strict';
-import { ensureViewer, viewerExitDecision, viewerLabel, viewerState, terminalText } from '../lib/worker-view.ts';
+import { ensureViewer, renderViewerFrame, viewerExitDecision, viewerLabel, viewerState, terminalText } from '../lib/worker-view.ts';
 
 const view = { workspace: 'w1', db: '/private/db', key: 'attempt', role: 'reviewer' };
 
@@ -161,4 +161,11 @@ test('viewerExitDecision closes terminal states, times dismiss and stale states,
 	assert.equal(viewerExitDecision(staleDefault, { elapsedInPhaseMs: 599_999 }).action, 'wait');
 	assert.equal(viewerExitDecision(staleDefault, { elapsedInPhaseMs: 600_000 }).action, 'exit');
 	assert.equal(viewerExitDecision({ label: 'Running', viewer: 'refresh' }, { elapsedInPhaseMs: 10_000_000 }).action, 'wait');
+});
+
+test('worker view redraws in place without full-screen blanking escape', () => {
+	const frame = renderViewerFrame(['first row', 'second row', '']);
+	assert.equal(frame.includes('\x1b[2J'), false);
+	assert.equal(frame, '\x1b[Hfirst row\x1b[K\nsecond row\x1b[K\n\x1b[K\x1b[J');
+	assert.equal(renderViewerFrame(['tail\nline']), '\x1b[Htail\x1b[K\nline\x1b[K\x1b[J');
 });

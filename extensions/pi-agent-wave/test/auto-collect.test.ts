@@ -179,7 +179,7 @@ with subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, env={k:v for k,v 
         screen += data
     os.write(master, b'q')
     assert viewer.wait(timeout=3) == 0
-    print(screen.split(b'\\x1b[2J\\x1b[H')[-1].decode().replace('\\r', '').rstrip())
+    print(screen.split(b'\\x1b[H')[-1].replace(b'\\x1b[K', b'').replace(b'\\x1b[J', b'').decode().replace('\\r', '').rstrip())
 `, process.execPath, '--experimental-strip-types', join(import.meta.dirname, '../scripts/worker-view.ts')], {
 			env: { PATH: process.env.PATH, WAVE_VIEW_DB: store.dbPath, WAVE_VIEW_KEY: attemptKey }, encoding: 'utf8', timeout: 8000,
 		});

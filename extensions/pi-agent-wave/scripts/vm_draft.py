@@ -5,6 +5,7 @@ from itertools import chain
 import json
 import os
 import re
+import select
 import threading
 import time
 
@@ -23,6 +24,8 @@ _FRAGMENTS = 256
 _TRAILING = ('\ufeff \n\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006'
              '\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')
 _STREAMING = frozenset(('text', 'reasoning'))
+_EOF = object()
+_IDLE_SECONDS = 0.25
 _UNSAFE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
 _SURROGATE = re.compile(r'[\ud800-\udfff]')
 _KEY_END = re.compile(r'-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----\Z', re.I)
@@ -234,6 +237,42 @@ class _Pipe:
         return True
 
 
+def _listen_events(reader, idle_seconds=_IDLE_SECONDS):
+    """Yield pipe frame lines, None on an idle select timeout, and _EOF once."""
+    try:
+        fd = reader.fileno()
+        os.fstat(fd)
+    except Exception:
+        fd = None
+    if fd is None:
+        yield from chain(reader, (_EOF,))
+        return
+    buffer = bytearray()
+    try:
+        while True:
+            ready, _, _ = select.select([fd], [], [], idle_seconds)
+            if not ready:
+                yield None
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                yield _EOF
+                return
+            buffer.extend(chunk)
+            while True:
+                newline = buffer.find(b'\n')
+                if newline < 0:
+                    break
+                line = bytes(buffer[:newline + 1])
+                del buffer[:newline + 1]
+                yield line
+            if len(buffer) > 65536:
+                yield _EOF
+                return
+    except (OSError, ValueError):
+        return
+
+
 def _listen(reader, target, digest, pipe=None):
     with reader:
         try:
@@ -243,10 +282,50 @@ def _listen(reader, target, digest, pipe=None):
             multiline = [s for s in known if '\n' in s]
             window = _Window(0)
             pending, active = {}, {}
+            partial_raw, partial_clean = {}, {}
             sequence = 0
             # Recheck loss at EOF even if the failed write was the last frame.
-            for raw in chain(reader, (None,)):
-                call, mode, delta = json.loads(raw) if raw is not None else (window.call, None, None)
+            for raw in _listen_events(reader):
+                if raw is None:
+                    changed = False
+                    for mode in _STREAMING:
+                        buffer = pending.get(mode)
+                        identity = active.get(mode)
+                        if not buffer or identity is None:
+                            continue
+                        flushed_raw = partial_raw.get(mode, 0)
+                        remaining = buffer[flushed_raw:]
+                        if '\n' in remaining or '\t' in remaining:
+                            continue
+                        ws = remaining.rfind(' ')
+                        if ws <= 0:
+                            continue
+                        cut_local = ws
+                        while cut_local > 0 and remaining[cut_local - 1] in ' \t=:\'"\\':
+                            cut_local -= 1
+                        cut = flushed_raw + cut_local
+                        if cut <= flushed_raw:
+                            continue
+                        value = _normalize(buffer[:cut])
+                        if any(_unfinished(view, multiline) for view, _ in _views(value)):
+                            continue
+                        clean_full = _sanitize(value, clean, known)
+                        prior = partial_clean.get(mode, '')
+                        if not clean_full.startswith(prior):
+                            continue
+                        window.append(identity, mode, clean_full[len(prior):])
+                        partial_raw[mode] = cut
+                        partial_clean[mode] = clean_full
+                        changed = True
+                    if changed:
+                        sequence += 1
+                        state = window.snapshot(digest, sequence)
+                        try:
+                            _write(target, state)
+                        except OSError:
+                            pass
+                    continue
+                call, mode, delta = json.loads(raw) if raw is not _EOF else (window.call, None, None)
                 if call < window.call:
                     continue
                 changed = call > window.call
@@ -254,6 +333,8 @@ def _listen(reader, target, digest, pipe=None):
                     window = _Window(call)
                     pending.clear()
                     active.clear()
+                    partial_raw.clear()
+                    partial_clean.clear()
                 if pipe is not None and pipe.lost_call == call and not window.omitted:
                     window.omitted = changed = True
                 if mode in _KINDS and isinstance(delta, str):
@@ -261,8 +342,16 @@ def _listen(reader, target, digest, pipe=None):
                     if delta == '':
                         pending.pop(mode, None)
                         identity = active.pop(mode, None)
+                        prior_raw = partial_raw.pop(mode, 0)
+                        prior = partial_clean.pop(mode, '')
                         if buffer:
-                            window.append(identity, mode, _sanitize(_normalize(buffer), clean, known))
+                            clean_full = _sanitize(_normalize(buffer), clean, known)
+                            if prior_raw == 0:
+                                window.append(identity, mode, clean_full)
+                            elif clean_full.startswith(prior):
+                                window.append(identity, mode, clean_full[len(prior):])
+                            else:
+                                window.omitted = True
                             changed = True
                     elif buffer is not None:
                         identity = active.setdefault(mode, object())
@@ -273,6 +362,8 @@ def _listen(reader, target, digest, pipe=None):
                                 # A missing delimiter could be anywhere in the discarded
                                 # region. Only this mode's terminator is now definitive.
                                 buffer = None
+                                partial_raw[mode] = 0
+                                partial_clean[mode] = ''
                                 changed = changed or not window.omitted
                                 window.omitted = True
                                 break
@@ -281,8 +372,18 @@ def _listen(reader, target, digest, pipe=None):
                                 buffer += '\n'
                                 value = _normalize(buffer)
                                 if not any(_unfinished(view, multiline) for view, _ in _views(value)):
-                                    window.append(identity, mode, _sanitize(value, clean, known))
+                                    prior_raw = partial_raw.get(mode, 0)
+                                    prior = partial_clean.get(mode, '')
+                                    clean_full = _sanitize(value, clean, known)
+                                    if prior_raw == 0:
+                                        window.append(identity, mode, clean_full)
+                                    elif clean_full.startswith(prior):
+                                        window.append(identity, mode, clean_full[len(prior):])
+                                    else:
+                                        window.omitted = True
                                     buffer = ''
+                                    partial_raw[mode] = 0
+                                    partial_clean[mode] = ''
                                     changed = True
                         pending[mode] = buffer
                 if changed:
@@ -292,6 +393,8 @@ def _listen(reader, target, digest, pipe=None):
                         _write(target, state)
                     except OSError:
                         pass
+                if raw is _EOF:
+                    break
         except (OSError, ValueError, TypeError, RecursionError, RuntimeError):
             return
 
