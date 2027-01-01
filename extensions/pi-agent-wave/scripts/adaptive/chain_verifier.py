@@ -74,7 +74,8 @@ class ChainVerifier:
         expected = {'ledger'}
         ordinal = 0
         spent = dict(calls=0, reads=0, corrections=0)
-        ceilings = dict(calls=self.plan['maxProviderCalls'], reads=8, corrections=1)
+        from .budget_controller import debit_ceilings
+        ceilings = debit_ceilings(self.plan)
         delta = None
         events = iter(records)
         inherited_checks = 0

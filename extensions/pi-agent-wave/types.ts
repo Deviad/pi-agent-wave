@@ -161,6 +161,7 @@ export interface RunInitializationOptions {
 	readonly inputs?: readonly RunInput[];
 	/** The session that owns this run's collection; absent when the caller has no session identity. */
 	readonly supervisorSessionId?: string;
+	readonly readPolicy?: false | { readonly repositoryBytes?: number };
 }
 
 /** The automatic collector's own record for one attempt: first signal, retry budget and delivery. */

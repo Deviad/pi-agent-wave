@@ -1161,6 +1161,9 @@ def prepare_acpx_attempt(
         config["reviewReport"] = review_report
     if getattr(args, 'vm_submission_verification', False):
         config["submissionVerification"] = True
+    read_policy = parse_vm_read_budget(getattr(args, 'vm_read_budget', None))
+    if read_policy is not None:
+        config["readPolicy"] = read_policy
     write_private(config_path, json.dumps(config, indent=2, sort_keys=True) + "\n")
     launcher = attempt_dir / "launch-acpx.sh"
     # Only vm_dispatch.configure may create this launcher, after checking the images.
@@ -1291,6 +1294,20 @@ def launch_headless_worker(resource: dict[str, Any], environment: dict[str, str]
         "--stream-endpoint", str(resource["stream_endpoint"]),
     ], cwd=Path(str(resource["sandbox_base"])), env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return process.pid
+
+
+def parse_vm_read_budget(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise DelegateError('--vm-read-budget must be an integer byte budget')
+    try:
+        budget = int(str(value).strip())
+    except (TypeError, ValueError) as error:
+        raise DelegateError('--vm-read-budget must be an integer byte budget') from error
+    if not (16_384 <= budget <= 4_194_304):
+        raise DelegateError('--vm-read-budget must be between 16384 and 4194304 bytes')
+    return {"version": 1, "repositoryBytes": budget}
 
 
 def command_start(args: argparse.Namespace) -> None:
@@ -3138,6 +3155,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--vm-review-revision", help="frozen evidence-only review digest")
     start_parser.add_argument("--vm-review-report", default=None, help="private marked review report binding JSON")
     start_parser.add_argument("--vm-submission-verification", action="store_true")
+    start_parser.add_argument("--vm-read-budget", default=None, help="frozen repository read byte budget")
     start_parser.add_argument("--no-terminal", action="store_true", help="disable ACP terminal capability for evidence-only review")
     start_parser.add_argument("--task-file", dest="task_file_option")
     start_parser.set_defaults(handler=command_start)

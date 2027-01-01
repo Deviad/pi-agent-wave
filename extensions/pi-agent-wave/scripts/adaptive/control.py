@@ -1,7 +1,7 @@
 """One attempt's broker-only authority. The progress sink cannot grant work."""
 import time
 
-from .budget_controller import BudgetController
+from .budget_controller import BudgetController, debit_ceilings
 from call_policy import call_policy_digest, validate_call_policy
 from call_session import CallSession
 
@@ -14,6 +14,7 @@ class Control:
         self.path = path
         self.deadline = envelope['deadline']
         self.plan = envelope['plan']
+        self.read_budget = self.plan.get('readBudgetBytes') if type(self.plan.get('readBudgetBytes')) is int else None
         self.budget = BudgetController(self.plan, time.monotonic_ns, lambda: None)
         self.calls = self.reads = self.corrections = 0
         self.completed = []
@@ -101,7 +102,7 @@ class Control:
 
     def debit(self, resource, count=1):
         self.guard()
-        ceilings = dict(calls=self.plan['maxProviderCalls'], reads=8, corrections=1)
+        ceilings = debit_ceilings(self.plan)
         used = getattr(self, resource) + count
         if used > ceilings[resource]:
             raise ValueError('adaptive_exhausted_' + resource)

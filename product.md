@@ -2,6 +2,10 @@
 
 Manual ordinary repository implement dispatches may explicitly authorize edited renames with `renames: [{from, to}]`. Require both paths owned and a new destination. Validate destination bytes under the destination grammar. No general deletion, implicit move detection or carry-over grant.
 
+## Worker read budget policy
+
+New workers read frozen source under a per-run byte budget (default 128 KiB = 131072 bytes per attempt) instead of an arbitrary 8-slice total cap. Exact replays are cached and cost no extra budget; already-supplied slices in legacy snapshots are reused from prompt context at zero cost; budget and context-window limits return non-fatal budget feedback with remaining balances rather than crashing the worker; repeated no-new-information read requests warn first and then report a bounded repeat limit. Operators can override the budget at `init`/`preview` (`readPolicy: { repositoryBytes }`) or opt out (`readPolicy: false`); the value is frozen into the run definition at initialization. Independent `evidenceOnly` reviews and legacy unmarked runs keep the legacy 8-slice cap, and per-call batches remain at most 8 slices.
+
 ## Source reliability
 
 Preserve decoded program text and candidate bytes without escape repair. Validate executable Python in isolation before launch. Only a proven unlaunched syntax rejection can spend the shared single correction; runtime and uncertain failures never qualify. Check generated source separately before acceptance, keeping manual host results distinct from mandatory isolated checks. Missing checkers require explicit project/global and Wave/host consent. No installation, model comparison or routing change is authorized by this policy. See `tasks/handoff-source-reliability.md` for delivery and verification requirements.

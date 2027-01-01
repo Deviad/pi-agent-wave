@@ -259,6 +259,7 @@ export const GraphParams = Type.Object({
 	/** Frozen at init: projection journals accepted postimages; branch commits the working baseline and each acceptance on a run-owned branch. */
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	implementationSpec: Type.Optional(Type.Boolean({ description: 'Init or preview only. Enabled by default for supported new repository builds; false opts out before freeze, true requires a supported mode or fails with SPEC_UNSUPPORTED_MODE.' })),
+	readPolicy: Type.Optional(Type.Union([Type.Literal(false), Type.Object({ repositoryBytes: Type.Optional(Type.Integer({ minimum: 16384, maximum: 4194304 })) }, { additionalProperties: false })])),
 	v1Manifests: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }), Type.Unknown(), { description: 'Init or preview only: named-proof manifests per slice id for explicit adaptive v1 specification plans.' })),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
@@ -510,11 +511,12 @@ interface RunInitializationRequest {
 	readonly v1Manifests?: Record<string, unknown>;
 	readonly inputs?: readonly RunInputDeclaration[];
 	readonly supervisorSessionId?: string;
+	readonly readPolicy?: false | { readonly repositoryBytes?: number };
 }
 
 /** Preview shares scope validation and byte capture with init, but retains nothing. */
 function prepareRequest(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string) {
-	const options = { implementationSpec: request.implementationSpec ?? true, implementationSpecRequired: request.implementationSpec === true, v1Manifests: request.v1Manifests, hostServices:request.hostServices, adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
+	const options = { implementationSpec: request.implementationSpec ?? true, implementationSpecRequired: request.implementationSpec === true, v1Manifests: request.v1Manifests, hostServices:request.hostServices, adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, readPolicy: request.readPolicy, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
 	validateReadableScope(request.inputs ?? [], request.graph, options, request.hostServices);
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	if (validated.root) {
@@ -1623,6 +1625,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 				if (params.sourceGrant !== undefined && params.op !== 'init') throw new Error('[source_denied] sourceGrant is init-only');
 				if (params.adaptiveBuild !== undefined && params.op !== 'init' && params.op !== 'preview') throw new Error('[adaptive_build] init or preview only');
 				if ((params.implementationSpec !== undefined || params.v1Manifests !== undefined) && params.op !== 'init' && params.op !== 'preview') throw new Error('implementationSpec and v1Manifests are init or preview only');
+			if (params.readPolicy !== undefined && params.op !== 'init' && params.op !== 'preview') throw new Error('[read_policy_invalid] readPolicy is an init or preview option');
 				if (params.op === "init" || params.op === 'preview') {
 					// Direct/headless initialization is deterministic and never invokes the picker.
 					const policyInput: ModelPolicyInput = params.modelPolicy ?? { kind: "auto" };
@@ -1630,7 +1633,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const request: RunInitializationRequest = {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
 						hostServices: params.hostServices, sourceGrant: params.sourceGrant, reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
-						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, adaptiveBuild: params.adaptiveBuild, implementationSpec: params.implementationSpec, v1Manifests: params.v1Manifests, inputs: params.inputs,
+						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, adaptiveBuild: params.adaptiveBuild, implementationSpec: params.implementationSpec, readPolicy: params.readPolicy, v1Manifests: params.v1Manifests, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					};
 					const cwd = ctx.cwd ?? process.cwd();
@@ -1995,6 +1998,8 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 						if (reviewer) startArgs.push("--vm-review-report", JSON.stringify({ revision: reviewer.revision, binding: reviewer.binding }));
 						if (!review && !reviewer && !params.workspaceTools && operation.node === "implement" && graphStore.submissionVerificationEnabled(runId)) startArgs.push("--vm-submission-verification");
 						startArgs.push("--vm-images", vmImages);
+						const readBudget = graphStore.readBudgetForRun(runId);
+						if (readBudget !== null && network !== "nat") startArgs.push("--vm-read-budget", String(readBudget));
 						if (params.workspaceTools) startArgs.push('--workspace-tools');
 						if (generation) startArgs.push("--vm-generation", generation.pin);
 						if (network === "nat") startArgs.push("--vm-nat");

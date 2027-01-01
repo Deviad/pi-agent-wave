@@ -438,6 +438,25 @@ export class FreshRunRequiredError extends Error {}
 const RECONCILIATION = Symbol("reconciliation");
 const VIEWING = Symbol("viewing");
 
+function normalizeReadPolicyOption(options: RunInitializationOptions): { version: 1; repositoryBytes: number } | null {
+	if (options.readPolicy === undefined) return { version: 1, repositoryBytes: 131072 };
+	if (options.readPolicy === false) {
+		if (options.reviewPaths) throw new Error('[read_policy_unsupported] readPolicy:false is unnecessary on independent review');
+		return null;
+	}
+	if (options.reviewPaths) throw new Error('[read_policy_unsupported] readPolicy does not apply to independent review');
+	if (typeof options.readPolicy !== 'object' || options.readPolicy === null || Array.isArray(options.readPolicy)) {
+		throw new Error('[read_policy_invalid] readPolicy must be false or an object');
+	}
+	const keys = Object.keys(options.readPolicy);
+	if (keys.some((key) => key !== 'repositoryBytes')) throw new Error('[read_policy_invalid] unknown readPolicy key');
+	const budget = options.readPolicy.repositoryBytes ?? 131072;
+	if (typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget < 16384 || budget > 4194304) {
+		throw new Error('[read_policy_invalid] repositoryBytes must be an integer between 16384 and 4194304');
+	}
+	return { version: 1, repositoryBytes: budget };
+}
+
 export class GraphStore {
 	readonly dbPath: string;
 	private readonly db: Database;
@@ -1516,6 +1535,7 @@ export class GraphStore {
 		const root = options.workspaceRoot === undefined ? null : homeWorkspaceRoot(options.workspaceRoot, graph);
 		this.assertPolicy(policy);
 		graphDefinition(graph);
+		normalizeReadPolicyOption(options);
 		const commands = graph === "operations" ? validateOperationalCommands(operationalCommands) : undefined;
 		if (graph !== "operations" && operationalCommands?.length) throw new Error("structured commands require the operations graph");
 		if (options.dispatchWorkspaceRoot !== undefined && !isAbsolute(options.dispatchWorkspaceRoot)) throw new Error("dispatch workspace must be an absolute directory");
@@ -1528,6 +1548,14 @@ export class GraphStore {
 	}
 
 	/** Initializes a run and freezes the selected graph definition plus its immutable policy snapshot. */
+	readBudgetForRun(runId: string): number | null {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>('SELECT definition_json, sha256 FROM graphs WHERE run_id=?').get(runId);
+		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) throw new Error('[read_budget] restore original graph definition');
+		const definition: { review?: unknown; readPolicy?: { version: 1; repositoryBytes: number } } = JSON.parse(row.definition_json);
+		if (definition.review || !definition.readPolicy) return null;
+		return definition.readPolicy.repositoryBytes;
+	}
+
 	review(runId: string): Review | undefined {
 		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
 		if (!row) throw new Error("missing graph identity");
@@ -1770,7 +1798,8 @@ export class GraphStore {
 			} else if (this.prepareSpecifications) {
 				marker = {ordinarySpecVersion:1};
 			}
-			const frozen = { ...definition, ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			const frozenReadPolicy = options.readPolicy === false || review ? null : normalizeReadPolicyOption(options);
+			const frozen = { ...definition, ...(frozenReadPolicy ? { readPolicy: frozenReadPolicy } : {}), ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,

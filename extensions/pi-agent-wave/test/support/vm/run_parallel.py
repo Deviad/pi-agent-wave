@@ -25,6 +25,7 @@ _WHOLE_FILES = (
     'test_workspace_boot',
     'test_bootcache',
     'test_submission_verification',
+    'test_read_budget',
 )
 
 # Coverage specs are JSON-serializable so a single child process can compute all
@@ -125,7 +126,7 @@ def _serial_units_with_specs():
          ['discover', 'test_service.py']),
     ]
     for suite in ('test_prepared', 'test_tools_probe', 'test_language_profiles', 'test_replay',
-                  'test_transfer', 'test_workspace_boot', 'test_dispatch', 'test_bootcache', 'test_submission_verification'):
+                  'test_transfer', 'test_workspace_boot', 'test_dispatch', 'test_bootcache', 'test_submission_verification', 'test_read_budget'):
         serial.append((f'serial-{suite}', [py, '-I', '-B', f'test/support/vm/{suite}.py', '-v'],
                        ['names', f'{suite}.py', []]))
     return serial

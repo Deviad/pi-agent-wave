@@ -180,6 +180,26 @@ def build_identity(revision, source, applied):
             'projectedPaths': sorted(item['path'] for item in applied or [] if item['revision'] == revision)}
 
 
+def read_policy_from_config(config):
+    value = config.get('readPolicy')
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value) != {'version', 'repositoryBytes'}
+            or type(value['version']) is not int or value['version'] != 1
+            or type(value['repositoryBytes']) is not int or not (16384 <= value['repositoryBytes'] <= 4194304)):
+        raise ValueError('invalid read budget policy')
+    return {'version': 1, 'repositoryBytes': value['repositoryBytes']}
+
+
+def apply_read_policy(spec, policy):
+    if policy is None:
+        return
+    spec['readPolicy'] = dict(policy)
+    adaptive = spec.get('adaptive')
+    if isinstance(adaptive, dict) and isinstance(adaptive.get('plan'), dict):
+        adaptive['plan'] = dict(adaptive['plan'], readBudgetBytes=policy['repositoryBytes'])
+
+
 def configure(resource, config, images, thinking, node_executable, *, applied=None, inputs=None, readable_inputs=None):
     root = Path(resource['attempt_dir'])
     repo = Path(resource['base_dir'])
@@ -299,6 +319,7 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
             spec['buildInput'] = build_identity(resource['base_revision'], source, applied)
             if not resource['read_only']:
                 resource['vm_source_checks'] = 1
+    apply_read_policy(spec, read_policy_from_config(config))
     if 'renames' in expected_build:
         if 'vm_source_checks' not in resource or 'adaptive' in spec or config['node'] != 'implement':
             raise ValueError('invalid rename assignment')

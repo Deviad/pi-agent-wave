@@ -10,6 +10,12 @@ def attempt_seconds(step_ms):
     return 8 * STEP_MS // 1000 + 600 if step_ms == STEP_MS else 3300
 
 
+def debit_ceilings(plan):
+    budget = plan.get('readBudgetBytes')
+    read_ceiling = budget if type(budget) is int and budget > 0 else 8
+    return dict(calls=plan['maxProviderCalls'], reads=read_ceiling, corrections=1)
+
+
 class BudgetController:
     def __init__(self, policy, clock, meter):
         self._clock = clock

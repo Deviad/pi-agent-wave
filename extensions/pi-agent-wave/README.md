@@ -1,5 +1,9 @@
 # pi-agent-wave
 
+## Worker read budget
+
+New runs default to a **128 KiB (131072-byte)** source-read budget per attempt instead of an 8-slice total read cap (`tasks/prd-vm-read-budget-policy.md`). Pass `readPolicy: { repositoryBytes: 65536 }` at `init`/`preview` to choose a byte budget between 16384 and 4194304, or `readPolicy: false` to keep legacy `/8`. The budget is frozen into `graphs.definition_json` at initialization (never read from environment variables mid-run). Exact replays and already-supplied slices cost nothing extra; byte and context-window budget exhaustion return non-fatal feedback with remaining balances so the worker can finish with existing slices; repeated no-new-information read requests warn first and then report a non-fatal repeat limit. Per-call `read_files` batches still accept at most 8 slices of up to 8192 characters each. Independent `evidenceOnly` reviews and attempts with attached host services keep the legacy `/8` cap.
+
 ## Source checks
 
 For a manual ordinary repository `implement` dispatch, add `renames: [{from: "old.py", to: "new.ts"}]` to the `delegate_graph` dispatch arguments. Use repository-relative paths, with both endpoints owned by this slice. Use a non-adaptive build and plan both paths together. Explicitly authorize each attempt; a replacement does not inherit this permission. The old file must exist and be editable; the destination must be new. The final program must complete all assigned moves, with or without edits. Wave checks the destination bytes as TypeScript in this example. Missing pairs, aliases, overwrites and unrelated deletions fail closed. Normal integration, review, test, audit and publication gates still apply.

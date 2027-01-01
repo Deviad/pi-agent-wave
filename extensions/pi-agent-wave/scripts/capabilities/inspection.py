@@ -8,7 +8,15 @@ from vm_progress import work_begin, work_complete
 
 
 class Inspection:
-    def __init__(self, source, check, deadline, inputs=None, outputs=None, *, workspace=None, retain=None):
+    def __init__(self, source, check, deadline, inputs=None, outputs=None, *, workspace=None, retain=None, repository_bytes=131072, repeat_limit=3):
+        if type(repository_bytes) is not int or repository_bytes <= 0:
+            raise ValueError('invalid repository byte budget')
+        if type(repeat_limit) is not int or repeat_limit <= 0:
+            raise ValueError('invalid repeat limit')
+        self.repository_budget = repository_bytes
+        self.repeat_limit = repeat_limit
+        self._zero_reads = 0
+        self._served_keys = set()
         self.workspace = workspace
         self.retain = retain
         self.source = source
@@ -16,7 +24,7 @@ class Inspection:
         self.deadline = deadline
         self.inputs = inputs
         self.outputs = outputs
-        self.repository = 128 * 1024
+        self.repository = repository_bytes
         self.checks = 5 if check else 0  # sixth slot reserved for verification
         self.requests = {}
         self.lock = threading.Lock()
@@ -115,6 +123,8 @@ class Inspection:
                 work_complete(method, outcome, novelty, self.balances())
 
     def _dispatch(self, method, args, envelope, blocked):
+        if method != 'readFiles':
+            self._zero_reads = 0
         if method == 'readInput':
             result = self.inputs.invoke(args)
         elif method == 'readOutput':
@@ -159,9 +169,20 @@ class Inspection:
                 self.checks -= 1
                 result = dict(envelope, kind='ok', data=self.check(args['check']))
         elif method == 'readFiles':
+            raw = args.get('reads')
+            positions = [(item['read'], item.get('offset')) for item in raw] if isinstance(raw, list) and all(isinstance(i, dict) and 'read' in i for i in raw) else []
+            valid = bool(positions) and all(isinstance(k, str) and k in self.source and type(off) is int and 0 <= off < len(self.source[k]) for k, off in positions)
+            novel = valid and any(pos not in self._served_keys for pos in positions)
+            self._zero_reads = 0 if (novel or not valid) else self._zero_reads + 1
             try:
                 pages = self._pages(args['reads'])
-                result = dict(envelope, kind='ok', data=pages)
+                if valid:
+                    self._served_keys.update(positions)
+                if not novel and valid:
+                    result = dict(envelope, kind='ok', data=pages,
+                                  note=f'No new content: all requested slices were already supplied ({self._zero_reads} repeat(s)). Reuse supplied slices.')
+                else:
+                    result = dict(envelope, kind='ok', data=pages)
             except ValueError:
                 result = blocked('invalid_range', 'Use inventory keys and valid character offsets.')
             except BufferError:

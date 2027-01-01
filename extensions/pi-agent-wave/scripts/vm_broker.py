@@ -268,11 +268,11 @@ def audit_probe_result(spec, result):
         return dict(status=status, output=(base_output + note)[-16000:])
 
 
-def append_slice(content, source, slices, seen):
+def append_slice(content, source, slices, seen, limit=8):
     if not isinstance(content, dict) or set(content) != {'read', 'offset'}:
         raise ValueError('only snapshot reads can be batched')
     name, offset = content['read'], content['offset']
-    if len(slices) >= 8:
+    if len(slices) >= limit:
         raise ValueError('invalid or exhausted VM snapshot read')
     if not isinstance(name, str) or name not in source:
         raise ValueError('unknown VM snapshot key')
@@ -580,12 +580,22 @@ def _preview_repair(spec, source, slices, control):
     # injecting the report into an actual request before the model asks for it.
     key = '@wave/report-repair'
     page = source.get(key)
-    if (not spec['workflow'].get('pagesDigest') or not page or len(page) > (8 - control.reads) * 8192
-            or control.calls + 2 > control.plan['maxProviderCalls']):
+    read_budget = getattr(control, 'read_budget', None)
+    byte_priced = type(read_budget) is int and read_budget > 0
+    if not spec['workflow'].get('pagesDigest') or not page or control.calls + 2 > control.plan['maxProviderCalls']:
         raise ValueError('adaptive_insufficient_repair_capacity: report, reads or calls')
+    if byte_priced:
+        needed = sum(len(page[offset:offset + 8192].encode('utf-8')) for offset in range(0, len(page), 8192))
+        if needed > read_budget - control.reads:
+            raise ValueError('adaptive_insufficient_repair_capacity: report, reads or calls')
+        slice_limit = len(range(0, len(page), 8192))
+    else:
+        if len(page) > (8 - control.reads) * 8192:
+            raise ValueError('adaptive_insufficient_repair_capacity: report, reads or calls')
+        slice_limit = 8
     seen = set()
     for offset in range(0, len(page), 8192):
-        append_slice(dict(read=key, offset=offset), source, slices, seen)
+        append_slice(dict(read=key, offset=offset), source, slices, seen, limit=slice_limit)
 
 
 def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False, guard=None, workspace=None, linked=False, preflight=None, verify_submission=None):
@@ -721,6 +731,16 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
     if not preview:
         mark('indexed' if indexed else 'inline')
     remaining_reads = (8 - (control.reads if control else 0)) if indexed else 0
+    read_policy = spec.get('readPolicy')
+    budget_mode = (indexed and inspection is None and isinstance(read_policy, dict)
+                   and read_policy.get('version') == 1 and type(read_policy.get('repositoryBytes')) is int
+                   and read_policy['repositoryBytes'] > 0)
+    read_budget_limit = read_policy['repositoryBytes'] if budget_mode else 0
+    read_bytes_used = 0
+    zero_streak = 0
+    read_budget_state = dict(status='ok', remainingBytes=read_budget_limit, limitBytes=read_budget_limit)
+    if budget_mode:
+        payload['readBudget'] = read_budget_state
     repeats = 0
     marked_planner = spec.get('graphNode') == 'thinker_plan' and (
         'implementationSpecVersion' in spec.get('workflow', {}) or
@@ -759,7 +779,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         request = json.dumps(payload, ensure_ascii='workflow' not in spec)
         try:
             policy = dict(node=spec.get('graphNode'), verdicts=spec.get('verdicts'), readOnly=spec['readOnly'],
-                          reads=remaining_reads, check=bool(check and len(checks) < 3),
+                          reads=(8 if budget_mode and read_budget_state['remainingBytes'] > 0 and not context_full else remaining_reads) if budget_mode else remaining_reads, check=bool(check and len(checks) < 3),
                           services=spec['interactive'] if exchange and len(exchanges) < 3 else [])
             if spec.get('reviewReport') is not None:
                 policy['reviewReport'] = spec['reviewReport']
@@ -1020,15 +1040,16 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             payload['guidance'].append(reply)
             continue
         if indexed and isinstance(content, list):
-            if not content or len(content) > remaining_reads:
+            if not content or (not budget_mode and len(content) > remaining_reads):
                 raise ValueError('invalid or exhausted VM snapshot read')
-            if control:
+            if control and not budget_mode:
                 control.debit('reads', len(content))
-            remaining_reads -= len(content)
+            if not budget_mode:
+                remaining_reads -= len(content)
             pending, keys = slices.copy(), seen.copy()
             try:
                 for position, item in enumerate(content, 1):
-                    append_slice(item, source, pending, keys)
+                    append_slice(item, source, pending, keys, limit=1_000_000 if budget_mode else 8)
             except ValueError as error:
                 reason = broker_code(error)
                 if not inspection:
@@ -1079,6 +1100,48 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                          for item in content]
                 work_complete('readFiles', 'ok', dict(signal='ranges', items=items), {})
             duplicates = len(content) - (len(pending) - len(slices))
+            if budget_mode:
+                added = pending[len(slices):]
+                cost = sum(len(entry['text'].encode('utf-8')) for entry in added)
+                progress_reads = min(8, len(keys))
+                if not added:
+                    zero_streak += 1
+                    repeats += 1
+                    read_budget_state.clear()
+                    read_budget_state.update(remainingBytes=max(0, read_budget_limit - read_bytes_used), limitBytes=read_budget_limit)
+                    if zero_streak >= 3:
+                        read_budget_state['status'] = 'repeat_limit'
+                        hint = ' Repeated identical slices without new content (repeat_limit). Reuse slices already supplied or submit your final proposal.'
+                    else:
+                        read_budget_state['status'] = 'warning'
+                        hint = f' All requested slices are already supplied ({zero_streak}/3 repeated reads). Reuse existing slices instead of repeating reads.'
+                    mark('reads', reads=progress_reads, repeats=min(repeats, progress_reads))
+                    continue
+                zero_streak = 0
+                input_budget = spec.get('workflow', {}).get('inputBudget')
+                fits_context = not input_budget or len(json.dumps(dict(payload, slices=pending), ensure_ascii='workflow' not in spec).encode('utf-8')) <= input_budget
+                read_budget_state.clear()
+                read_budget_state.update(remainingBytes=max(0, read_budget_limit - read_bytes_used), limitBytes=read_budget_limit)
+                if read_bytes_used + cost > read_budget_limit:
+                    read_budget_state.update(status='budget_exhausted', resource='repositoryBytes')
+                    hint = f' Repository read budget exhausted (remaining {read_budget_state["remainingBytes"]} bytes). Reuse existing slices or submit your final proposal.'
+                    mark('reads', reads=progress_reads, repeats=min(repeats, progress_reads))
+                    continue
+                if not fits_context:
+                    read_budget_state.update(status='budget_exhausted', resource='providerContext')
+                    hint = ' Context budget cannot fit more slices (providerContext budget_exhausted). Use supplied slices or submit your final proposal.'
+                    mark('reads', reads=progress_reads, repeats=min(repeats, progress_reads))
+                    continue
+                slices[:] = pending
+                seen = keys
+                read_bytes_used += cost
+                read_budget_state.update(status='ok', remainingBytes=read_budget_limit - read_bytes_used)
+                read_budget_state.pop('resource', None)
+                repeats += duplicates
+                mark('reads', reads=progress_reads, repeats=min(repeats, progress_reads))
+                if duplicates:
+                    hint = ' Duplicate requested slices were already in the payload and cost no budget. Do not repeat them.'
+                continue
             slices[:] = pending
             seen = keys
             repeats += duplicates
