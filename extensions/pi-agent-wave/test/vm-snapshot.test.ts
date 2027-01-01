@@ -201,6 +201,7 @@ for (const [file, ...checks] of [
 	["test_input_broker.py", "InputBroker"],
 	["test_frozen_input_reader.py", "FrozenInputReaderTest"],
 	["test_replay.py", "Recovery"],
+	["test_adaptive_units.py", "BudgetControllerUnitTest", "StepSchedulerUnitTest", "CheckpointStoreUnitTest"],
 	["test_adaptive_steps.py", "Budget"],
 	["test_adaptive_provider.py", "Provider"],
 	["test_adaptive_chain.py", "Chain"],
