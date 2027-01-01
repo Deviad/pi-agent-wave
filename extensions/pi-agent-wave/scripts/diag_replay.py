@@ -1,7 +1,10 @@
 """Offline non-executing diagnostic replay and approved fresh-VM execution replay.
 
-Offline replay never executes code, never spawns processes, never touches the network, and never
-mutates graph storage or attempt journals. Results are stored separately and labelled diagnosticOnly.
+Offline replay never executes submitted code, never touches the network, and never mutates graph
+storage or attempt journals. Parsing, serialization, recorded-response decode and compile-only AST
+validation run in a local isolated child worker (-I -B, empty temporary cwd, minimal env without
+credentials) and never on host code paths with program execution. Results are stored separately and
+labelled diagnosticOnly.
 """
 import ast
 import hashlib
@@ -9,6 +12,7 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 import socket
 import tempfile
@@ -87,6 +91,41 @@ def _ast_compile_only(source):
         return {'syntaxOk': False, 'line': None, 'column': None, 'diagnostic': f'{type(exc).__name__}: compile rejected'}
 
 
+def _run_isolated_batch(payload):
+    """Run one isolated worker subprocess in an empty temp cwd with minimal non-credential env."""
+    count = len(payload.get('programs') or []) + len(payload.get('responses') or [])
+    if not count:
+        return {'ok': True, 'programs': {}, 'responses': {}, 'networkAttempted': False}, False
+    timeout = min(120.0, max(30.0, 12.0 * count))
+    with tempfile.TemporaryDirectory(prefix='wave-diag-replay-worker-') as tmp:
+        env = {'PATH': os.environ.get('PATH', ''), 'TMPDIR': tmp, 'LANG': 'C.UTF-8'}
+        try:
+            proc = subprocess.run(
+                [sys.executable, '-I', '-B', str(Path(__file__).with_name('diag_replay_worker.py'))],
+                input=json.dumps(payload, ensure_ascii=False), text=True, capture_output=True,
+                timeout=timeout, cwd=tmp, env=env, close_fds=True,
+            )
+            data = json.loads(proc.stdout)
+            return data if isinstance(data, dict) and data.get('ok') else None, True
+        except Exception:  # noqa: BLE001
+            return None, True
+
+
+def _validator_match(rep, evs, sub_id, recorded_sha):
+    rec_val = next((x for x in evs if x.get('kind') == 'validator'
+                    and (x.get('data') or {}).get('logicalSubmissionId') == sub_id
+                    and (x.get('data') or {}).get('programSha256') == recorded_sha), None)
+    if rec_val is None:
+        return None
+    rd = rec_val.get('data') or {}
+    if rd.get('category') == 'ok':
+        return bool(rep['syntaxOk'])
+    if rd.get('category') == 'syntax':
+        line_ok = True if rd.get('line') is None else rep.get('line') == rd.get('line')
+        return (not rep['syntaxOk']) and line_ok
+    return None
+
+
 def _snapshot_journal_files(diag_root, run_id):
     snap = {}
     base = Path(diag_root) / 'runs' / diag_journal.run_hash(run_id) / 'attempts'
@@ -143,6 +182,11 @@ def run_offline_replay(diag_root, run_id, attempt_id=None, db_path=None, wave_re
                     pass
 
     attempt_reports = []
+    all_responses = []
+    first_divergence = None
+    any_subprocess = False
+    all_env_clean = True
+    worker_net_attempted = False
     with _NetworkGuard() as net:
         for aid in attempt_ids:
             st, meta = diag_journal.read_meta(diag_root, run_id, aid)
@@ -150,6 +194,9 @@ def run_offline_replay(diag_root, run_id, attempt_id=None, db_path=None, wave_re
             adir = _attempt_dir(diag_root, run_id, aid)
             versions = []
             seen_sub = set()
+            queued_prog = []
+            queued_resp = []
+            response_entries = []
             for e in evs:
                 if e.get('kind') != 'boundary':
                     continue
@@ -184,20 +231,100 @@ def run_offline_replay(diag_root, run_id, attempt_id=None, db_path=None, wave_re
                     elif recorded_sha and orig_sha != recorded_sha:
                         v_entry['reason'] = 'checksum-mismatch'
                     else:
-                        rep = _ast_compile_only(text)
-                        v_entry['status'] = 'replayed'
-                        v_entry['replay'] = rep
-                        rec_val = next((x for x in evs if x.get('kind') == 'validator'
-                                        and (x.get('data') or {}).get('logicalSubmissionId') == sub_id
-                                        and (x.get('data') or {}).get('programSha256') == recorded_sha), None)
-                        if rec_val is not None:
-                            rd = rec_val.get('data') or {}
-                            if rd.get('category') == 'ok':
-                                v_entry['matchesRecordedValidator'] = bool(rep['syntaxOk'])
-                            elif rd.get('category') == 'syntax':
-                                line_ok = True if rd.get('line') is None else rep.get('line') == rd.get('line')
-                                v_entry['matchesRecordedValidator'] = (not rep['syntaxOk']) and line_ok
+                        queued_prog.append((v_entry, text, evs, sub_id, recorded_sha))
+                v_entry['seq'] = e.get('seq')
                 versions.append(v_entry)
+
+            for e in evs:
+                if e.get('kind') != 'proposal':
+                    continue
+                d = e.get('data') or {}
+                if 'decodeOk' not in d:
+                    continue
+                r_entry = {
+                    'logicalResponseId': d.get('logicalResponseId'), 'proposalEventId': e['id'],
+                    'seq': e.get('seq'), 'status': 'metadata-only', 'reason': None, 'replay': None,
+                    'decodeOk': d.get('decodeOk'), 'decodeReason': d.get('decodeReason'),
+                    'proposalName': d.get('proposalName'), 'matchesRecordedDecode': None,
+                }
+                tref = d.get('responseTraceRef')
+                trace, terr = _load_trace(adir, tref) if tref else (None, 'source-not-retained')
+                if trace is None:
+                    if (meta or {}).get('traceEvicted'):
+                        r_entry['reason'] = 'trace-evicted'
+                    elif (meta or {}).get('traceExpired'):
+                        r_entry['reason'] = 'trace-expired'
+                    else:
+                        r_entry['reason'] = terr or 'source-not-retained'
+                else:
+                    btext = trace.get('text') or ''
+                    bsha = hashlib.sha256(btext.encode('utf-8')).hexdigest()
+                    if trace.get('redacted'):
+                        r_entry['reason'] = 'redacted-source'
+                    elif trace.get('storedSha256') and bsha != trace.get('storedSha256'):
+                        r_entry['reason'] = 'checksum-mismatch'
+                    else:
+                        queued_resp.append((r_entry, btext, d))
+                response_entries.append(r_entry)
+
+            if queued_prog or queued_resp:
+                payload = {
+                    'programs': [{'id': str(i), 'text': q[1]} for i, q in enumerate(queued_prog)],
+                    'responses': [{'id': str(i), 'bundle': q[1]} for i, q in enumerate(queued_resp)],
+                }
+                batch, launched = _run_isolated_batch(payload)
+                if launched:
+                    any_subprocess = True
+                if batch is None:
+                    for q in queued_prog:
+                        q[0]['reason'] = 'replay-worker-failed'
+                    for q in queued_resp:
+                        q[0]['reason'] = 'replay-worker-failed'
+                else:
+                    worker_net_attempted = worker_net_attempted or bool(batch.get('networkAttempted'))
+                    bprogs = batch.get('programs') or {}
+                    bresps = batch.get('responses') or {}
+                    for i, (v_entry, _text, _evs, sub_id, recorded_sha) in enumerate(queued_prog):
+                        rep = bprogs.get(str(i))
+                        if rep is None:
+                            v_entry['reason'] = 'replay-worker-failed'
+                            continue
+                        all_env_clean = all_env_clean and bool(rep.get('envClean', True))
+                        v_entry['status'] = 'replayed'
+                        v_entry['reason'] = None
+                        v_entry['replay'] = rep
+                        v_entry['matchesRecordedValidator'] = _validator_match(rep, _evs, sub_id, recorded_sha)
+                    for i, (r_entry, _btext, _d) in enumerate(queued_resp):
+                        rep = bresps.get(str(i))
+                        if rep is None:
+                            r_entry['reason'] = 'replay-worker-failed'
+                            continue
+                        all_env_clean = all_env_clean and bool(rep.get('envClean', True))
+                        r_entry['status'] = 'replayed'
+                        r_entry['reason'] = None
+                        r_entry['replay'] = rep
+                        r_entry['serializationOk'] = rep.get('serializationOk')
+                        if _d.get('decodeOk'):
+                            r_entry['matchesRecordedDecode'] = (
+                                rep.get('decodeOk') is True and rep.get('decodedSha256') == _d.get('decodedSha256'))
+                        else:
+                            r_entry['matchesRecordedDecode'] = (
+                                rep.get('decodeOk') is False and rep.get('decodeReason') == _d.get('decodeReason'))
+
+            timeline = []
+            for v_entry in versions:
+                if v_entry.get('matchesRecordedValidator') is False:
+                    timeline.append((v_entry.get('seq') or 0, 'program-compile', v_entry['boundaryEventId'], {
+                        'logicalSubmissionId': v_entry.get('logicalSubmissionId'), 'replay': v_entry.get('replay')}))
+            for r_entry in response_entries:
+                if r_entry.get('matchesRecordedDecode') is False:
+                    timeline.append((r_entry.get('seq') or 0, 'response-decode', r_entry['proposalEventId'], {
+                        'logicalResponseId': r_entry.get('logicalResponseId'),
+                        'recordedDecodeOk': r_entry.get('decodeOk'), 'replay': r_entry.get('replay')}))
+            timeline.sort(key=lambda x: x[0])
+            if timeline and first_divergence is None:
+                first_divergence = {'attemptId': aid, 'stage': timeline[0][1], 'eventId': timeline[0][2], 'details': timeline[0][3]}
+            all_responses.extend(response_entries)
             corrections = [
                 {'eventId': e['id'], 'reason': (e.get('data') or {}).get('reason'),
                  'phase': (e.get('data') or {}).get('phase'),
@@ -210,7 +337,7 @@ def run_offline_replay(diag_root, run_id, attempt_id=None, db_path=None, wave_re
                 'attemptId': aid, 'journalStatus': st,
                 'finalState': (meta or {}).get('terminalState'),
                 'complete': (meta or {}).get('complete'),
-                'versions': versions, 'correctionHistory': corrections,
+                'versions': versions, 'correctionHistory': corrections, 'responses': response_entries,
             })
 
         after_journal = _snapshot_journal_files(diag_root, run_id)
@@ -220,12 +347,14 @@ def run_offline_replay(diag_root, run_id, attempt_id=None, db_path=None, wave_re
             'mode': 'offline-compile-only', 'runId': run_id, 'attemptId': attempt_id,
             'waveRevision': wave_revision or 'unknown', 'recordedAt': int(time.time() * 1000),
             'noNewCorrectionsRequested': True, 'retryGranted': False, 'candidateCreated': False,
-            'attempts': attempt_reports,
+            'attempts': attempt_reports, 'responses': all_responses, 'firstDivergence': first_divergence,
             'invariants': {
                 'graphDbSha256Unchanged': (db_sha_before == db_sha_after) if db_sha_before is not None else True,
                 'journalFilesUnchanged': before_journal == after_journal,
-                'networkAttempted': bool(net.attempted),
-                'codeExecuted': False, 'subprocessLaunched': False, 'journalMutated': before_journal != after_journal,
+                'networkAttempted': bool(net.attempted) or worker_net_attempted,
+                'codeExecuted': False, 'subprocessLaunched': any_subprocess, 'subprocessIsolated': True,
+                'credentialsPassedToWorker': not all_env_clean,
+                'journalMutated': before_journal != after_journal,
                 'candidateCreated': False,
             },
         }

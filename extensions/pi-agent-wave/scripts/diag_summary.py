@@ -382,6 +382,7 @@ def build_attempt_summary(diag_root, run_id, attempt_id, query=None):
         base,
         attempt={
             'attemptId': attempt_id, 'runId': run_id, 'operationId': meta.get('operationId'),
+            'parentAttemptId': meta.get('parentAttemptId'), 'previousAttemptId': meta.get('previousAttemptId'),
             'finalState': meta.get('terminalState') or 'running',
             'correctionStopClassification': correction_stop_class,
             'complete': bool(meta.get('complete')), 'truncated': bool(meta.get('truncated')),

@@ -183,6 +183,29 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
     if instruction == 'handoff_requested':
         work_offered(offered_tools(policy))
     mark('provider', controller=events)
+    _diag_req_id = None
+    _diag_call_id = None
+    _diag_resp_sent = False
+    _diag_t0 = time.monotonic()
+    if _DIAG is not None:
+        try:
+            _diag_call_id, _diag_req_id = _DIAG.provider_request(
+                model=spec.get('model'), adapter=provider, native=native, payload_bytes=len(payload.encode('utf-8', 'replace')))
+        except Exception:
+            pass
+
+    def _prov_resp(**kw):
+        nonlocal _diag_resp_sent
+        if _diag_resp_sent or _DIAG is None:
+            return
+        _diag_resp_sent = True
+        try:
+            kw.setdefault('call_id', _diag_call_id)
+            kw.setdefault('duration_ms', int((time.monotonic() - _diag_t0) * 1000))
+            _DIAG.provider_response(_diag_req_id, **kw)
+        except Exception:
+            pass
+
     draft = begin(provider_call(), native, env)
     try:
         request_value = json.loads(payload)
@@ -197,40 +220,71 @@ def ask(spec, payload, system, deadline, policy=None, *, budget=None, cancelled=
         facts = spec.get('_proposal_facts')
         if facts:
             facts.start()
-        if budget is None:
-            result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, **draft)
-        else:
-            from adaptive.provider_runner import ProviderRunner
-            result = ProviderRunner().run(argv, payload + '\n', env, draft.get('pass_fds', ()), budget,
-                                          cancelled, events.extend, instruction=instruction, lease=lease)
-            if result == 'lease_timeout' and lease is not None:
-                raise CallLeaseExpired()
-            if isinstance(result, str):
-                raise AdaptiveStop(result)
-            if native and not result.returncode and result.stdout == '{"adaptiveStop":"length"}\n':
-                raise AdaptiveStop('length')
+        try:
+            if budget is None:
+                result = subprocess.run(argv, input=payload + '\n', text=True, capture_output=True, timeout=remaining, env=env, **draft)
+            else:
+                from adaptive.provider_runner import ProviderRunner
+                result = ProviderRunner().run(argv, payload + '\n', env, draft.get('pass_fds', ()), budget,
+                                              cancelled, events.extend, instruction=instruction, lease=lease)
+                if result == 'lease_timeout' and lease is not None:
+                    raise CallLeaseExpired()
+                if isinstance(result, str):
+                    raise AdaptiveStop(result)
+                if native and not result.returncode and result.stdout == '{"adaptiveStop":"length"}\n':
+                    raise AdaptiveStop('length')
+        except Exception as exc:
+            _prov_resp(outcome='interrupted' if isinstance(exc, (subprocess.TimeoutExpired, ProposalDeadline, CallLeaseExpired)) or type(exc).__name__ in ('AdaptiveStop', 'CallStop') else 'provider-error')
+            raise
     if result.returncode and native:
         message = result.stderr.removesuffix('\n')
+        _prov_resp(outcome='provider-error', decode_ok=False, decode_reason='provider-failure',
+                   response_bytes=len(result.stderr.encode('utf-8', 'replace')))
         raise ProviderFailure(message if PROVIDER_FAILURE.fullmatch(message) else 'VM provider request failed')
-    result.check_returncode()
+    try:
+        result.check_returncode()
+    except Exception:
+        _prov_resp(outcome='provider-error', decode_ok=False, decode_reason='nonzero-exit',
+                   response_bytes=len(result.stdout.encode('utf-8', 'replace')))
+        raise
     mark('returned', controller=events)
+    _raw_bytes = len(result.stdout.encode('utf-8', 'replace'))
     try:
         message = assistant_message(result.stdout, provider, model)
     except Rejection:
+        _prov_resp(outcome='provider-error', decode_ok=False, decode_reason='invalid-stream', response_bytes=_raw_bytes)
         if facts:
             facts.validating()
         raise
+    _has_vis = _DIAG._has_visible_text(message) if _DIAG is not None else bool(
+        [b for b in (message.get('content') or []) if isinstance(b, dict) and b.get('type') == 'text' and str(b.get('text') or '').strip()])
     if facts:
         facts.validating()
     publish('proposal', json.dumps(message.get('content')))
     try:
-        return decode(spec, deadline, policy, message, native)
+        _decoded = decode(spec, deadline, policy, message, native)
     except Rejection as error:
         try:
-            error.raw_bytes = len(result.stdout.encode('utf-8', 'replace'))
+            error.raw_bytes = _raw_bytes
         except Exception:
             pass
+        if _DIAG is not None:
+            try:
+                _DIAG.response_decoded(message, False, error=error, policy=policy, native=native)
+            except Exception:
+                pass
+        _prov_resp(outcome='empty' if not _has_vis else 'decode-rejected', decode_ok=False,
+                   decode_reason=getattr(error, 'reason', 'unknown'), has_visible_text=_has_vis,
+                   stop_reason=message.get('stopReason'), response_bytes=_raw_bytes)
         raise
+    if _DIAG is not None:
+        try:
+            _DIAG.response_decoded(message, True, decoded=_decoded, policy=policy, native=native)
+        except Exception:
+            pass
+    _prov_resp(outcome='proposal', decode_ok=True, decode_reason=None, has_visible_text=_has_vis,
+               stop_reason=message.get('stopReason'), response_bytes=_raw_bytes)
+    return _decoded
 
 
 CHECK = ''' Before your final answer you may request up to three checks with run_check.

@@ -78,6 +78,8 @@ def prepare_spec_diag(resource, config):
         'operationId': str(operation_id or ''),
         'attemptId': str(attempt_id),
         'graphNode': str(config.get('node') or ''),
+        'parentAttemptId': resource.get('parentAttemptId') or resource.get('parent_attempt_id') or config.get('parentAttemptId') or None,
+        'previousAttemptId': resource.get('previousAttemptId') or resource.get('previous_attempt_key') or resource.get('previous_attempt_id') or config.get('previousAttemptId') or None,
         'adapter': resource.get('adapter') or config.get('adapter'),
         'model': resource.get('model') or config.get('model'),
         'policy': pol,
@@ -94,6 +96,8 @@ class BrokerDiag:
             'operationId': diag_cfg.get('operationId', ''),
             'attemptId': diag_cfg['attemptId'],
             'graphNode': diag_cfg.get('graphNode'),
+            'parentAttemptId': diag_cfg.get('parentAttemptId') or None,
+            'previousAttemptId': diag_cfg.get('previousAttemptId') or None,
             'origin': 'broker',
             'adapter': diag_cfg.get('adapter'),
             'model': diag_cfg.get('model'),
@@ -107,6 +111,8 @@ class BrokerDiag:
         self._last_traces = {}
         self._boundary_ids = {}
         self.tool_requests = []
+        self._last_proposal_event_id = None
+        self._provider_seq = 0
         self.closed = False
 
     @classmethod
@@ -168,7 +174,8 @@ class BrokerDiag:
             self._last_traces[lid] = tref
         ev = self.writer.emit('boundary', stage='boundary', actor='broker',
                               summary=f'Submission boundary for {field} ({sha[:12]}).',
-                              data=data)
+                              data=data,
+                              links={'proposalEventId': self._last_proposal_event_id} if self._last_proposal_event_id else {})
         bid = (ev or {}).get('id')
         if bid:
             self._boundary_ids[lid] = bid
@@ -297,6 +304,92 @@ class BrokerDiag:
                                  links={'rejectedEventId': prev_failed})
         except Exception:
             pass
+
+    @staticmethod
+    def _has_visible_text(message):
+        if not isinstance(message, dict):
+            return False
+        content = message.get('content')
+        if not isinstance(content, list):
+            return False
+        return any(isinstance(b, dict) and b.get('type') == 'text'
+                   and isinstance(b.get('text'), str) and bool(b['text'].strip()) for b in content)
+
+    def provider_request(self, *, model=None, adapter=None, native=False, payload_bytes=0, call_id=None):
+        try:
+            self._provider_seq += 1
+            cid = call_id or f"pc-{hashlib.sha256(self.cfg['attemptId'].encode()).hexdigest()[:8]}-{self._provider_seq}"
+            ev = self.writer.emit('provider.request', stage='provider', actor='broker',
+                                  summary=f'Model provider request sent to {model or self.cfg.get("model")} (call {cid}).',
+                                  data={'callId': cid, 'model': model or self.cfg.get('model'),
+                                        'adapter': adapter or self.cfg.get('adapter'),
+                                        'native': bool(native), 'payloadBytes': int(payload_bytes or 0)})
+            return cid, (ev or {}).get('id')
+        except Exception:
+            return call_id, None
+
+    def provider_response(self, request_event_id, *, call_id=None, outcome='proposal', decode_ok=None,
+                          decode_reason=None, has_visible_text=None, stop_reason=None, response_bytes=0, duration_ms=None):
+        try:
+            return self.writer.emit(
+                'provider.response', stage='provider', actor='broker',
+                severity='info' if outcome in ('proposal', 'ok') else 'warn',
+                summary=f'Provider response {outcome} (call {call_id or "unknown"}).',
+                data={'callId': call_id, 'outcome': str(outcome)[:32], 'decodeOk': decode_ok,
+                      'decodeReason': decode_reason if decode_reason is None else str(decode_reason)[:80],
+                      'hasVisibleText': has_visible_text, 'stopReason': stop_reason,
+                      'responseBytes': int(response_bytes or 0),
+                      'durationMs': int(duration_ms) if duration_ms is not None else None},
+                links={'requestEventId': request_event_id} if request_event_id else {})
+        except Exception:
+            return None
+
+    @staticmethod
+    def _proposal_name(message):
+        try:
+            blocks = [b for b in (message.get('content') or []) if isinstance(b, dict) and b.get('type') != 'thinking']
+            for b in blocks:
+                if b.get('type') == 'toolCall' and isinstance(b.get('name'), str):
+                    return b['name']
+            if len(blocks) == 1 and blocks[0].get('type') == 'text' and isinstance(blocks[0].get('text'), str):
+                obj = json.loads(blocks[0]['text'].strip())
+                if isinstance(obj, dict) and isinstance(obj.get('name'), str):
+                    return obj['name']
+        except Exception:
+            pass
+        return None
+
+    def response_decoded(self, message, ok, decoded=None, error=None, policy=None, native=False):
+        try:
+            msg_ser = json.dumps(message, ensure_ascii=False, sort_keys=True, allow_nan=False, default=str)
+            msg_sha = hashlib.sha256(msg_ser.encode('utf-8')).hexdigest()
+            lid = msg_sha[:16]
+            bundle = json.dumps({'message': message, 'policy': policy if isinstance(policy, dict) else {},
+                                 'native': bool(native)}, ensure_ascii=False, sort_keys=True, allow_nan=False, default=str)
+            tref = None
+            try:
+                tref = self.writer.put_trace(f'response:{lid}', 'response', bundle)
+            except Exception:
+                tref = None
+            decoded_sha = None
+            if ok and isinstance(decoded, (dict, list)):
+                decoded_sha = hashlib.sha256(json.dumps(decoded, ensure_ascii=False, sort_keys=True, allow_nan=False).encode('utf-8')).hexdigest()
+            name = self._proposal_name(message)
+            reason = None if ok else (getattr(error, 'reason', None) or 'validator-failure')
+            data = {'logicalResponseId': lid, 'responseSha256': msg_sha, 'responseBytes': len(msg_ser.encode('utf-8')),
+                    'decodeOk': bool(ok), 'decodeReason': reason, 'proposalName': name,
+                    'decodedSha256': decoded_sha, 'stopReason': message.get('stopReason') if isinstance(message, dict) else None,
+                    'hasVisibleText': self._has_visible_text(message), 'native': bool(native)}
+            if tref:
+                data['responseTraceRef'] = tref
+            summary = (f'Model response decoded into proposal {name}.' if ok and name
+                       else ('Model response decoded.' if ok else f'Model response decode rejected ({reason}).'))
+            ev = self.writer.emit('proposal', stage='proposal', actor='broker',
+                                  severity='info' if ok else 'warn', summary=summary, data=data)
+            self._last_proposal_event_id = (ev or {}).get('id')
+            return ev
+        except Exception:
+            return None
 
     def read_batch(self, content, outcome, reason=None):
         try:
