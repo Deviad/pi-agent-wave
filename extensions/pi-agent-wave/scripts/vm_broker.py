@@ -542,6 +542,9 @@ def _source_from_tree(tree):
     return src
 
 
+_DIAG = None
+
+
 def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, guard=None, workspace=None, linked=False, preflight=None, verify_submission=None):
     facts = ProposalFacts(evidence_path, spec.get('attempt'))
     try:
@@ -758,6 +761,25 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         issue = preflight.validate(field, text, deadline)
         if control:
             control.guard()
+        if _DIAG is not None and field in ('program', 'check', 'runCheck'):
+            try:
+                _used_syn = preflight.path.with_suffix('.correction').exists()
+            except Exception:
+                _used_syn = bool(corrected)
+            _b_before = 0 if _used_syn else 1
+            _will_corr = bool(issue) and (not corrected and not marked_planner) and _b_before > 0 and time.monotonic() + SUBMISSION_REPAIR_RESERVE_S < deadline
+            _b_after = max(0, _b_before - (1 if (issue and _will_corr) else 0))
+            if not issue or _will_corr:
+                _stop_cls = None
+            elif marked_planner:
+                _stop_cls = 'disabled'
+            elif time.monotonic() + SUBMISSION_REPAIR_RESERVE_S >= deadline:
+                _stop_cls = 'deadline-limited'
+            elif _used_syn or corrected:
+                _stop_cls = 'exhausted'
+            else:
+                _stop_cls = 'unknown'
+            _DIAG.validation(field, text, issue, will_correct=_will_corr, budget_before=_b_before, budget_after=_b_after, stop_class=_stop_cls)
         if not issue:
             replacement = None
             return True
@@ -910,8 +932,17 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                               and bool(content['answer'].strip()) and bool(content['program']) != spec['readOnly'])
                         if ok and content['program'] and preflight:
                             try:
-                                ok = preflight.validate('program', content['program'],
-                                                        min(deadline, lease['deadline_ns'] / 1e9)) is None
+                                _vissue = preflight.validate('program', content['program'],
+                                                             min(deadline, lease['deadline_ns'] / 1e9))
+                                if _DIAG is not None:
+                                    try:
+                                        _syn_left = 0 if preflight.path.with_suffix('.correction').exists() else 1
+                                        _DIAG.validation('program', content['program'], _vissue, will_correct=False,
+                                                         budget_before=_syn_left, budget_after=_syn_left,
+                                                         stop_class=('disabled' if marked_planner else 'exhausted'))
+                                    except Exception:
+                                        pass
+                                ok = _vissue is None
                             except (ValueError, Rejection):
                                 ok = False
                         if not ok:
@@ -1052,6 +1083,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     append_slice(item, source, pending, keys, limit=1_000_000 if budget_mode else 8)
             except ValueError as error:
                 reason = broker_code(error)
+                if _DIAG is not None:
+                    _DIAG.read_batch(content, 'missing' if reason == 'snapshot.unknown-key' else 'denied', reason)
                 if not inspection:
                     key = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
                     work_complete('readFiles', 'blocked', dict(key=key, reason=reason), {})
@@ -1094,6 +1127,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 else:
                     hint += HINTS[reason] if remaining_reads else 'No reads remain. Use the existing payload.'
                 continue
+            if _DIAG is not None:
+                _DIAG.read_batch(content, 'ok')
             if not inspection:
                 items = [(hashlib.sha256(item['read'].encode()).hexdigest(),
                           (item['offset'], len(source[item['read']][item['offset']:item['offset'] + 8192])))
@@ -1180,6 +1215,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 raise
             checks.append(dict(observation, program=program))
             status = observation.get('status')
+            if _DIAG is not None:
+                _DIAG.check_result(program, status, observation)
             work_complete('runCheck', 'ok', dict(signal='check', revision=0,
                           key=hashlib.sha256(('runCheck:' + program).encode()).hexdigest(),
                           **{'class': 'zero' if type(status) is int and status == 0 else 'nonzero' if type(status) is int else 'unknown'}),
@@ -1200,6 +1237,20 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     raise ValueError('submission.verification-exhausted') from None
                 continue
             ok_sub, feedback_sub = verify_submission(content['program'])
+            if _DIAG is not None:
+                _b_v_before = max(0, SUBMISSION_MAX_ROUNDS - submission_rounds)
+                _b_v_after = _b_v_before if ok_sub else max(0, SUBMISSION_MAX_ROUNDS - submission_rounds - 1)
+                _will_exhaust = (not ok_sub) and (_b_v_after <= 0 or time.monotonic() + SUBMISSION_REPAIR_RESERVE_S >= deadline)
+                _v_stop_cls = None
+                if not ok_sub and _will_exhaust:
+                    if SUBMISSION_MAX_ROUNDS <= 1:
+                        _v_stop_cls = 'disabled'
+                    elif time.monotonic() + SUBMISSION_REPAIR_RESERVE_S >= deadline:
+                        _v_stop_cls = 'deadline-limited'
+                    else:
+                        _v_stop_cls = 'exhausted'
+                _DIAG.verification('program', content['program'], ok_sub, feedback_sub, will_correct=(not _will_exhaust),
+                                   budget_before=_b_v_before, budget_after=_b_v_after, stop_class=_v_stop_cls)
             if ok_sub:
                 break
             submission_rounds += 1
@@ -1544,7 +1595,15 @@ def run_prompt(path, event, inbox, pin=None):
 
 
 def serve(path, *, interactive=False, pin=None):
+    global _DIAG
     spec = json.loads(path.read_bytes())
+    try:
+        from diag_emit import BrokerDiag
+        _DIAG = BrokerDiag.from_spec(spec)
+        if _DIAG is not None:
+            _DIAG.start(spec)
+    except Exception:
+        _DIAG = None
     if ('readableInputs' in spec) != (pin is not None):
         raise ValueError('VM capability binding mismatch')
 
@@ -1586,6 +1645,8 @@ def serve(path, *, interactive=False, pin=None):
                     guard()
                     answer = execute(path, spec, prompt, guard=guard)
             except ProviderFailure as error:
+                if _DIAG is not None:
+                    _DIAG.terminal_error('provider.failure', 'Provider execution failed')
                 send(id=event['id'], error={'code': -32603, 'message': str(error)})
                 continue
             except json.JSONDecodeError as error:
@@ -1594,6 +1655,8 @@ def serve(path, *, interactive=False, pin=None):
                 continue
             except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, sqlite3.Error) as error:
                 code = broker_code(error)
+                if _DIAG is not None:
+                    _DIAG.terminal_error(code, 'VM execution failed')
                 record_broker_failure(path, session, error, code)
                 send(id=event['id'], error={'code': -32603, 'message': 'VM execution failed: ' + code})
                 continue

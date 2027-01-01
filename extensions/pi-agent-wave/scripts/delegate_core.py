@@ -1293,6 +1293,9 @@ def launch_headless_worker(resource: dict[str, Any], environment: dict[str, str]
         "--stream-token", str(resource["stream_token"]),
         "--stream-endpoint", str(resource["stream_endpoint"]),
     ], cwd=Path(str(resource["sandbox_base"])), env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if resource.get("vm_request"):
+        from diag_emit import supervisor_event
+        supervisor_event(resource, "attempt.launch", "Headless VM worker launched under supervisor.", {"pid": process.pid})
     return process.pid
 
 
@@ -2625,6 +2628,8 @@ def remove_owned_directories(run_dir: Path, resource: dict[str, Any], remove_tre
 
 def abort_acpx_attempt(run_dir: Path, resource: dict[str, Any], cancel_attempt: Any = run_structured_cancel, provider_verifier: Any = verify_provider_links, command_runner: Any = run, tab_closer: Any = close_created_tab, remove_tree: Any = None) -> list[str]:
     failures: list[str] = []
+    from diag_emit import supervisor_event
+    supervisor_event(resource, "lifecycle.terminal", "Attempt aborted before settlement completed.", {"state": "cancelled"}, severity="warn", terminal_state="cancelled")
     retain_proposal_metrics(resource, aborted=True)
     write_failure_diagnostics(resource, "attempt aborted before cleanup")
     failures.extend(stop_host_services(resource))
@@ -3021,6 +3026,11 @@ def settle_runtime_attempt(run_dir: Path, resource: dict[str, Any], wait_timeout
         if settled_evidence is None or settled_evidence.get("candidate") is None
         else None
     )
+    from diag_emit import supervisor_event
+    if settled_evidence is not None and settled_evidence.get("candidate") is not None:
+        supervisor_event(resource, "lifecycle.terminal", "Attempt settled with a retained candidate.", {"state": "returned"}, terminal_state="returned")
+    else:
+        supervisor_event(resource, "lifecycle.terminal", "Attempt settled without a candidate.", {"state": "failed"}, severity="warn", terminal_state="failed")
     session_closed = False
     provider_links_verified = False
     try:

@@ -457,6 +457,46 @@ function normalizeReadPolicyOption(options: RunInitializationOptions): { version
 	return { version: 1, repositoryBytes: budget };
 }
 
+export interface FrozenDiagnosticsPolicy {
+	readonly version: 1;
+	readonly summary: boolean;
+	readonly privateTraces: boolean;
+	readonly summaryRetentionDays: number;
+	readonly traceRetentionDays: number;
+	readonly maxTotalBytes: number;
+	readonly maxAttemptSummaryBytes: number;
+	readonly maxAttemptTraceBytes: number;
+}
+
+function normalizeDiagnosticsOption(options: RunInitializationOptions, isReview: boolean): FrozenDiagnosticsPolicy | null {
+	if (options.diagnostics === false) return null;
+	if (options.diagnostics !== undefined && (typeof options.diagnostics !== 'object' || options.diagnostics === null || Array.isArray(options.diagnostics))) {
+		throw new Error('[diagnostics_invalid] diagnostics must be false or an object');
+	}
+	const allowed = new Set(['privateTraces', 'summary', 'summaryRetentionDays', 'traceRetentionDays', 'maxTotalBytes', 'maxAttemptSummaryBytes', 'maxAttemptTraceBytes']);
+	const given = options.diagnostics ?? {};
+	if (Object.keys(given).some((key) => !allowed.has(key))) throw new Error('[diagnostics_invalid] unknown diagnostics key');
+	const merged = {
+		version: 1 as const, summary: true, privateTraces: false, summaryRetentionDays: 7, traceRetentionDays: 7,
+		maxTotalBytes: 268435456, maxAttemptSummaryBytes: 4194304, maxAttemptTraceBytes: 16777216, ...given,
+	};
+	if (typeof merged.summary !== 'boolean' || typeof merged.privateTraces !== 'boolean') throw new Error('[diagnostics_invalid] summary/privateTraces must be booleans');
+	if (isReview && merged.privateTraces) throw new Error('[diagnostics_unsupported] privateTraces is refused for independent review');
+	for (const key of ['summaryRetentionDays', 'traceRetentionDays'] as const) {
+		if (!Number.isSafeInteger(merged[key]) || merged[key] < 1 || merged[key] > 365) throw new Error(`[diagnostics_invalid] ${key} must be 1..365`);
+	}
+	if (!Number.isSafeInteger(merged.maxTotalBytes) || merged.maxTotalBytes < 1048576 || merged.maxTotalBytes > 1073741824) {
+		throw new Error('[diagnostics_invalid] maxTotalBytes must be an integer between 1048576 and 1073741824');
+	}
+	if (!Number.isSafeInteger(merged.maxAttemptSummaryBytes) || merged.maxAttemptSummaryBytes < 32768 || merged.maxAttemptSummaryBytes > 67108864) {
+		throw new Error('[diagnostics_invalid] maxAttemptSummaryBytes must be an integer between 32768 and 67108864');
+	}
+		if (!Number.isSafeInteger(merged.maxAttemptTraceBytes) || merged.maxAttemptTraceBytes < 32768 || merged.maxAttemptTraceBytes > 67108864) {
+			throw new Error('[diagnostics_invalid] maxAttemptTraceBytes must be an integer between 32768 and 67108864');
+		}
+	return merged;
+}
+
 export class GraphStore {
 	readonly dbPath: string;
 	private readonly db: Database;
@@ -1556,6 +1596,14 @@ export class GraphStore {
 		return definition.readPolicy.repositoryBytes;
 	}
 
+	/** Frozen diagnostics policy for this run; null when opted out or an unmarked legacy run. */
+	diagnosticsPolicy(runId: string): FrozenDiagnosticsPolicy | null {
+		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>('SELECT definition_json, sha256 FROM graphs WHERE run_id=?').get(runId);
+		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) throw new Error('[diagnostics_invalid] restore original graph definition');
+		const definition: { diagnostics?: FrozenDiagnosticsPolicy } = JSON.parse(row.definition_json);
+		return definition.diagnostics ? structuredClone(definition.diagnostics) : null;
+	}
+
 	review(runId: string): Review | undefined {
 		const row = this.db.query<{ definition_json: string; sha256: string }, [string]>("SELECT definition_json,sha256 FROM graphs WHERE run_id=?").get(runId);
 		if (!row) throw new Error("missing graph identity");
@@ -1799,7 +1847,8 @@ export class GraphStore {
 				marker = {ordinarySpecVersion:1};
 			}
 			const frozenReadPolicy = options.readPolicy === false || review ? null : normalizeReadPolicyOption(options);
-			const frozen = { ...definition, ...(frozenReadPolicy ? { readPolicy: frozenReadPolicy } : {}), ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			const frozenDiagnostics = normalizeDiagnosticsOption(options, Boolean(review || options.reviewPaths));
+			const frozen = { ...definition, ...(frozenReadPolicy ? { readPolicy: frozenReadPolicy } : {}), ...(frozenDiagnostics ? { diagnostics: frozenDiagnostics } : {}), ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,

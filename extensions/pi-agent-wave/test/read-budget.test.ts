@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { GraphStore } from '../store.ts';
 import { readProgress } from '../lib/vm-progress.ts';
@@ -197,7 +198,7 @@ test('legacy lib/vm-progress.ts parses real budget-mode broker vm-progress.json 
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'wave-read-budget-progress-')));
 	try {
 		const key = 'budget-progress-attempt-key';
-		const pkg = join(process.cwd(), 'extensions/pi-agent-wave');
+		const pkg = fileURLToPath(new URL('..', import.meta.url));
 		const script = `
 import sys, time
 from pathlib import Path

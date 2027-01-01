@@ -329,7 +329,7 @@ test("Box 3: verdict extraction on recovered answers — absent VERDICT parks th
 test("Box 5: recovery is reachable only through op=collect; tool verb list unchanged and op=watch read-only", () => {
 	assert.ok(graphTool);
 	const verbs = graphTool.parameters.properties.op.anyOf.map((entry) => entry.const).sort();
-	assert.deepEqual(verbs, ["brief", "cancel", "collect", "correct", "decide", "dispatch", "init", "integrate", "next", "preview", "record", "resolve", "retry", "status", "watch"]);
+	assert.deepEqual(verbs, ["brief", "cancel", "collect", "correct", "decide", "diagnostics", "dispatch", "init", "integrate", "next", "preview", "record", "resolve", "retry", "status", "watch"]);
 });
 
 /** Builds a real stopped VM journal (`request.db`) for `sc` using the production replay writer, launching no VM. */

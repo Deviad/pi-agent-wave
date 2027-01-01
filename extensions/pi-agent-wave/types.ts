@@ -162,6 +162,7 @@ export interface RunInitializationOptions {
 	/** The session that owns this run's collection; absent when the caller has no session identity. */
 	readonly supervisorSessionId?: string;
 	readonly readPolicy?: false | { readonly repositoryBytes?: number };
+	readonly diagnostics?: false | { readonly privateTraces?: boolean; readonly summary?: boolean; readonly summaryRetentionDays?: number; readonly traceRetentionDays?: number; readonly maxTotalBytes?: number; readonly maxAttemptSummaryBytes?: number; readonly maxAttemptTraceBytes?: number } ;
 }
 
 /** The automatic collector's own record for one attempt: first signal, retry budget and delivery. */

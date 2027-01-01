@@ -381,6 +381,15 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
             from vm_broker import preflight_repair
             preflight_repair(root / 'vm.json', spec, [Path(config['promptFile']).read_text(encoding='utf-8')])
         resource['vm_adaptive'] = adaptive_binding(spec)
+    try:
+        from diag_emit import prepare_spec_diag
+        diag_cfg = prepare_spec_diag(resource, config)
+        if diag_cfg is not None:
+            spec['diag'] = diag_cfg
+            if len(json.dumps(spec)) > MAX_DISPATCH_SPEC:
+                spec.pop('diag', None)
+    except Exception:
+        pass
     request = root / 'vm.json'
     request.write_text(json.dumps(spec))
     work = root / 'broker'

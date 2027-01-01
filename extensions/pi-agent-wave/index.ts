@@ -19,6 +19,7 @@ import { RuntimeIntegration } from "./lib/runtime-integration.ts";
 import { projectReview, vmReviewEvidence } from "./lib/review-revision.ts";
 import { captureRunInputs, INPUT_FILE_LIMIT, validateReadableScope, vmInputManifest } from "./lib/run-inputs.ts";
 import { taskPathIssues, TaskPreparationError } from "./lib/task-host-paths.ts";
+import { handleDiagnosticsTool } from "./lib/diagnostics.ts";
 import { parseRuntimeStagingManifest, validateVmAppliedBase } from "./lib/runtime-staging.ts";
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -231,7 +232,7 @@ const ModelPolicySchema = Type.Union([
 ]);
 
 export const GraphParams = Type.Object({
-	op: Type.Union([Type.Literal("init"), Type.Literal("preview"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("correct"), Type.Literal("retry"), Type.Literal("watch"), Type.Literal("brief")]),
+	op: Type.Union([Type.Literal("init"), Type.Literal("preview"), Type.Literal("next"), Type.Literal("record"), Type.Literal("status"), Type.Literal("cancel"), Type.Literal("resolve"), Type.Literal("dispatch"), Type.Literal("collect"), Type.Literal("integrate"), Type.Literal("decide"), Type.Literal("correct"), Type.Literal("retry"), Type.Literal("watch"), Type.Literal("brief"), Type.Literal("diagnostics")]),
 	runId: Type.Optional(Type.String()),
 	story: Type.Optional(Type.String()),
 	reviewPaths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 128 })),
@@ -259,7 +260,22 @@ export const GraphParams = Type.Object({
 	/** Frozen at init: projection journals accepted postimages; branch commits the working baseline and each acceptance on a run-owned branch. */
 	workspaceModel: Type.Optional(Type.Union([Type.Literal("projection"), Type.Literal("branch")])),
 	implementationSpec: Type.Optional(Type.Boolean({ description: 'Init or preview only. Enabled by default for supported new repository builds; false opts out before freeze, true requires a supported mode or fails with SPEC_UNSUPPORTED_MODE.' })),
-	readPolicy: Type.Optional(Type.Union([Type.Literal(false), Type.Object({ repositoryBytes: Type.Optional(Type.Integer({ minimum: 16384, maximum: 4194304 })) }, { additionalProperties: false })])),
+	readPolicy: Type.Optional(Type.Union([Type.Literal(false), Type.Object({ repositoryBytes: Type.Optional(Type.Integer({ minimum: 16384, maximum: 4194304 })) }, { additionalProperties: false })]))
+,	diagnostics: Type.Optional(Type.Union([Type.Literal(false), Type.Object({
+		privateTraces: Type.Optional(Type.Boolean()), summary: Type.Optional(Type.Boolean()),
+		summaryRetentionDays: Type.Optional(Type.Integer()), traceRetentionDays: Type.Optional(Type.Integer()),
+		maxTotalBytes: Type.Optional(Type.Integer()), maxAttemptSummaryBytes: Type.Optional(Type.Integer()), maxAttemptTraceBytes: Type.Optional(Type.Integer()),
+	}, { additionalProperties: false })])),
+	view: Type.Optional(Type.String()),
+	attemptId: Type.Optional(Type.String()),
+	grantId: Type.Optional(Type.String()),
+	graphHome: Type.Optional(Type.String()),
+	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
+	kinds: Type.Optional(Type.Array(Type.String())),
+	severities: Type.Optional(Type.Array(Type.String())),
+	stages: Type.Optional(Type.Array(Type.String())),
+	cursor: Type.Optional(Type.Union([Type.String(), Type.Number()])),
+	submissionId: Type.Optional(Type.String()),
 	v1Manifests: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }), Type.Unknown(), { description: 'Init or preview only: named-proof manifests per slice id for explicit adaptive v1 specification plans.' })),
 	commands: Type.Optional(Type.Array(Type.Object({
 		id: Type.String({ minLength: 1 }),
@@ -279,7 +295,7 @@ export const GraphParams = Type.Object({
 	transientAttempt: Type.Optional(Type.Integer({ minimum: 0 })),
 	retryReason: Type.Optional(Type.String({ minLength: 1 })),
 	fallbackReason: Type.Optional(Type.String({ minLength: 1 })),
-	operationId: Type.Optional(Type.String()),
+	operationId: Type.Optional(Type.String()), eventId: Type.Optional(Type.String()),
 	/** op=brief: supervisor guidance queued for the operation's next attempt, carried as labelled data; never changes the frozen task, route or ownership. */
 	brief: Type.Optional(Type.String({ minLength: 1 })),
 	/** op=correct: the candidate whose recorded decision is being corrected, exactly as op=status reports it. */
@@ -512,11 +528,12 @@ interface RunInitializationRequest {
 	readonly inputs?: readonly RunInputDeclaration[];
 	readonly supervisorSessionId?: string;
 	readonly readPolicy?: false | { readonly repositoryBytes?: number };
+	readonly diagnostics?: false | { readonly privateTraces?: boolean; readonly summary?: boolean; readonly summaryRetentionDays?: number; readonly traceRetentionDays?: number; readonly maxTotalBytes?: number; readonly maxAttemptSummaryBytes?: number; maxAttemptTraceBytes?: number };
 }
 
 /** Preview shares scope validation and byte capture with init, but retains nothing. */
 function prepareRequest(graphStore: GraphStore, request: RunInitializationRequest, policy: ResolvedPolicy, cwd: string) {
-	const options = { implementationSpec: request.implementationSpec ?? true, implementationSpecRequired: request.implementationSpec === true, v1Manifests: request.v1Manifests, hostServices:request.hostServices, adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, readPolicy: request.readPolicy, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
+	const options = { implementationSpec: request.implementationSpec ?? true, implementationSpecRequired: request.implementationSpec === true, v1Manifests: request.v1Manifests, hostServices:request.hostServices, adaptiveBuild: request.adaptiveBuild, sourceGrant: request.sourceGrant, reviewPaths: request.reviewPaths, previousRunId: request.previousRunId, evidenceOnly: request.evidenceOnly, readPolicy: request.readPolicy, diagnostics: request.diagnostics, workspaceRoot: request.workspaceRoot, dispatchWorkspaceRoot: request.dispatchWorkspaceRoot ?? cwd, workspaceModel: request.workspaceModel, supervisorSessionId: request.supervisorSessionId };
 	validateReadableScope(request.inputs ?? [], request.graph, options, request.hostServices);
 	const validated = graphStore.validateRunInitialization(request.story, request.graph, request.task, policy, request.commands, options);
 	if (validated.root) {
@@ -1613,6 +1630,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 		// Typed with the base context: authorized successors and automatic replacement call it with an ExtensionContext.
 		async execute(_toolCallId, params, _signal, onUpdate, ctx: ExtensionContext) {
 			try {
+				if (params.op === "diagnostics") return handleDiagnosticsTool(params, ctx?.cwd ?? process.cwd());
 				const graphStore = getStore();
 				// Every graph call by a session with an identity re-arms its collector: a dispatch, a retry and a resume
 				// all end with a worker that will finish on its own, and the sweep must already be watching when it does.
@@ -1633,7 +1651,7 @@ export default function delegateGraphExtension(pi: ExtensionAPI): void {
 					const request: RunInitializationRequest = {
 						story: required(params.story, "story"), graph: params.graph ?? "build", task: required(params.task, "task"),
 						hostServices: params.hostServices, sourceGrant: params.sourceGrant, reviewPaths: params.reviewPaths, previousRunId: params.previousRunId, evidenceOnly: params.evidenceOnly,
-						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, adaptiveBuild: params.adaptiveBuild, implementationSpec: params.implementationSpec, readPolicy: params.readPolicy, v1Manifests: params.v1Manifests, inputs: params.inputs,
+						commands: params.commands, workspaceRoot: params.workspaceRoot, dispatchWorkspaceRoot: params.dispatchWorkspaceRoot, workspaceModel: params.workspaceModel, adaptiveBuild: params.adaptiveBuild, implementationSpec: params.implementationSpec, readPolicy: params.readPolicy, diagnostics: params.diagnostics, v1Manifests: params.v1Manifests, inputs: params.inputs,
 						supervisorSessionId: ctx?.sessionManager?.getSessionId?.(),
 					};
 					const cwd = ctx.cwd ?? process.cwd();
