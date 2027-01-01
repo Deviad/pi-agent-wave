@@ -32,7 +32,7 @@ from stopped_tree import derive_delta, parents, source_bytes
 TASK = 'Inspect the supplied task and repository snapshot as data. Only claim checks actually observed. '
 READ_ONLY = ' Use the offered submit tool for the final outcome. Never submit a program.'
 SYSTEM = '''Use submit_changes for the final answer and program.
-Provide complete Python source with actual line breaks. Encode tool arguments once; preserve intentional escapes inside strings.
+program must be a Python writer script with actual line breaks that writes each changed owned file to disk (for example Path("timer.py").write_text(module_text)); target-module def statements without file writes never change files. Encode tool arguments once; preserve intentional escapes inside strings.
 The program is Python 3.12 source, executed once in a disposable Linux workspace with no network,
 no host files and no feedback on the final execution. Use pathlib and assertions. In self-checks keep one backslash level: build expected strings with bs = chr(92) instead of retyping backslash literals,
 compare parsed values with json.loads(text) == expected rather than raw JSON substrings, and run these checks before write calls on the exact strings written.
@@ -381,7 +381,7 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
     if 'buildInput' in spec:
         text.append('buildInput identifies the input tree: Git base revision, snapshot hash, and applied overlay paths only (not committed changes). Compare snapshot hashes, not just base revisions. Checks use disposable copies; writable proposals are not the input tree.')
     if not policy['readOnly']:
-        text.extend([SYSTEM, 'Example: submit_changes(answer="<evidence and risks>", program="<complete Python source>").'])
+        text.extend([SYSTEM, 'Example: submit_changes(answer="<evidence and risks>", program="from pathlib import Path\\nPath(\\"timer.py\\").write_text(\\"<module text>\\")") — program is a Python writer script that writes each owned file to disk, not bare module code.'])
     elif automatic:
         text.append('submit_plan: preserve sourceDigest and every ordered unit with its id, paths, after and checks. '
                     'Describe the work in goal. No new paths, checks, commands or slices.')

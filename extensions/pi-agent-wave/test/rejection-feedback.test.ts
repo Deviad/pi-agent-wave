@@ -173,8 +173,11 @@ test("a failed attempt replaced through op=retry after an earlier rejection stil
 	const retried = parsed(await tool.execute("retry", { op: "retry", runId, operationId }, undefined, () => {}, { cwd: workspace } as ExtensionContext));
 	assert.equal(retried.error, undefined, JSON.stringify(retried));
 	// The transient retry schedules backoff; the test waits it out rather than touching the store's clock.
-	const notBefore = Date.parse(String(retried.retry?.notBefore ?? retried.retryNotBefore ?? new Date().toISOString()));
-	await new Promise(resolve => setTimeout(resolve, Math.max(0, notBefore - Date.now()) + 25));
+	const backoffDeadline = Date.now() + 120_000;
+	while (Date.now() < backoffDeadline && store.dispatchInfo(store.getOperation(operationId)).waiting) {
+		await new Promise(resolve => setTimeout(resolve, 50));
+	}
+	assert.equal(store.dispatchInfo(store.getOperation(operationId)).waiting, false, "transient retry backoff expires");
 	const result = await dispatch(tool, runId, operationId, workspace);
 	assert.equal(result.blocked, "preflight", JSON.stringify(result));
 	assert.ok(taskBytes, "the replacement attempt wrote its task file");

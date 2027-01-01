@@ -56,7 +56,7 @@ export function toolsFor(policy) {
 		service: choices(policy.services), message: Type.String({ maxLength: 4096 }),
 	}));
 	if (!policy.readOnly) {
-		tools.push(tool('submit_changes', 'Submit final Python source and public answer.', { answer: text, program: text }));
+		tools.push(tool('submit_changes', 'Submit public answer and Python writer program: program runs once in guest and must write each changed owned file to disk (e.g. Path("timer.py").write_text(...)), never bare module definitions.', { answer: text, program: text }));
 	} else if (policy.node === 'thinker_plan' || policy.node === 'thinker_split') {
 		const fields = { id: text, name: text, task: text };
 		if (policy.node === 'thinker_plan') fields.ownedPaths = Type.Array(text, { minItems: 1 });

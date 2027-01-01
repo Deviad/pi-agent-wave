@@ -538,25 +538,38 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             project_pty.mkdir()
             master, slave = pty.openpty()
             env = dict(HOME=str(home), PATH=os.environ['PATH'], PI_WAVE_VM_IMAGES=str(images))
+            # Background shells and CI runners may launch this suite with SIGINT ignored; POSIX
+            # preserves SIG_IGN across exec so input() would never see KeyboardInterrupt. Reset
+            # SIGINT in the child before running checker_setup.py as an operator terminal would.
+            child_boot = (
+                'import runpy, signal, sys; '
+                'signal.signal(signal.SIGINT, signal.SIG_DFL); '
+                'sys.argv = sys.argv[1:]; '
+                'runpy.run_path(sys.argv[0], run_name="__main__")'
+            )
             proc = subprocess.Popen(
-                [sys.executable, '-I', '-B', str(SCRIPTS / 'checker_setup.py'), 'setup', 'python',
+                [sys.executable, '-I', '-B', '-c', child_boot, str(SCRIPTS / 'checker_setup.py'), 'setup', 'python',
                  '--package', str(package), '--sha256', digest],
                 cwd=str(project_pty), env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
             os.close(slave)
             captured = b''
             try:
-                os.write(master, b'project\nhost\n')
-                # Load-tolerant PTY harness waits (39-way parallel VM CPU load can delay cold prompt and graceful SIGINT exit well past 30s); non-zero exit and zero installs are asserted below.
+                # Interactive handshake per prompt: blind pre-writing before readline starts races with
+                # readline's TCSAFLUSH setup, which can discard queued input and leave a prompt blocked.
                 deadline = time.monotonic() + 120
-                while b'Confirm these exact changes' not in captured:
-                    remaining = deadline - time.monotonic()
-                    self.assertGreater(remaining, 0, captured)
-                    ready, _, _ = select.select([master], [], [], remaining)
-                    if not ready:
-                        break
-                    chunk = os.read(master, 4096)
-                    self.assertTrue(chunk, captured)
-                    captured += chunk
+                for token, reply in ((b'[project/global/no]', b'project\n'), (b'[wave/host/both]', b'host\n'), (b'Confirm these exact changes', None)):
+                    start = len(captured)
+                    while token not in captured[start:]:
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0, captured)
+                        ready, _, _ = select.select([master], [], [], min(remaining, 5))
+                        if not ready:
+                            continue
+                        chunk = os.read(master, 4096)
+                        self.assertTrue(chunk, captured)
+                        captured += chunk
+                    if reply is not None:
+                        os.write(master, reply)
                 self.assertIn(b'Confirm these exact changes', captured)
                 os.kill(proc.pid, signal.SIGINT)
                 proc.wait(timeout=120)
@@ -2371,6 +2384,37 @@ with patch.object(sys.stdin,'isatty',return_value=True), patch.object(sys.stdout
             self.assertFalse((Path(tmp) / 'CANARY_EXECUTED').exists())
             for rel, text in files.items():
                 self.assertEqual(files[rel], text)
+
+    def test_writable_guidance_specifies_disk_writer_program(self):
+        import json as json_mod
+        import subprocess as sp
+        import vm_broker as broker
+
+        self.assertNotIn('Provide complete Python source with actual line breaks.', broker.SYSTEM)
+        self.assertIn('writes each changed owned file', broker.SYSTEM)
+        self.assertIn('def statements', broker.SYSTEM)
+        self.assertIn('timer.py', broker.SYSTEM)
+        self.assertNotIn('\\', broker.SYSTEM)
+        self.assertLess(len(broker.SYSTEM), 2200)
+
+        spec = {'owned': ['timer.py'], 'workflow': {'graph': 'build'}}
+        policy = {'node': 'implement', 'readOnly': False, 'reads': 0, 'check': False, 'skills': False, 'services': [], 'verdicts': [], 'adaptive': {}}
+        guide = broker.workflow_system(spec, policy, 1, 1, 'run python3 timer_check.py')
+        self.assertNotIn('<complete Python source>', guide)
+        self.assertIn('Path(', guide)
+        self.assertIn('write', guide)
+
+        tools_url = Path(broker.__file__).with_name('vm-tools.mjs').as_uri()
+        out = sp.run(
+            ['node', '--input-type=module', '-e',
+             f'import {{ toolsFor }} from {json_mod.dumps(tools_url)}; console.log(JSON.stringify(toolsFor({{ node: "implement", readOnly: false }})))'],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        tools = {t['name']: t for t in json_mod.loads(out)}
+        desc = tools['submit_changes']['description']
+        self.assertNotEqual(desc, 'Submit final Python source and public answer.')
+        self.assertIn('write', desc)
+        self.assertIn('disk', desc)
 
     def test_system_self_check_guidance_uses_chr92_and_parsed_values(self):
         import vm_broker as broker

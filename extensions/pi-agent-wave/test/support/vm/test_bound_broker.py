@@ -1,10 +1,13 @@
+import errno
 import hashlib
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -12,11 +15,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
 import vm_broker as broker
 
 
+def remove_temp_tree(path):
+    # macOS APFS can transiently report ENOTEMPTY on rmdir right after unlink under heavy
+    # concurrent suite load. Retry bounded; never ignore errors so real leaked files still fail.
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EBUSY) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 class BoundBroker(unittest.TestCase):
     def setUp(self):
-        root = tempfile.TemporaryDirectory()
-        self.addCleanup(root.cleanup)
-        self.path = Path(root.name) / 'vm.json'
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(remove_temp_tree, root)
+        self.path = root / 'vm.json'
         self.spec = dict(attempt='fixture', images=root.name, model='test', source={}, owned=[], readOnly=True,
                          graphNode='review', workflow=dict(version=1, graph='build', inputBudget=100000),
                          inputs={'doc': 'YQ=='}, readableInputs={'doc': dict(bytes=1, sha256=hashlib.sha256(b'a').hexdigest())})
