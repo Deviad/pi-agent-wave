@@ -52,6 +52,6 @@ scripts/test-isolated.sh test/implementation-spec.test.ts test/implementation-sp
     test/automatic-failure-notice.test.ts \
     test/dispatch-workspace-preparation.test.ts test/runtime-settle.test.ts \
     test/build-worktree.test.ts test/runtime-integration.test.ts test/auto-collect.test.ts \
-    test/vm-image-bootstrap.test.ts
+    test/submission-verification.test.ts test/vm-image-bootstrap.test.ts
 python3 -I -B test/support/vm/test_parallel_runner.py -v
 python3 -I -B test/support/vm/run_parallel.py

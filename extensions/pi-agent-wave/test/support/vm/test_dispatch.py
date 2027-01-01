@@ -3098,6 +3098,50 @@ class StoppedCollection(unittest.TestCase):
         with self.assertRaises(ValueError):
             broker.audit_check(spec, {'tree': {'screen.py': 'bmV3'}, 'status': 0, 'output': ''})
 
+    def test_probe_unowned_change_is_failed_observation_not_worker_failure(self):
+        import base64
+        import vm_broker as broker
+
+        def b64(text):
+            return base64.b64encode(text.encode()).decode('ascii')
+
+        spec = {
+            'source': {'screen.py': 'old', 'guard.py': 'keep'},
+            'owned': ['out.py'],
+            'protected': ['guard.py'],
+            'readOnly': False,
+        }
+        clean_tree = {**{p: b64(t) for p, t in spec['source'].items()}, **dict.fromkeys(broker.parents({'screen.py', 'guard.py'}))}
+        unowned_tree = {**clean_tree, 'screen.py': b64('changed outside owned'), 'out.py': b64('draft')}
+        cache_tree = {**clean_tree, 'other/__pycache__/mod.cpython-312.pyc': b64('bytecode'), 'other/__pycache__': None, 'other': None}
+
+        obs = broker.audit_probe_result(spec, {'tree': unowned_tree, 'status': 0, 'output': 'probe ran', 'streams': {'stdout': 'probe ran', 'stderr': ''}})
+        self.assertEqual(obs['status'], 1)
+        self.assertIn('discarded', obs['output'])
+
+        cache_obs = broker.audit_probe_result(spec, {'tree': cache_tree, 'status': 0, 'output': 'imported', 'streams': {'stdout': 'imported', 'stderr': ''}})
+        self.assertEqual(cache_obs['status'], 1)
+
+        answer = {'answer': 'done', 'program': 'from pathlib import Path\nPath("out.py").write_text("ok")\n'}
+        with patch.object(broker, 'ask', side_effect=[{'check': 'print(1)'}, answer]) as ask:
+            got = broker.proposal(spec, 'task', lambda _: broker.audit_probe_result(
+                spec, {'tree': unowned_tree, 'status': 0, 'output': 'probe ran'}))
+            self.assertEqual(got, answer)
+            self.assertEqual(ask.call_count, 2)
+
+        owned_tree = {**clean_tree, 'out.py': b64('draft')}
+        ok_obs = broker.audit_probe_result(spec, {'tree': owned_tree, 'status': 0, 'output': 'ran ok'})
+        self.assertEqual(ok_obs['status'], 0)
+        self.assertNotIn('discarded', ok_obs['output'])
+
+        guard_tree = {**clean_tree, 'guard.py': b64('tampered')}
+        with self.assertRaisesRegex(ValueError, 'protected'):
+            broker.audit_probe_result(spec, {'tree': guard_tree, 'status': 0, 'output': ''})
+
+        ro_spec = dict(spec, readOnly=True)
+        with self.assertRaisesRegex(ValueError, 'read-only check changed workspace'):
+            broker.audit_probe_result(ro_spec, {'tree': unowned_tree, 'status': 0, 'output': ''})
+
     def test_executable_text_is_inert_and_not_deliverable(self):
         import vm_broker as broker
         import vm_dispatch as vm

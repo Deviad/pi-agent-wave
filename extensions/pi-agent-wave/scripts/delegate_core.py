@@ -1159,6 +1159,8 @@ def prepare_acpx_attempt(
     config["attemptKey"] = plan["attemptKey"]
     if review_report is not None:
         config["reviewReport"] = review_report
+    if getattr(args, 'vm_submission_verification', False):
+        config["submissionVerification"] = True
     write_private(config_path, json.dumps(config, indent=2, sort_keys=True) + "\n")
     launcher = attempt_dir / "launch-acpx.sh"
     # Only vm_dispatch.configure may create this launcher, after checking the images.
@@ -2833,6 +2835,8 @@ def runtime_settle_config(resource: dict[str, Any], kind: str, snapshot: Path | 
             proof['inspectionV2'] = True
         if 'vm_source_reports' in resource:
             proof['sourceReports'] = resource['vm_source_reports']
+        if 'vm_submission' in resource:
+            proof['submission'] = resource['vm_submission']
         proof.update(source_history(resource))
         config['vmProof'] = json.dumps(proof, sort_keys=True)
     if resource.get('vm_request'):
@@ -3133,6 +3137,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--vm-images", help="require diskless VM execution with pinned images from this directory")
     start_parser.add_argument("--vm-review-revision", help="frozen evidence-only review digest")
     start_parser.add_argument("--vm-review-report", default=None, help="private marked review report binding JSON")
+    start_parser.add_argument("--vm-submission-verification", action="store_true")
     start_parser.add_argument("--no-terminal", action="store_true", help="disable ACP terminal capability for evidence-only review")
     start_parser.add_argument("--task-file", dest="task_file_option")
     start_parser.set_defaults(handler=command_start)

@@ -7,6 +7,7 @@ import { RuntimeContentStore } from "../lib/runtime-content.ts";
 import { type RuntimeStagingInput, stageRuntimeAgentFs, stageVmDelta } from "../lib/runtime-staging.ts";
 import { RuntimePublicCapture } from "../lib/runtime-capture.ts";
 import { parseRuntimeCandidate, parseRuntimeObservation, parseRuntimeOutcome, type RuntimeCandidate, type RuntimeCheckpoint, type RuntimeContent, type RuntimeObservation, type RuntimeOutcome } from "../lib/runtime-results.ts";
+import { parseSubmissionProof } from "../lib/submission-proof.ts";
 import { isAbsolute, relative } from "node:path";
 
 /**
@@ -165,7 +166,8 @@ export function settleRuntimeWorker(config: RuntimeSettleConfig, onRejectedAudit
 	if (proof && typeof proof === 'object' && 'snapshotSha256' in proof) {
 		if (!('revision' in proof) || proof.revision !== config.baseRevision || !('checks' in proof)) throw new Error('invalid build proof revision');
 		buildProof = { revision: proof.revision, snapshotSha256: proof.snapshotSha256, checks: proof.checks,
-			...('inspectionV2' in proof && proof.inspectionV2 === true ? { inspectionV2: true } : {}) };
+			...('inspectionV2' in proof && proof.inspectionV2 === true ? { inspectionV2: true } : {}),
+			...('submission' in proof && proof.submission !== undefined ? { submission: parseSubmissionProof(proof.submission) } : {}) };
 	}
 	const observation = parseRuntimeObservation({
 		buildProof,

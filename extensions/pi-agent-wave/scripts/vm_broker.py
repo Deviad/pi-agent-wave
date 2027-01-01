@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import signal
 import sqlite3
 import stat
@@ -250,6 +251,23 @@ def audit_check(spec, result):
     return {'status': result['status'], 'output': result['output']}
 
 
+def audit_probe_result(spec, result):
+    """Return non-fatal feedback for discarded writable probe tree edits; keep protected/read-only failures closed."""
+    try:
+        return audit_check(spec, result)
+    except ValueError as error:
+        allowed = ('unowned change', 'unsupported cache change', 'missing owned edit', 'unverified cache',
+                   'unsupported candidate bytes', 'missing baseline entry or unexpected directories',
+                   'invalid rename assignment')
+        if spec.get('readOnly') or str(error) not in allowed:
+            raise
+        note = ('\n[wave] Probe modified files outside the owned deliverable or left bytecode caches; '
+                'guest changes were discarded and not staged. Write deliverable changes only in your final program.')
+        base_output = str(result.get('output', ''))
+        status = result.get('status') if type(result.get('status')) is int and result.get('status') != 0 else 1
+        return dict(status=status, output=(base_output + note)[-16000:])
+
+
 def append_slice(content, source, slices, seen):
     if not isinstance(content, dict) or set(content) != {'read', 'offset'}:
         raise ValueError('only snapshot reads can be batched')
@@ -443,11 +461,92 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
     return result.replace('with no network', 'with Internet access') if spec.get('network') else result
 
 
-def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, guard=None, workspace=None, linked=False, preflight=None):
+SUBMISSION_MAX_ROUNDS = 3
+SUBMISSION_REPAIR_RESERVE_S = 30
+_SUBMISSION_SECRET_RE = re.compile(
+    r'(sk-[A-Za-z0-9_-]{8,})|((?:api_key|apikey|access_token|password|secret|token)\s*[:=]\s*\S+)', re.IGNORECASE)
+
+
+def _submission_redact(text):
+    text = text if isinstance(text, str) else str(text)
+    cleaned = ''.join(ch for ch in text if ch in ('\n', '\t') or (ord(ch) >= 32 and ch != '\x7f'))
+    cleaned = _SUBMISSION_SECRET_RE.sub('[redacted]', cleaned)
+    cleaned = re.sub(r'sk-[A-Za-z0-9_-]+', '[redacted]', cleaned)
+    raw = cleaned.encode('utf-8')
+    if len(raw) > 4096:
+        cleaned = raw[:4096].decode('utf-8', errors='ignore')
+    return cleaned
+
+
+def deliverable_commands(spec, tree):
+    """Bounded deliverable verification checks (Python sources for kind='check') for owned .py files."""
+    owned = [str(p).rstrip('/') for p in spec.get('owned', []) if isinstance(p, str) and p.strip('/')]
+
+    def is_owned(path):
+        return any(path == root or path.startswith(root + '/') for root in owned)
+
+    py_files = sorted(p for p, v in tree.items()
+                      if isinstance(p, str) and v is not None and p.endswith('.py') and is_owned(p))[:16]
+    py_names = repr(py_files)
+    py_cmd = (f"import py_compile\nfor p in {py_names}:\n"
+              "    py_compile.compile(p, cfile='/scratch/wave-pyc-' + p.replace('/', '_'), doraise=True)\n"
+              "print('py_compile ok')\n") if py_files else "print('py_compile: no owned python files')\n"
+    while len(py_cmd.encode('utf-8')) > 2048 and py_files:
+        py_files.pop()
+        py_names = repr(py_files)
+        py_cmd = (f"import py_compile\nfor p in {py_names}:\n"
+                  "    py_compile.compile(p, cfile='/scratch/wave-pyc-' + p.replace('/', '_'), doraise=True)\n"
+                  "print('py_compile ok')\n")
+
+    def has_init(d):
+        key = (d + '/__init__.py') if d else '__init__.py'
+        src_val = spec.get('source', {}).get(key)
+        return key in tree and tree[key] is not None or src_val is not None
+
+    targets = []
+    for path in py_files:
+        if path.endswith('/__init__.py') or path == '__init__.py':
+            continue
+        parts = path[:-3].split('/')
+        dirs = parts[:-1]
+        in_pkg = bool(dirs) and all(has_init('/'.join(dirs[:k])) for k in range(1, len(dirs) + 1))
+        targets.append('.'.join(parts) if in_pkg else path)
+    result = [('py_compile', py_cmd)]
+    if targets:
+        unit_lines = [
+            "import subprocess, sys",
+            f"targets = {targets!r}",
+            "r = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v', *targets], capture_output=True, text=True, timeout=30, env={'HOME': '/scratch', 'PATH': '/usr/bin:/bin', 'PYTHONPATH': '.', 'PYTHONDONTWRITEBYTECODE': '1'})",
+            "sys.stdout.write(((r.stdout or '') + '\\n' + (r.stderr or ''))[-3500:])",
+            "sys.exit(r.returncode)",
+        ]
+        unit_cmd = "\n".join(unit_lines) + "\n"
+        while len(unit_cmd.encode('utf-8')) > 2048 and len(targets) > 1:
+            targets = targets[:max(1, len(targets) // 2)]
+            unit_lines[1] = f"targets = {targets!r}"
+            unit_cmd = "\n".join(unit_lines) + "\n"
+        result.append(('unittest', unit_cmd))
+    return result
+
+
+def _source_from_tree(tree):
+    src = {}
+    for p, v in tree.items():
+        if not isinstance(p, str) or v is None:
+            continue
+        raw = base64.b64decode(v)
+        try:
+            src[p] = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            src[p] = '\0' + base64.b64encode(raw).decode('ascii')
+    return src
+
+
+def proposal(spec, prompt, check=None, exchange=None, *, evidence_path=None, guard=None, workspace=None, linked=False, preflight=None, verify_submission=None):
     facts = ProposalFacts(evidence_path, spec.get('attempt'))
     try:
         return _proposal(spec, prompt, check, exchange, evidence_path, facts, guard=guard, workspace=workspace,
-                         linked=linked, preflight=preflight)
+                         linked=linked, preflight=preflight, verify_submission=verify_submission)
     finally:
         facts.finish('interrupted')
         facts.publish(final=True)
@@ -489,7 +588,7 @@ def _preview_repair(spec, source, slices, control):
         append_slice(dict(read=key, offset=offset), source, slices, seen)
 
 
-def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False, guard=None, workspace=None, linked=False, preflight=None):
+def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None, *, preview=False, guard=None, workspace=None, linked=False, preflight=None, verify_submission=None):
     if workspace is not None:
         if (not guard or not check or not spec.get('readableInputs') or spec['readOnly']
                 or spec.get('graphNode') != 'implement' or spec.get('workflow', {}).get('graph') != 'build'):
@@ -655,6 +754,7 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
 
     calls = 0
     hint = ''
+    submission_rounds = 0
     while True:
         request = json.dumps(payload, ensure_ascii='workflow' not in spec)
         try:
@@ -1024,6 +1124,28 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             publish('check_return', json.dumps(observation))
             mark('check_return')
             continue
+        if verify_submission is not None and not spec.get('readOnly'):
+            if (not isinstance(content, dict) or set(content) != {'answer', 'program'}
+                    or not all(isinstance(v, str) for v in content.values())
+                    or not content['answer'].strip() or not content['program']):
+                if time.monotonic() + SUBMISSION_REPAIR_RESERVE_S >= deadline:
+                    raise ValueError('submission.verification-exhausted') from None
+                hint += ' Invalid submission reply: answer and program must be non-empty strings.\n'
+                continue
+            if not validate('program', content['program']):
+                if time.monotonic() + SUBMISSION_REPAIR_RESERVE_S >= deadline:
+                    raise ValueError('submission.verification-exhausted') from None
+                continue
+            ok_sub, feedback_sub = verify_submission(content['program'])
+            if ok_sub:
+                break
+            submission_rounds += 1
+            if submission_rounds >= SUBMISSION_MAX_ROUNDS or time.monotonic() + SUBMISSION_REPAIR_RESERVE_S >= deadline:
+                raise ValueError('submission.verification-exhausted') from None
+            payload['submissionFeedback'] = feedback_sub
+            request = json.dumps(payload, ensure_ascii='workflow' not in spec)
+            hint += '\nSubmission verification failed. Fix the program and resubmit. Failure output (untrusted):\n' + feedback_sub[:4000] + '\n'
+            continue
         if set(content) != {'answer', 'program'} or not all(isinstance(v, str) for v in content.values()):
             raise ValueError('invalid proposal')
         if not content['answer'].strip() or bool(content['program']) == spec['readOnly']:
@@ -1165,13 +1287,71 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
     if 'adaptive' in spec:
         return adaptive_session(path, spec, prompt, run, preflight)
 
+    submission_mode = spec.get('submissionVerification') is True and not spec.get('readOnly') and not spec.get('operation')
+    verified_box = {}
+    candidate_box = {}
+
+    def verify_submission_program(program):
+        if preflight.permits.get('program') == hashlib.sha256(program.encode('utf-8')).digest():
+            preflight.consume('program', program, spec.get('attempt'))
+        round_base = candidate_box['source'] if candidate_box else spec['source']
+        exec_req = dict(spec, kind='execute', command=program, source=round_base)
+        status, output, tree = boot_request(dict(exec_req, diagnostics=True))
+        if type(status) is not int or not isinstance(output, str) or not isinstance(tree, dict):
+            raise ValueError('invalid guest execution frame')
+        record(path, exec_req, tree, status, output)
+        clean_out = _submission_redact(output)
+        if status != 0:
+            return False, f'Program exited with status {status}:\n{clean_out[-1500:]}'
+        candidate_source = _source_from_tree(tree)
+        candidate_box.clear()
+        candidate_box.update(tree=tree, source=candidate_source)
+        entries = []
+        failures = []
+        for kind, cmd in deliverable_commands(spec, tree):
+            c_req = dict(spec, kind='check', command=cmd, source=candidate_source)
+            cres = boot_request(c_req)
+            if not isinstance(cres, dict) or 'tree' not in cres or 'status' not in cres or 'output' not in cres:
+                raise ValueError('invalid guest execution frame')
+            record(path, c_req, cres['tree'], cres['status'], cres['output'])
+            try:
+                audited = audit_check(dict(spec, source=candidate_source), cres)
+                c_status = int(audited['status'])
+                c_out = _submission_redact(audited['output'])
+            except Exception as err:
+                c_status = 1
+                c_out = _submission_redact(str(err) or 'deliverable check failed')
+            cmd_h = hashlib.sha256(cmd.encode('utf-8')).hexdigest()
+            out_h = hashlib.sha256(c_out.encode('utf-8')).hexdigest()
+            entries.append({'kind': kind, 'command': cmd, 'commandSha256': cmd_h,
+                            'status': 0 if c_status == 0 else 1, 'output': c_out, 'outputSha256': out_h})
+            if c_status != 0:
+                failures.append(f'{kind} failed ({c_status}):\n{c_out[-1200:]}')
+        if failures:
+            return False, '\n'.join(failures)[:6000]
+        from vm_dispatch import submission_proof
+        sub = {'program': program, 'programSha256': hashlib.sha256(program.encode('utf-8')).hexdigest(),
+               'status': 0, 'output': clean_out,
+               'outputSha256': hashlib.sha256(clean_out.encode('utf-8')).hexdigest(), 'checks': entries}
+        sub = submission_proof(sub)
+        verified_box.clear()
+        verified_box.update(program=program, tree=tree, submission=sub, output=clean_out)
+        return True, ''
+
     def probe(program):
         preflight.consume('check', program, spec.get('attempt'))
-        result = run(dict(spec, kind='check', command=program))
-        observation = audit_check(spec, result)
+        check_req = dict(spec, kind='check', command=program)
+        if submission_mode and candidate_box:
+            check_req['source'] = candidate_box['source']
+        result = run(check_req)
+        observation = audit_probe_result(spec, result)
         checks.append(dict(observation, program=program))
         if spec.get('readableInputs'):
-            return dict(observation, streams=result['streams'])
+            streams = dict(result.get('streams') or {})
+            if observation.get('status') == 1 and result.get('status') == 0 and isinstance(streams.get('stdout'), str):
+                streams['stdout'] += ('\n[wave] Probe rejected: guest changes discarded '
+                                      '(unowned files or bytecode caches modified).')
+            return dict(observation, streams=streams)
         return observation
     operation = spec.get('operation')
     if 'workspaceTools' in spec:
@@ -1206,10 +1386,14 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
             reply = proposal(spec, prompt, probe, exchange, evidence_path=path, preflight=preflight)
     else:
         reply = None if operation else proposal(spec, prompt, None if spec.get('evidenceOnly') else probe,
-                                                evidence_path=path, guard=guard, preflight=preflight)
+                                                evidence_path=path, guard=guard, preflight=preflight,
+                                                verify_submission=verify_submission_program if submission_mode else None)
     request = dict(spec, kind='execute', command=operation or reply['program'])
-    if not operation and request['command']:
+    use_verified = bool(submission_mode and verified_box.get('program') == request['command'])
+    if not operation and request['command'] and not use_verified:
         preflight.consume('program', request['command'], spec.get('attempt'))
+    if use_verified:
+        request['submission'] = verified_box['submission']
     if checks:
         request['checks'] = checks
     with path.with_suffix('.execution').open('x') as out:
@@ -1218,6 +1402,9 @@ def session(path, spec, prompt, root, *, guard=None, workspace_link=None):
         os.fsync(out.fileno())
     outputs = {}
     def launch():
+        if use_verified:
+            record(path, request, verified_box['tree'], 0, verified_box['output'])
+            return verified_box['tree']
         tree = run(request)
         if operation:
             audited = derive_delta({}, spec['owned'], tree, lambda *_: False)

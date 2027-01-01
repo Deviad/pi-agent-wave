@@ -232,6 +232,10 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                 or not isinstance(review_report['binding'], list) or len(review_report['binding']) != 7:
             raise ValueError('invalid review report context')
         spec['reviewReport'] = review_report
+    if 'submissionVerification' in config:
+        if config['submissionVerification'] is not True or resource['read_only'] or config.get('node') != 'implement':
+            raise ValueError('invalid submission verification flag')
+        spec['submissionVerification'] = True
     if 'workflow' in config:
         workflow = config['workflow']
         if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation', 'implementationSpecVersion', 'specificationSource', 'specificationCorrection'} != {'version', 'graph', 'inputBudget'}
@@ -502,6 +506,11 @@ def collect(resource):
         if spec.get('evidenceOnly') or not isinstance(checks, list) or not 1 <= len(checks) <= (5 if spec.get('readableInputs') else 3):
             raise ValueError('invalid VM checks')
         expected_request['checks'] = checks
+    if 'submission' in request:
+        sub = submission_proof(request['submission'])
+        if sub['program'] != request['command']:
+            raise ValueError('VM attempt binding mismatch')
+        expected_request['submission'] = sub
     if (request != expected_request or spec['policy'] != POLICY or spec.get('generation') != resource.get('vm_generation')
             or spec['attempt'] != resource['acpx_attempt_key'] or spec['revision'] != resource['base_revision']
             or spec['readOnly'] != resource['read_only']):
@@ -528,6 +537,8 @@ def collect(resource):
             except subprocess.TimeoutExpired as error:
                 raise TimeoutError('VM verification timed out') from error
     result = recover(path.with_suffix('.db'), request, None, verify)
+    if 'submission' in request:
+        resource['vm_submission'] = submission_proof(request['submission'])
     resource['vm_checks'] = [check_proof(check) for check in request.get('checks', [])]
     return collected_delta(resource, spec, result)
 
@@ -560,3 +571,52 @@ def collected_delta(resource, spec, result):
     if delta is not None and 'renames' in spec:
         delta['renames'] = spec['renames']
     return result['excluded'], delta
+
+
+
+def _proof_text(value, max_bytes, label, allow_empty=True):
+    if not isinstance(value, str) or (not allow_empty and not value) or '\0' in value:
+        raise ValueError('invalid submission proof')
+    if len(value.encode('utf-8')) > max_bytes:
+        raise ValueError('invalid submission proof')
+    return value
+
+
+def _proof_hash(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
+        raise ValueError('invalid submission proof')
+    return value
+
+
+def submission_proof(value):
+    """Validate broker submission proof without executing anything."""
+    import hashlib as _hl
+    if not isinstance(value, dict) or set(value) != {'program', 'programSha256', 'status', 'output', 'outputSha256', 'checks'}:
+        raise ValueError('invalid submission proof')
+    program = _proof_text(value['program'], 32768, 'program', False)
+    ph = _proof_hash(value['programSha256'])
+    if _hl.sha256(program.encode('utf-8')).hexdigest() != ph or value['status'] != 0 or type(value['status']) is not int:
+        raise ValueError('invalid submission proof')
+    output = _proof_text(value['output'], 4096, 'output')
+    oh = _proof_hash(value['outputSha256'])
+    if _hl.sha256(output.encode('utf-8')).hexdigest() != oh:
+        raise ValueError('invalid submission proof')
+    checks_in = value['checks']
+    if not isinstance(checks_in, list) or not 1 <= len(checks_in) <= 4:
+        raise ValueError('invalid submission proof')
+    checks = []
+    for item in checks_in:
+        if (not isinstance(item, dict) or set(item) != {'kind', 'command', 'commandSha256', 'status', 'output', 'outputSha256'}
+                or item.get('kind') not in ('py_compile', 'unittest') or type(item.get('status')) is not int or item['status'] != 0):
+            raise ValueError('invalid submission proof')
+        cmd = _proof_text(item['command'], 2048, 'command', False)
+        ch = _proof_hash(item['commandSha256'])
+        co = _proof_text(item['output'], 4096, 'check output')
+        coh = _proof_hash(item['outputSha256'])
+        if _hl.sha256(cmd.encode('utf-8')).hexdigest() != ch or _hl.sha256(co.encode('utf-8')).hexdigest() != coh:
+            raise ValueError('invalid submission proof')
+        checks.append({'kind': item['kind'], 'command': cmd, 'commandSha256': ch, 'status': 0, 'output': co, 'outputSha256': coh})
+    result = {'program': program, 'programSha256': ph, 'status': 0, 'output': output, 'outputSha256': oh, 'checks': checks}
+    if len(json.dumps(result).encode('utf-8')) > 65536:
+        raise ValueError('invalid submission proof')
+    return result

@@ -40,6 +40,8 @@ _SETTLEMENT_CODES = {
     'unowned change': 'inventory.unowned-change',
     'missing owned edit': 'inventory.missing-owned-edit',
     'unverified cache': 'inventory.unverified-cache',
+    'submission.verification-exhausted': 'submission.verification-exhausted',
+    'invalid submission proof': 'submission.invalid-proof',
 }
 
 
@@ -131,6 +133,8 @@ _BROKER_CODES = {
     'source syntax rejected': 'preflight.syntax',
     'source validator unavailable': 'preflight.unavailable',
     'source correction unavailable': 'preflight.correction-unavailable',
+    'submission.verification-exhausted': 'submission.verification-exhausted',
+    'invalid submission proof': 'submission.invalid-proof',
 }
 
 

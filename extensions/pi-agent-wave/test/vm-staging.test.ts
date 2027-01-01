@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { parseRuntimeSettleConfig, settleRuntimeWorker } from "../scripts/runtime-settle.ts";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +22,30 @@ test('read-only VM settlement retains snapshot-bound check hashes, not exclusion
 			evidencePath: join(root, 'evidence'), dbPath: join(root, 'graph.db') });
 		assert.throws(() => settleRuntimeWorker({ ...config, baseRevision: 'e'.repeat(40) }), /invalid build proof revision/);
 		assert.deepEqual(settleRuntimeWorker(config).observation.buildProof, proof);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("VM coding settlement carries verified buildProof.submission into observation and refuses malformed submission proofs", () => {
+	const root = mkdtempSync(join(tmpdir(), "wave-vm-sub-proof-"));
+	try {
+		const workerResultPath = join(root, "result");
+		writeFileSync(workerResultPath, JSON.stringify({ schemaVersion: 2, resultContract: "runtime-v1", attemptKey: "worker", outputDir: root,
+			output: { outcome: { kind: "exited", exitCode: 0 }, capture: { sessionId: "session", captureStatus: "complete" } } }));
+		writeFileSync(join(root, "public-answer.txt"), "Wrote pkg/out.txt.");
+		const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+		const program = 'open("pkg/out.txt", "w").write("ok")';
+		const cmd = "python3 -m py_compile pkg/out.txt";
+		const submission = { program, programSha256: sha(program), status: 0, output: "ok", outputSha256: sha("ok"),
+			checks: [{ kind: "py_compile", command: cmd, commandSha256: sha(cmd), status: 0, output: "ok", outputSha256: sha("ok") }] };
+		const vmDelta = { attemptKey: "worker", baseRevision: "a".repeat(40), ownedPaths: ["pkg"], edits: { "pkg/out.txt": "ok" } };
+		const baseProof = { revision: "a".repeat(40), snapshotSha256: "b".repeat(64), checks: [] };
+		const config = parseRuntimeSettleConfig({ schemaVersion: 1, attemptKey: "worker", workerResultPath, kind: "coding", baseDir: root,
+			baseRevision: "a".repeat(40), ownedPaths: ["pkg"], readOnly: false, snapshotPath: null, vmDelta, vmProof: JSON.stringify({ ...baseProof, submission }),
+			evidencePath: join(root, "evidence"), dbPath: join(root, "graph.db") });
+		const settled = settleRuntimeWorker(config);
+		assert.deepEqual(settled.observation.buildProof?.submission, submission);
+		const badConfig = { ...config, vmProof: JSON.stringify({ ...baseProof, submission: { ...submission, programSha256: "0".repeat(64) } }), evidencePath: join(root, "evidence-bad") };
+		assert.throws(() => settleRuntimeWorker(badConfig), /submission program sha256 mismatch/);
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 

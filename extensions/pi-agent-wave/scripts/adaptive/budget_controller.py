@@ -69,6 +69,8 @@ class BudgetController:
             if not (by_time or by_tokens):
                 break
             self._crossed += 1
+        # Crossings are all reported once in `events`; `pending()` holds only the latest
+        # undelivered instruction because a newer crossing supersedes a weaker prompt suffix.
         events = _EVENTS[previous:self._crossed]
         if events:
             self._pending = events[-1]

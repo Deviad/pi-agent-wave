@@ -99,6 +99,34 @@ class BudgetControllerUnitTest(unittest.TestCase):
         self.assertEqual(budget.observe(610_000_000), {'events': (), 'stop': None})
         self.assertEqual(budget.pending(), 'checkpoint_requested')
 
+    def test_newer_crossing_supersedes_unacknowledged_instruction_without_losing_events(self):
+        clock = Clock(0)
+        budget = BudgetController(budget_policy(), clock, lambda: None)
+        budget.begin('s1', {'deadline_ns': 100_000_000_000})
+        # Cross warning and checkpoint_requested before any delivery: both crossings are
+        # reported in `events`, while only the latest instruction is queued for the prompt.
+        jumped = budget.observe(600_000_000)
+        self.assertEqual(jumped, {'events': ('warning', 'checkpoint_requested'), 'stop': None})
+        self.assertEqual(budget.pending(), 'checkpoint_requested')
+        with self.assertRaisesRegex(ValueError, 'adaptive_delivery_mismatch'):
+            budget.delivered('warning')
+        self.assertFalse(hasattr(budget, 'last_delivery'))
+        # Advance to handoff_requested before checkpoint_requested was delivered: it too is
+        # superseded and reported once, and delivering checkpoint_requested now mismatches.
+        second = budget.observe(800_000_000)
+        self.assertEqual(second, {'events': ('handoff_requested',), 'stop': None})
+        self.assertEqual(budget.pending(), 'handoff_requested')
+        with self.assertRaisesRegex(ValueError, 'adaptive_delivery_mismatch'):
+            budget.delivered('checkpoint_requested')
+        self.assertEqual(budget.delivered('handoff_requested'), 'instruction_delivered')
+        self.assertEqual(budget.last_delivery, 'handoff_requested')
+        self.assertIsNone(budget.pending())
+        # Reaching budget_exhausted stops the step and clears any queued prompt instruction.
+        stopped = budget.observe(1_000_000_000)
+        self.assertEqual(stopped, {'events': ('budget_exhausted',), 'stop': 'step_time'})
+        self.assertIsNone(budget.pending())
+        self.assertEqual(budget.last_delivery, 'handoff_requested')
+
     def test_next_deadline_uses_ceil_and_holds_at_stop(self):
         clock = Clock(0)
         budget = BudgetController(budget_policy(), clock, lambda: None)

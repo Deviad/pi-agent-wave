@@ -397,7 +397,7 @@ function workflowFact({ slice_id, annotations, checkpoint, owned_paths_json, com
 	return { ...fact, source: { ...source, ...outputs } };
 }
 
-function slicesFromPayload(payload: Record<string, unknown> | undefined): SliceSpec[] {
+export function slicesFromPayload(payload: Record<string, unknown> | undefined): SliceSpec[] {
 	const candidate = payload?.slices;
 	if (!Array.isArray(candidate) || candidate.length === 0) {
 		throw new Error("thinker result must include at least one slice");
@@ -1557,6 +1557,41 @@ export class GraphStore {
 		return reviewContext(policy, runId, operationId, attemptKey, revision);
 	}
 
+	/** Accepted planner slices normalized to task and ownedPaths, never planner or global criteria fields. */
+	reviewSliceAssignments(runId: string): SliceSpec[] {
+		const row = this.db.query<{ payload_json: string }, [string]>(`SELECT d.payload_json FROM runtime_decisions d
+			JOIN operations o ON o.id = (SELECT operation_id FROM runtime_attempts WHERE attempt_key = d.attempt_key)
+			WHERE o.run_id = ? AND d.decision = 'accepted' AND o.node IN ('thinker_plan', 'thinker_split') AND d.payload_json IS NOT NULL
+			ORDER BY d.rowid DESC LIMIT 1`).get(runId);
+		const fromPayload = row ? (() => {
+			try {
+				return slicesFromPayload(JSON.parse(row.payload_json) as Record<string, unknown>);
+			} catch {
+				return [] as SliceSpec[];
+			}
+		})() : [];
+		if (fromPayload.length) return fromPayload;
+		const impl = this.db.query<{ task: string; owned_paths_json: string }, [string]>(
+			"SELECT task, owned_paths_json FROM operations WHERE run_id = ? AND node = 'implement' ORDER BY rowid",
+		).all(runId);
+		return impl.map((item, index) => ({
+			id: `persisted-implement-${index + 1}`,
+			name: `persisted-implement-${index + 1}`,
+			task: item.task,
+			ownedPaths: JSON.parse(item.owned_paths_json) as string[],
+		}));
+	}
+
+	submissionVerificationEnabled(runId: string): boolean {
+		const row = this.db.query<{ definition_json: string }, [string]>('SELECT definition_json FROM graphs WHERE run_id = ?').get(runId);
+		if (!row || typeof row.definition_json !== 'string') return false;
+		try {
+			return (JSON.parse(row.definition_json) as { submissionVerification?: unknown }).submissionVerification === true;
+		} catch {
+			return false;
+		}
+	}
+
 	private checkedReview(attempt: RuntimeAttempt) {
 		const context = this.reviewerContext(attempt.runId, attempt.operationId, attempt.attemptKey);
 		if (!context) return undefined;
@@ -1735,7 +1770,7 @@ export class GraphStore {
 			} else if (this.prepareSpecifications) {
 				marker = {ordinarySpecVersion:1};
 			}
-			const frozen = { ...definition, ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			const frozen = { ...definition, ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
