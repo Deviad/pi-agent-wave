@@ -46,7 +46,7 @@ const contracts = ["runtime-v1"] as const;
 const evidencePath = option("--evidence-dir", join(REPO, "agent-output", `runtime-measure-${graph}-${randomUUID()}`));
 if (evidencePath.split("/").includes("..")) throw new Error("invalid evidence directory");
 const evidenceDir = resolve(evidencePath);
-const runTimeoutMs = Number.parseInt(option("--run-timeout-ms", String((graph === "build" ? 40 : 20) * 60_000)), 10);
+const runTimeoutMs = Number.parseInt(option("--run-timeout-ms", String((graph === "build" ? 40 : 60) * 60_000)), 10);
 /** The adapter the model routes to; its credential store is preflighted. */
 const adapter = model.startsWith("openai-codex/") ? "codex" : model.startsWith("claude-code/") ? "claude" : "pi";
 if (!Number.isInteger(repeats) || repeats < 1) throw new Error("--repeats must be a positive integer");

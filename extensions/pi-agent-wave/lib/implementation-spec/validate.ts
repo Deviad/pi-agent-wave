@@ -9,10 +9,14 @@ export function issue(code: string, unitId: string, field: string) {
 }
 
 export function validateRecipes(ledger: Ledger, recipes: readonly Recipe[]): Issue[] {
-	const issues: Issue[] = [];
 	if (recipes.length !== ledger.authority.units.length) return [issue('SPEC_REFERENCE_INVALID', 'plan', 'units')];
-	for (const [index, unit] of ledger.authority.units.entries()) {
-		const recipe = recipes[index]!;
+	return recipes.flatMap((recipe, index) => validateUnitRecipe(ledger, index, recipe));
+}
+
+export function validateUnitRecipe(ledger: Ledger, index: number, recipe: Recipe): Issue[] {
+	const issues: Issue[] = [];
+	const unit = ledger.authority.units[index];
+	if (!unit) return [issue('SPEC_REFERENCE_INVALID', 'plan', 'units')];
 		const facts = ledger.obligations.filter(o => o.unitId === unit.id);
 		function compare(field: string, actual: unknown, expected: unknown, code = 'SPEC_REFERENCE_INVALID') {
 			if (canonical(actual) !== canonical(expected)) issues.push(issue(code, unit.id, field));
@@ -25,7 +29,10 @@ export function validateRecipes(ledger: Ledger, recipes: readonly Recipe[]): Iss
 		compare('exclusions', recipe.exclusions, facts.flatMap(o => o.exclusions));
 		compare('kind', recipe.kind, facts[0]!.kind, 'SPEC_PHASE_MISMATCH');
 		compare('obligations', recipe.obligations, facts.map(o => o.id));
-		compare('unitId', recipe.unitId, unit.id);
-	}
+	compare('unitId', recipe.unitId, unit.id);
 	return issues;
+}
+
+export function isSpecCodeCorrectable(code: string): boolean {
+	return correctable.includes(code);
 }

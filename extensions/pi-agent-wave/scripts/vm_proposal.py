@@ -21,6 +21,9 @@ class Rejection(ValueError):
         self.unit_id = unit_id if isinstance(unit_id, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}', unit_id) else None
         self.shape = self.count = self.kinds = None
         self.name = None
+        self.issues = None
+        self.omitted = 0
+        self.draft = None
         self.context = None
         if blocks is not None:
             self.count = len(blocks) if len(blocks) <= 255 else '256+'
@@ -34,6 +37,101 @@ class Rejection(ValueError):
 
 class CatalogFailure(Rejection):
     """No provider invocation occurred for this turn."""
+
+
+SPEC_ISSUE_KIND_BOUNDS = {
+    'recipe_bytes': (8192, 'canonical_bytes'),
+    'string_bytes': (1024, 'utf8_bytes'),
+    'list_count': (32, 'count'),
+}
+SPEC_ISSUE_CODES = frozenset((
+    'SPEC_CAPACITY', 'SPEC_FIELD_MISSING', 'SPEC_PHASE_MISMATCH', 'SPEC_CASE_MISSING', 'SPEC_REFERENCE_INVALID',
+    'SPEC_AUTHORITY_CONFLICT', 'SPEC_SOURCE_AMBIGUOUS', 'SPEC_BINDING_STALE', 'SPEC_UNSUPPORTED_MODE',
+    'SPEC_CORRECTION_EXHAUSTED', 'SPEC_CORRECTION_UNCERTAIN',
+))
+SPEC_ISSUE_SEGMENTS = frozenset((
+    'recipe', 'units', 'design', 'recipes', 'slices', 'spans', 'budget', 'fields', 'artifacts', 'collaborators',
+    'decisions', 'steps', 'cases', 'exclusions', 'obligations', 'done', 'proofRefs', 'kind', 'unitId', 'paths',
+    'after', 'checks', 'goal', 'symbol', 'path', 'action', 'ref', 'relation', 'choice', 'basis', 'strength',
+    'op', 'target', 'detail', 'id', 'input', 'expect', 'predicate', 'contextWindow', 'maxTokens', 'remainingMs',
+    'calls', 'requestBytes', 'unresolved',
+))
+SPEC_UNIT_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$')
+SPEC_PATH_RE = re.compile(r'^(recipe|units|design|recipes|slices|spans|budget)(\.[a-zA-Z][a-zA-Z0-9]{0,31}|\[[0-9]{1,2}\]){0,8}$')
+
+
+def _safe_path(field):
+    if not isinstance(field, str) or not (1 <= len(field) <= 240) or not SPEC_PATH_RE.fullmatch(field):
+        return False
+    for token in re.findall(r'\.([a-zA-Z][a-zA-Z0-9]{0,31})|\[([0-9]{1,2})\]', field):
+        if token[0]:
+            if token[0] not in SPEC_ISSUE_SEGMENTS:
+                return False
+        elif int(token[1]) > 31:
+            return False
+    return True
+
+
+def _safe_int(value, minimum=0, maximum=9007199254740991):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def validate_spec_issue(item):
+    """Strict cross-language mirror of limits.ts validateSpecIssue. Never echoes input."""
+    keys = ('version', 'code', 'kind', 'unitId', 'field', 'limit', 'actual', 'measure', 'correctable')
+    if not isinstance(item, dict) or set(item) != set(keys):
+        return None
+    if item['version'] != 1 or type(item['version']) is not int or not isinstance(item['code'], str) or item['code'] not in SPEC_ISSUE_CODES:
+        return None
+    kind = item['kind']
+    if kind not in ('recipe_bytes', 'string_bytes', 'list_count', 'execution_budget'):
+        return None
+    unit_id = item['unitId']
+    if not isinstance(unit_id, str) or (unit_id != 'plan' and not SPEC_UNIT_RE.fullmatch(unit_id)):
+        return None
+    if not _safe_path(item['field']) or not _safe_int(item['limit']) or not _safe_int(item['actual']):
+        return None
+    if type(item['correctable']) is not bool or not isinstance(item['measure'], str):
+        return None
+    if kind == 'execution_budget':
+        if item['code'] != 'SPEC_CAPACITY' or item['measure'] != 'budget_units' or item['correctable'] is not False or item['actual'] <= item['limit']:
+            return None
+    else:
+        bound_limit, bound_measure = SPEC_ISSUE_KIND_BOUNDS[kind]
+        expected_ok = item['code'] == 'SPEC_CAPACITY' and item['actual'] > bound_limit
+        if (item['code'] != 'SPEC_CAPACITY' or item['limit'] != bound_limit or item['measure'] != bound_measure or
+                item['actual'] <= bound_limit or (item['correctable'] and not expected_ok)):
+            return None
+    return {k: item[k] for k in keys}
+
+
+def parse_spec_issues(raw_issues, raw_omitted):
+    if not isinstance(raw_issues, list) or not raw_issues or len(raw_issues) > 8 or not _safe_int(raw_omitted, 0, 1000000):
+        return None
+    cleaned = []
+    for item in raw_issues:
+        valid = validate_spec_issue(item)
+        if valid is None:
+            return None
+        cleaned.append(valid)
+    return cleaned, raw_omitted
+
+
+def parse_spec_draft(draft):
+    if not isinstance(draft, dict) or draft.get('version') != 1 or type(draft.get('version')) is not int:
+        return None
+    if draft.get('mode') not in ('adaptive', 'ordinary', 'v1'):
+        return None
+    unaffected = draft.get('unaffectedCanonical')
+    affected = draft.get('affectedUnitIds')
+    if not isinstance(unaffected, dict) or not all(isinstance(k, str) and len(k) <= 256 and isinstance(v, str) for k, v in unaffected.items()):
+        return None
+    if (not isinstance(affected, list) or not affected or len(affected) > 128
+            or not all(isinstance(x, str) and 1 <= len(x) <= 128 for x in affected) or len(set(affected)) != len(affected)):
+        return None
+    if len(json.dumps(draft, ensure_ascii=True).encode('utf-8')) > 4 * 1024 * 1024:
+        return None
+    return draft
 
 
 def schema(spec, deadline, **request):
@@ -69,6 +167,22 @@ def schema(spec, deadline, **request):
         if tag == 'schema-policy' and set(value) in ({'rejected', 'specCode'}, {'rejected', 'specCode', 'unitId'}) \
                 and isinstance(value.get('specCode'), str) and re.fullmatch(r'SPEC_[A-Z_]+', value['specCode']):
             raise Rejection('schema-policy', spec_code=value['specCode'], unit_id=value.get('unitId'))
+        if tag == 'schema-policy' and isinstance(value.get('specCode'), str) and re.fullmatch(r'SPEC_[A-Z_]+', value.get('specCode', '')) and 'issues' in value:
+            expected_keys = {'rejected', 'specCode', 'issues', 'omitted'} | ({'unitId'} if 'unitId' in value else set()) | ({'draft'} if 'draft' in value else set())
+            spec_code = value['specCode']
+            if (set(value) != expected_keys or ('draft' in value and spec_code != 'SPEC_CAPACITY') or
+                    ('unitId' in value and (not isinstance(value['unitId'], str) or not SPEC_UNIT_RE.fullmatch(value['unitId'])))):
+                raise Rejection('schema-policy', spec_code=spec_code, unit_id=value.get('unitId'))
+            parsed = parse_spec_issues(value.get('issues'), value.get('omitted'))
+            draft = parse_spec_draft(value.get('draft')) if 'draft' in value else None
+            if parsed is None or ('draft' in value and draft is None):
+                raise Rejection('schema-policy', spec_code=spec_code, unit_id=value.get('unitId'))
+            issues, omitted = parsed
+            error = Rejection('schema-policy', spec_code=spec_code, unit_id=value.get('unitId'))
+            error.issues = issues
+            error.omitted = omitted
+            error.draft = draft
+            raise error
         if tag == 'review-report':
             if set(value) in ({'rejected'}, {'rejected', 'field'}) and (value.get('field') is None or (isinstance(value.get('field'), str) and value['field'] in REVIEW_REPORT_FIELDS)):
                 raise Rejection('schema-policy', detail='review-report', field=value.get('field'))

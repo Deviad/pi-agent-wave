@@ -22,6 +22,15 @@ test("live result probe defaults to a dry plan without creating evidence or acce
 });
 
 const measure = new URL("./support/runtime-measure.ts", import.meta.url).pathname;
+test("runtime-measure defaults research runTimeoutMs to 60 minutes and honours --run-timeout-ms", () => {
+	const dryRun = (...extra: string[]) => {
+		const run = spawnSync(process.execPath, ["--experimental-strip-types", measure, "--dry-run", "--graph", "research", ...extra], { encoding: "utf8" });
+		assert.equal(run.status, 0, run.stderr);
+		return JSON.parse(run.stdout.slice(run.stdout.indexOf("{"), run.stdout.lastIndexOf("}") + 1)).runTimeoutMs;
+	};
+	assert.equal(dryRun(), 3_600_000);
+	assert.equal(dryRun("--run-timeout-ms", "1200000"), 1_200_000);
+});
 test("the live drivers keep run state off an inherited TMPDIR and refuse a root that has already vanished", () => {
 	// The 2026-09-16 live run put its database under a per-call TMPDIR that was reclaimed mid-run, discarding a
 	// worker that had succeeded. A driver must never place run state there, and must refuse rather than spend a turn.

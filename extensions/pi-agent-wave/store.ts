@@ -95,6 +95,7 @@ import { correctPlan } from './lib/implementation-spec/correction.ts';
 import { compileInitialV1, initialV1Envelope } from './lib/implementation-spec/dispatch.ts';
 import { compileSlices, readOrdinary } from './lib/implementation-spec/ordinary.ts';
 import { catalogObligations } from './lib/implementation-spec/catalog-obligations.ts';
+import { freezeSpecRecoveryPolicy, validateSpecRecoveryPolicy, type SpecRecoveryPolicy } from './lib/implementation-spec/limits.ts';
 
 export interface StoreOptions {
 	/** Private offline rehearsal only; never read from tool parameters. */
@@ -269,6 +270,15 @@ interface SliceRow {
 
 function graphHash(definition: object): string {
 	return createHash("sha256").update(JSON.stringify(definition)).digest("hex");
+}
+
+function plannerModelLimits(policy: ResolvedPolicy, windows: Record<string, { contextWindow: number; maxTokens: number }>) {
+	const keys = Object.keys(windows).sort();
+	const preferred = policy.routes.find(r => r.role === 'thinker')?.chain[0] ?? policy.routes.find(r => r.role === 'implementer')?.chain[0] ?? keys[0];
+	const key = preferred && windows[preferred] ? preferred : keys[0];
+	const win = key ? windows[key] : undefined;
+	return win && Number.isSafeInteger(win.contextWindow) && win.contextWindow > 0 && Number.isSafeInteger(win.maxTokens) && win.maxTokens > 0
+		? { contextWindow: win.contextWindow, maxTokens: win.maxTokens } : null;
 }
 
 /** Canonical, key-sorted serialization so equal policies always hash identically. */
@@ -1709,9 +1719,10 @@ export class GraphStore {
 
 	previewBuild(story: string, task: string, policy: ResolvedPolicy, options: RunInitializationOptions) {
 		const {root,dispatchRoot} = this.validateRunInitialization(story, 'build', task, policy, undefined, options);
+		const windows = options.reviewPaths ? {} : freezeWindows(policy.routes.flatMap(route => route.chain));
 		const {decision, adaptiveBuild} = initializeAutomatic({dbPath:this.dbPath, root:root ? null : dispatchRoot, graph:'build', options,
 			story, task, inputs:parseRunInputs(options.inputs ?? []), policyDigest:policyDigest(policy),
-			windows:options.reviewPaths ? {} : freezeWindows(policy.routes.flatMap(route => route.chain)),
+			windows,
 			chain:policy.routes.find(route => route.role === 'implementer')?.chain ?? []}, false);
 		const {mode,sealed} = decision;
 		const display = automaticView({mode:mode.effectiveMode, reason:mode.reason, storyId:sealed?.authority.units[0]?.storyId,
@@ -1721,7 +1732,19 @@ export class GraphStore {
 		const implementationSpec = (sealed?.implementationSpecVersion === 1 || obligations) ? 'automatic' : adaptiveBuild ?
 			(adaptiveBuild.version === 1 && options.implementationSpec !== false && (options.v1Manifests || this.v1Manifests) && options.workspaceModel !== 'branch' ? 'v1' : undefined) :
 			(options.implementationSpec !== false && !options.reviewPaths && !adaptiveBuild ? 'ordinary' : undefined);
-		return {status:'ready',reviewPolicy:reviewIdentity,display,mode,implementationSpec,preparationId:sealed?.id,
+		// Match initRun's exact marker predicates so preview and init freeze the same specRecoveryPolicy
+		// even for non-git roots, reviewPaths, non-projection workspace models or missing resources (US-001).
+		const manifests = options.v1Manifests ?? this.v1Manifests;
+		const validManifests = Boolean(manifests && typeof manifests === 'object' && !Array.isArray(manifests) && Object.keys(manifests).length);
+		const repositoryTree = Boolean(!options.reviewPaths && !root && dispatchRoot && existsSync(join(dispatchRoot, '.git')));
+		const buildResources = Boolean(!options.reviewPaths && eligible('build', Boolean(options.reviewPaths)));
+		const projectionModel = (options.workspaceModel ?? 'projection') === 'projection';
+		const previewMarker = (!adaptiveBuild && !decision.sealed && options.implementationSpec !== false && repositoryTree && buildResources) ||
+			(Boolean(adaptiveBuild && adaptiveBuild.version === 1 && !decision.sealed && options.implementationSpec !== false && repositoryTree && projectionModel && buildResources && validManifests)) ||
+			(Boolean(sealed?.implementationSpecVersion === 1 && projectionModel));
+		const specRecoveryPolicy = previewMarker && options.implementationSpec !== false && process.env.PI_WAVE_SPEC_RECOVERY !== '0'
+			? freezeSpecRecoveryPolicy(plannerModelLimits(policy, windows)) : undefined;
+		return {status:'ready',reviewPolicy:reviewIdentity,display,mode,implementationSpec,specRecoveryPolicy,preparationId:sealed?.id,
 			obligations:sealed?.criteria.map(({id,storyId,start,end,kind}) => ({id,storyId,start,end,kind}))};
 	}
 
@@ -1848,7 +1871,9 @@ export class GraphStore {
 			}
 			const frozenReadPolicy = options.readPolicy === false || review ? null : normalizeReadPolicyOption(options);
 			const frozenDiagnostics = normalizeDiagnosticsOption(options, Boolean(review || options.reviewPaths));
-			const frozen = { ...definition, ...(frozenReadPolicy ? { readPolicy: frozenReadPolicy } : {}), ...(frozenDiagnostics ? { diagnostics: frozenDiagnostics } : {}), ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
+			const specRecovery = (marker.ordinarySpecVersion === 1 || marker.v1SpecVersion === 1 || decision.sealed?.implementationSpecVersion === 1) && options.implementationSpec !== false && process.env.PI_WAVE_SPEC_RECOVERY !== '0'
+			? freezeSpecRecoveryPolicy(plannerModelLimits(policy, resources?.windows ?? {})) : undefined;
+		const frozen = { ...definition, ...(frozenReadPolicy ? { readPolicy: frozenReadPolicy } : {}), ...(frozenDiagnostics ? { diagnostics: frozenDiagnostics } : {}), ...(graph === 'build' && !review && workspace.buildTree && !decision.sealed && !adaptiveBuild ? { submissionVerification: true } : {}), ...(graph === 'build' ? { reviewPolicy: packagedReview } : {}), ...marker, ...(specRecovery ? { specRecoveryPolicy: specRecovery } : {}), ...(generation ? { generation } : {}), ...workspace, ...workflow, ...(adaptiveBuild ? { adaptiveBuild } : {}) };
 			this.db.query('INSERT INTO automatic_runs(run_id,decision_json) VALUES (?,?)').run(runId,canonical(decision));
 			this.db.query("INSERT INTO graphs(run_id,name,definition_json,sha256) VALUES (?,?,?,?)").run(
 				runId,
@@ -1900,6 +1925,14 @@ export class GraphStore {
 		if (!row || createHash('sha256').update(row.definition_json).digest('hex') !== row.sha256) throw new Error('SPEC_BINDING_STALE');
 		const graph: {ordinarySpecVersion?:number;v1SpecVersion?:number;v1Manifests?:Record<string,unknown>;buildTree?:BuildTree;autonomousWorkflow?:unknown;adaptiveBuild?:AdaptiveBuild;review?:Review} = JSON.parse(row.definition_json);
 		return graph;
+	}
+
+	specRecoveryPolicy(runId: string): SpecRecoveryPolicy | undefined {
+		const graph = this.specificationGraph(runId) as { specRecoveryPolicy?: unknown };
+		if (!Object.hasOwn(graph, 'specRecoveryPolicy')) return undefined;
+		const policy = validateSpecRecoveryPolicy(graph.specRecoveryPolicy);
+		if (!policy) throw new Error('SPEC_BINDING_STALE');
+		return policy;
 	}
 
 	v1Specifications(runId: string) {

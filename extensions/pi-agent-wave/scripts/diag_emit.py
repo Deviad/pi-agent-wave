@@ -245,6 +245,39 @@ class BrokerDiag:
         except Exception:
             pass
 
+    def spec_recovery(self, *, stage, reason, disposition, limit=None, actual=None, remaining=None, outcome=None, partitions=0):
+        """FR-6 observational record for specification capacity recovery. Never blocks control flow or logs raw text."""
+        try:
+            allowed = ('not-eligible', 'no-budget', 'claimed', 'corrected', 'exhausted', 'uncertain')
+            disp = disposition if disposition in allowed else 'uncertain'
+            reason_clean = re.sub(r'[^a-zA-Z0-9_.:-]', '', str(reason or ''))[:48] or 'unknown'
+            stage_clean = re.sub(r'[^a-zA-Z0-9_.:-]', '', str(stage or ''))[:32] or 'recovery'
+            outcome_clean = (re.sub(r'[^a-zA-Z0-9_.:-]', '', str(outcome or ''))[:32] or None) if outcome is not None else None
+
+            def _num(v):
+                return v if type(v) is int and 0 <= v <= 9007199254740991 else None
+
+            rem = remaining if isinstance(remaining, dict) else {}
+            rem_clean = {
+                'remainingMs': _num(rem.get('remainingMs')),
+                'remainingCalls': _num(rem.get('remainingCalls')),
+                'requestBytesRemaining': (_num(rem.get('requestBytesRemaining')) if type(rem.get('requestBytesRemaining')) is int else 'unknown'),
+                'tokens': 'unknown',
+            }
+            part = _num(partitions) or 0
+            data = {
+                'category': 'spec_recovery', 'specRecoveryVersion': 1, 'phase': stage_clean, 'reason': reason_clean,
+                'disposition': disp, 'limit': _num(limit), 'actual': _num(actual), 'remaining': rem_clean,
+                'outcome': outcome_clean, 'partitions': min(part, 128), 'model': self.cfg.get('model'),
+            }
+            summary = f'Spec recovery [{stage_clean}]: {disp} ({reason_clean})' + (f'; {part} partition children' if part else '')
+            op_id = self.cfg.get('operationId')
+            links = {'operationId': op_id} if isinstance(op_id, str) and op_id else {}
+            self.writer.emit('spec_recovery', stage='spec-recovery', actor='broker',
+                             severity='info' if disp in ('claimed', 'corrected') else 'warn', summary=summary, data=data, links=links)
+        except Exception:
+            pass
+
     def verification(self, field, text, ok, feedback, will_correct=True, budget_before=None, budget_after=None, stop_class=None):
         # Records guest submission-verification outcome without altering verdicts or control flow.
         try:

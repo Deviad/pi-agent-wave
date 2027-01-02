@@ -53,6 +53,7 @@ Implement in order. Start each story with its failing fixture. Run the typecheck
 
 - [x] One invalid but correctable specification can receive one correction within the original planning budget. A second invalid answer blocks before coding. Duplicate delivery, restart and replacement cannot reset the allowance.
 - [x] Missing authority, contradictory product requirements or insufficient budget block without an extra call. The operator sees the affected unit, field, reason and safe next action, not raw content.
+- Narrowed only for new runs carrying the frozen `specRecoveryPolicy` marker of [tasks/handoff-specification-capacity-recovery.md](handoff-specification-capacity-recovery.md): a measured recipe output overflow (`SPEC_CAPACITY` with kind `recipe_bytes`, `string_bytes` or `list_count`, valid bindings) is correctable inside the same single durable allowance (compact replacement; production repair is topology-compact only because `compileRetained` binds original sealed-ledger unit IDs and `compilePlan`/`step-plan-validator.ts` bind one check ID per proof unit; ordinary step-detail overflows use host-spliced edit-splice repair and authority-pinned overflows stop pre-claim), never by adding bare `SPEC_CAPACITY` to the global correctable set. Unmarked historical runs and all non-overflow `SPEC_CAPACITY` (including insufficient execution/correction budget) keep the permanent-block rule above.
 
 ### US-006: Deliver scope-correct worker requests
 
@@ -203,7 +204,7 @@ Use the existing graph owner and transaction/lock discipline. Key the durable al
 |---|---|
 | `SPEC_FIELD_MISSING`, `SPEC_PHASE_MISMATCH`, `SPEC_CASE_MISSING`, `SPEC_REFERENCE_INVALID` | Correct once if the trusted facts already resolve the issue and the graph permits it. |
 | `SPEC_AUTHORITY_CONFLICT`, `SPEC_SOURCE_AMBIGUOUS`, `SPEC_BINDING_STALE` | Block immediately. Show the unit, conflicting field IDs and what must be clarified. Changed frozen intent requires a fresh run. |
-| `SPEC_CAPACITY`, `SPEC_CORRECTION_EXHAUSTED`, `SPEC_CORRECTION_UNCERTAIN` | Block. Never auto-split away an obligation or silently switch model. |
+| `SPEC_CAPACITY`, `SPEC_CORRECTION_EXHAUSTED`, `SPEC_CORRECTION_UNCERTAIN` | Block. Never auto-split away an obligation or silently switch model. (For new marked runs with frozen `specRecoveryPolicy`, see US-005 narrowing above: one shared durable recovery allowance for measured recipe size overflow.) |
 
 Honor permanent ownership refusals and authorization denials before any correction. Where a mode has no planning turn, use already accepted bindings or block; do not manufacture a planning operation. Operator clarification follows native graph next actions. No new worker, hidden retry, extra spend authority or automatic approval.
 

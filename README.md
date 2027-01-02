@@ -245,6 +245,8 @@ Status, watch, the worker tab and the failure notification show the primary reas
 
 Use a fresh compatible VM generation for new runs; do not repin active runs. To roll back, restore the previous guest, host and detail reader together, keeping the legacy label. See [failure recovery](extensions/pi-agent-wave/README.md#failure-recovery).
 
+Marked planner `spec.*` failures (`spec.capacity`, `spec.correction-exhausted`, `spec.correction-uncertain`, `spec.binding-stale`, `spec.unsupported-mode`) are permanent `specification-block` outcomes, not provider timeouts: `op=retry` and model-chain failover never replay them. Recovered plan answers (both compact replacements and rebuilt edit-splice canonical) above 128 KiB (131,072 UTF-8 bytes, the retained-answer read limit) also fail closed with `spec.correction-exhausted`. On new marked builds carrying `specRecoveryPolicy`, Wave states recipe size limits up front (1,024 UTF-8 bytes per recipe string, 8,192 canonical UTF-8 bytes per recipe, 32 items per bounded recipe list), reserves a final submission plus one shared correction before optional exploration, and gives an otherwise eligible measured recipe overflow one compact-repair turn revalidated against frozen authority (host-spliced step-detail edit turn for ordinary step-detail overflows, compact full-plan replacement otherwise, and pre-claim stop for authority-pinned overflows). Set `PI_WAVE_SPEC_RECOVERY=0` before new run initialization to opt new runs out while keeping enforcement for already-frozen runs. Details: [specification capacity recovery](extensions/pi-agent-wave/README.md#specification-capacity-recovery-and-rollback).
+
 ### Result contract
 
 Every run uses one result contract, frozen at creation.

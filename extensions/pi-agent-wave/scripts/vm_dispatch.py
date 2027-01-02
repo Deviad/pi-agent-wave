@@ -258,7 +258,7 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
         spec['submissionVerification'] = True
     if 'workflow' in config:
         workflow = config['workflow']
-        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation', 'implementationSpecVersion', 'specificationSource', 'specificationCorrection'} != {'version', 'graph', 'inputBudget'}
+        if (config['noTerminal'] or not isinstance(workflow, dict) or set(workflow) - {'skillsDigest', 'pagesDigest', 'adaptive', 'implementation', 'implementationSpecVersion', 'specificationSource', 'specificationCorrection', 'specRecoveryPolicy'} != {'version', 'graph', 'inputBudget'}
                 or type(workflow['inputBudget']) is not int or workflow['inputBudget'] <= 0
                 or type(workflow['version']) is not int or workflow['version'] != 1
                 or workflow['graph'] not in ('build', 'research', 'operations')):
@@ -272,6 +272,14 @@ def configure(resource, config, images, thinking, node_executable, *, applied=No
                     or not isinstance(correction['runId'], str) or not correction['runId']
                     or not isinstance(correction['operationId'], str) or not correction['operationId']
                     or not isinstance(correction['scope'], str) or not re.fullmatch(r'[a-f0-9]{64}', correction['scope'])):
+                raise ValueError('SPEC_UNSUPPORTED_MODE')
+        if 'specRecoveryPolicy' in workflow:
+            from vm_broker import valid_spec_recovery_policy
+            policy_recovery = workflow['specRecoveryPolicy']
+            adaptive_spec = isinstance(workflow.get('adaptive'), dict) and workflow['adaptive'].get('implementationSpecVersion') == 1
+            if (not valid_spec_recovery_policy(policy_recovery) or workflow['graph'] != 'build' or config['node'] != 'thinker_plan'
+                    or not resource['read_only'] or 'specificationCorrection' not in workflow
+                    or not ('implementationSpecVersion' in workflow or adaptive_spec)):
                 raise ValueError('SPEC_UNSUPPORTED_MODE')
         if 'implementationSpecVersion' in workflow and (
                 type(workflow['implementationSpecVersion']) is not int or workflow['implementationSpecVersion'] != 1

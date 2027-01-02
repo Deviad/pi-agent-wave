@@ -3,9 +3,12 @@ import { pathToFileURL } from 'node:url';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
 import { createRequire } from 'node:module';
+import { RECIPE_LIMIT_DESCRIPTION } from '../lib/implementation-spec/limits-text.mjs';
 
 // Keep the planner and staging dependency tree out of ordinary per-call validation.
 const load = createRequire(import.meta.url);
+
+const recipeWithLimits = (recipeSchema, enabled) => enabled ? { ...recipeSchema, description: RECIPE_LIMIT_DESCRIPTION } : { ...recipeSchema };
 
 const planLimits = new WeakMap();
 function stepList(depth) {
@@ -21,6 +24,18 @@ const tool = (name, description, fields) => ({ name, description, parameters: ob
 
 export function toolsFor(policy) {
 	const tools = [];
+	if (policy?.specRecoveryTurn !== undefined) {
+		const turn = policy.specRecoveryTurn;
+		if (!turn || typeof turn !== 'object' || Array.isArray(turn) || turn.editMode !== 'capacity-edits'
+			|| !Number.isInteger(turn.editCount) || turn.editCount < 1 || turn.editCount > 1024
+			|| policy?.implementationSpecVersion !== 1 || policy?.node !== 'thinker_plan' || policy?.adaptive || !policy?.specRecovery) {
+			throw new InvalidProposal();
+		}
+		const n = turn.editCount;
+		return [tool('submit_plan', 'Return only the required step detail replacements once: submit_plan(edits=[{id, text}, ...]).', {
+			edits: Type.Array(object({ id: Type.Integer({ minimum: 0, maximum: n - 1 }), text: text }), { minItems: n, maxItems: n }),
+		})];
+	}
 	const request = { version: Type.Literal(2), id: Type.String({ pattern: '^[A-Za-z0-9_-]{1,64}$' }) };
 	const inspection = policy.inspectionV2 === true ? request : {};
 	if (policy.skills === true) tools.push(tool('load_skill', 'Read approved guidance by exact name and key.', { name: Type.String(), key: Type.String() }));
@@ -61,10 +76,25 @@ export function toolsFor(policy) {
 		const fields = { id: text, name: text, task: text };
 		if (policy.node === 'thinker_plan') fields.ownedPaths = Type.Array(text, { minItems: 1 });
 		const adaptive = policy.node === 'thinker_plan' && policy.adaptive;
+		const hasSpecRecovery = policy?.specRecovery !== null && typeof policy?.specRecovery === 'object' && !Array.isArray(policy.specRecovery);
 		if (Object.hasOwn(policy, 'implementationSpecVersion')) {
 			if (policy.implementationSpecVersion !== 1 || policy.node !== 'thinker_plan' || adaptive) throw new InvalidProposal();
 			const { ordinaryFields } = load('../lib/implementation-spec/ordinary.ts');
-			tools.push(tool('submit_plan', 'Partition frozen source bytes and design each slice in order.', ordinaryFields), tool('request_clarification', 'Block planning for an unresolved product choice.', {
+			const limitsNote = hasSpecRecovery ? ' ' + RECIPE_LIMIT_DESCRIPTION : '';
+			const fields = hasSpecRecovery ? {
+				...ordinaryFields,
+				design: {
+					...ordinaryFields.design,
+					properties: {
+						...ordinaryFields.design.properties,
+						recipes: {
+							...ordinaryFields.design.properties.recipes,
+							items: recipeWithLimits(ordinaryFields.design.properties.recipes.items, hasSpecRecovery),
+						},
+					},
+				},
+			} : ordinaryFields;
+			tools.push(tool('submit_plan', 'Partition frozen source bytes and design each slice in order.' + limitsNote, fields), tool('request_clarification', 'Block planning for an unresolved product choice.', {
 				unitId: text, field: choices(['scope', 'behavior', 'compatibility', 'security', 'cost']),
 			}));
 			return tools;
@@ -74,7 +104,21 @@ export function toolsFor(policy) {
 			if (Object.hasOwn(adaptive, 'implementationSpecVersion')) {
 				if (adaptive.implementationSpecVersion !== 1) throw new InvalidProposal();
 				const { designFields } = load('../lib/implementation-spec/contract.ts');
-				tools.push(tool('submit_plan', 'Design each sealed unit in order. Never propose executable checks.', designFields),
+				const limitsNote = hasSpecRecovery ? ' ' + RECIPE_LIMIT_DESCRIPTION : '';
+				const fields = hasSpecRecovery ? {
+					...designFields,
+					units: {
+						...designFields.units,
+						items: {
+							...designFields.units.items,
+							properties: {
+								...designFields.units.items.properties,
+								recipe: recipeWithLimits(designFields.units.items.properties.recipe, hasSpecRecovery),
+							},
+						},
+					},
+				} : designFields;
+				tools.push(tool('submit_plan', 'Design each sealed unit in order. Never propose executable checks.' + limitsNote, fields),
 					tool('request_clarification', 'Block planning for an unresolved product choice.', {
 					unitId: text, field: choices(['scope', 'behavior', 'compatibility', 'security', 'cost']),
 				}));
@@ -94,9 +138,10 @@ export function toolsFor(policy) {
 		}
 		const markedV1 = adaptive && Object.hasOwn(adaptive, 'implementationSpecVersion');
 		if (markedV1 && adaptive.implementationSpecVersion !== 1) throw new InvalidProposal();
-		const plan = tool('submit_plan', 'Submit distinct slices with self-contained worker instructions.', {
+		const v1LimitsNote = markedV1 && hasSpecRecovery ? ' ' + RECIPE_LIMIT_DESCRIPTION : '';
+		const plan = tool('submit_plan', 'Submit distinct slices with self-contained worker instructions.' + v1LimitsNote, {
 			slices: Type.Array(object(fields), { minItems: 1 }),
-			...(markedV1 ? { recipes: Type.Array(load('../lib/implementation-spec/contract.ts').recipeSchema, { minItems: 1 }) } : {}),
+			...(markedV1 ? { recipes: Type.Array(recipeWithLimits(load('../lib/implementation-spec/contract.ts').recipeSchema, hasSpecRecovery), { minItems: 1 }) } : {}),
 		});
 		if (markedV1) tools.push(tool('request_clarification', 'Block planning for an unresolved product choice.', {
 			unitId: text, field: choices(['scope', 'behavior', 'compatibility', 'security', 'cost']),
@@ -134,12 +179,39 @@ const SPEC_CODE = /^SPEC_[A-Z_]+$/;
 const SPEC_UNIT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 
 class InvalidProposal extends Error {
-	constructor(reason = 'schema-policy', specCode, unitId, field) {
+	constructor(reason = 'schema-policy', specCode, unitId, field, extra) {
 		super('Invalid VM tool proposal');
 		this.reason = reason;
 		this.specCode = typeof specCode === 'string' && SPEC_CODE.test(specCode) ? specCode : undefined;
 		this.unitId = typeof unitId === 'string' && SPEC_UNIT_ID.test(unitId) ? unitId : undefined;
 		this.field = reason === 'review-report' && typeof field === 'string' ? field : undefined;
+		if (extra && typeof extra === 'object') {
+			if (Array.isArray(extra.issues) && extra.issues.length) {
+				const { validateSpecIssue } = load('../lib/implementation-spec/limits.ts');
+				const clean = extra.issues.slice(0, 8).map(validateSpecIssue).filter(Boolean);
+				if (clean.length) this.issues = clean;
+			}
+			if (Number.isSafeInteger(extra.omitted) && extra.omitted >= 0 && extra.omitted <= 1000000) this.omitted = extra.omitted;
+			if (extra.draft && typeof extra.draft === 'object') this.draft = extra.draft;
+		}
+	}
+}
+
+function tryMeasureSpec(args, selected, policy) {
+	try {
+		const { measureSpecProposal } = load('../lib/implementation-spec/capacity.ts');
+		const m = measureSpecProposal(args, { parameters: selected.parameters, policy, ledger: policy.adaptive?.ledger });
+		if (m.kind === 'capacity') throw new InvalidProposal('schema-policy', 'SPEC_CAPACITY', m.unitId, undefined, { issues: m.issues, omitted: m.omitted, draft: m.draft });
+		if (m.kind === 'capacity-blocked') {
+			const error = specFailure(m.specCode, m.unitId, 'SPEC_REFERENCE_INVALID');
+			error.issues = m.issues.slice(0, 8);
+			error.omitted = m.omitted;
+			throw error;
+		}
+		if (m.kind === 'semantic') throw specFailure(m.specCode, m.unitId, 'SPEC_REFERENCE_INVALID');
+	} catch (error) {
+		if (error instanceof InvalidProposal) throw error;
+		throw specFailure(error?.message, undefined, 'SPEC_REFERENCE_INVALID');
 	}
 }
 
@@ -152,10 +224,14 @@ export function normalize(tools, call, policy) {
 	if (!selected) throw new InvalidProposal('tool-unavailable');
 	if (Object.keys(call).some(key => !['name', 'arguments'].includes(key))) throw new InvalidProposal();
 	if (!Value.Check(selected.parameters, call.arguments)) {
+		if (call?.name === 'submit_plan' && policy?.specRecovery) tryMeasureSpec(call.arguments, selected, policy);
 		const missing = Value.Errors(selected.parameters, call.arguments).some(error => error.keyword === 'required');
 		throw new InvalidProposal(missing ? 'missing-field' : 'schema-policy');
 	}
 	const args = call.arguments;
+	if (policy?.specRecoveryTurn && call.name === 'submit_plan') {
+		return { answer: JSON.stringify({ edits: args.edits }), program: '' };
+	}
 	switch (call.name) {
 		case 'load_skill': return { skill: args };
 		case 'read_input': return { readInput: args };
@@ -168,6 +244,7 @@ export function normalize(tools, call, policy) {
 		case 'call_service': case 'submit_changes': return args;
 		case 'request_clarification': return { answer: JSON.stringify({ unresolved: args }), program: '' };
 		case 'submit_plan': {
+			if (policy?.specRecovery) tryMeasureSpec(args, selected, policy);
 			if (args.design && typeof policy?.specificationSource === 'string') {
 				try {
 					const { compileSlices } = load('../lib/implementation-spec/ordinary.ts');
@@ -261,7 +338,9 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 			const safeField = error.reason === 'review-report' && typeof error.field === 'string'
 				? load('../lib/adversarial-review.ts').REVIEW_REPORT_FIELDS.find(f => f === error.field) : undefined;
 			console.log(JSON.stringify(error.specCode
-				? { rejected: 'schema-policy', specCode: error.specCode, ...(error.unitId ? { unitId: error.unitId } : {}) }
+				? { rejected: 'schema-policy', specCode: error.specCode, ...(error.unitId ? { unitId: error.unitId } : {}),
+					...(error.issues ? { issues: error.issues, omitted: error.omitted ?? 0 } : {}),
+					...(error.specCode === 'SPEC_CAPACITY' && error.draft ? { draft: error.draft } : {}) }
 				: { rejected: error.reason, ...(safeField ? { field: safeField } : {}) }));
 		}
 	}

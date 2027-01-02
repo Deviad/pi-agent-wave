@@ -21,7 +21,7 @@ from vm_diagnostic import DETAIL_HINTS, HINTS, PROVIDER_FAILURE, REVIEW_FIELD_HI
 from vm_progress import activity, mark, tracking, provider_call, work_begin, work_complete, work_inspection, work_offered
 from vm_draft import begin, preview, publish
 from vm_proposal_facts import ProposalFacts
-from vm_proposal import CatalogFailure, ProposalDeadline, Rejection, schema, decode
+from vm_proposal import CatalogFailure, ProposalDeadline, Rejection, schema, decode, validate_spec_issue, parse_spec_draft, SPEC_UNIT_RE
 from source_preflight import Preflight
 from call_policy import CallLeaseExpired, CallStop
 from call_session import FINAL_HINT, final_policy
@@ -387,7 +387,7 @@ SPEC_HINTS = {
     'SPEC_PHASE_MISMATCH': 'Match the step phase vocabulary and recipe kind to its proof unit.',
     'SPEC_CASE_MISSING': 'Supply non-empty cases covering expected behavior and failure handling.',
     'SPEC_REFERENCE_INVALID': 'Reference only valid unit, artifact, obligation and proof IDs in valid order.',
-    'SPEC_CAPACITY': 'Stay within 8192 canonical bytes per recipe and 32 entries per list.',
+    'SPEC_CAPACITY': 'Stay within 1024 UTF-8 bytes per string, 8192 canonical bytes per recipe and 32 entries per list.',
     'SPEC_CORRECTION_EXHAUSTED': 'Correction allowance exhausted.',
     'SPEC_CORRECTION_UNCERTAIN': 'Correction allowance is not confirmed available.',
 }
@@ -429,6 +429,272 @@ def marked_correction_claim(spec, state, issues, request, instructions, deadline
     return value if isinstance(value, dict) and value.get('action') in ('correct', 'block') else {'action': 'block', 'code': 'SPEC_CORRECTION_UNCERTAIN'}
 
 
+def valid_spec_recovery_policy(value):
+    if not isinstance(value, dict) or set(value) != {'version', 'limits', 'modelLimits', 'digest'}:
+        return False
+    if type(value['version']) is not int or value['version'] != 1:
+        return False
+    if not isinstance(value['digest'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['digest']):
+        return False
+    limits = value['limits']
+    if not isinstance(limits, dict) or limits != {'version': 1, 'stringBytes': 1024, 'recipeBytes': 8192, 'listItems': 32}:
+        return False
+    ml = value['modelLimits']
+    if ml is not None:
+        if (not isinstance(ml, dict) or set(ml) != {'contextWindow', 'maxTokens'}
+                or any(type(ml[k]) is not int or not (0 < ml[k] <= 100000000) for k in ml)):
+            return False
+    body = {'version': 1, 'limits': {'version': 1, 'stringBytes': 1024, 'recipeBytes': 8192, 'listItems': 32}, 'modelLimits': ml}
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    return digest == value['digest']
+
+
+def run_spec_bridge(spec, payload, fallback, timeout=10):
+    try:
+        # Keep bridge timeout bounded by the caller's stated budget (float seconds supported).
+        remaining = max(0.05, min(float(timeout), 10.0))
+        result = subprocess.run([spec.get('schemaNode', 'node'), str(Path(__file__).with_name('spec-correction-claim.mjs'))],
+                                input=json.dumps(payload, allow_nan=False), text=True, capture_output=True,
+                                timeout=remaining, check=True, env={'PATH': os.environ.get('PATH', '')})
+        value = json.loads(result.stdout)
+        return value if isinstance(value, dict) else fallback
+    except Exception:
+        return fallback
+
+
+def spec_diag(stage, reason, disposition, issues=None, remaining=None, outcome=None, partitions=0):
+    if _DIAG is None:
+        return
+    try:
+        first = next((i for i in (issues or []) if isinstance(i, dict)), None)
+        limit = first.get('limit') if first else None
+        actual = first.get('actual') if first else None
+        _DIAG.spec_recovery(stage=stage, reason=reason, disposition=disposition, limit=limit, actual=actual,
+                            remaining=remaining, outcome=outcome, partitions=partitions)
+    except Exception:
+        pass
+
+
+def capacity_claim_budget(spec, remaining_ms, request, instructions):
+    budget = {'calls': 1, 'remainingMs': max(1, remaining_ms), 'requiredMs': 25000}
+    limit = spec.get('workflow', {}).get('inputBudget')
+    if isinstance(limit, int) and limit > 0:
+        headroom = limit - len(request.encode('utf-8')) - len(instructions.encode('utf-8')) - 4096
+        budget['tokens'] = max(1, headroom)
+        budget['requiredTokens'] = min(4096, headroom) if headroom > 0 else 2
+    else:
+        budget['tokens'], budget['requiredTokens'] = 65536, 4096
+    return budget
+
+
+def capacity_correction_hint(issues, omitted, recovery_policy, draft):
+    limits = recovery_policy.get('limits') or {}
+    string_limit = limits.get('stringBytes') or 1024
+    recipe_limit = limits.get('recipeBytes') or 8192
+    list_limit = limits.get('listItems') or 32
+    byte_target = max(64, int(string_limit * 0.32))
+    word_target = max(5, byte_target // 8)
+    recipe_target = max(byte_target, int(recipe_limit * 0.7))
+    parts = []
+    clean_issues = []
+    for raw in issues[:8]:
+        i = validate_spec_issue(raw)
+        if i is None:
+            continue
+        clean_issues.append(i)
+        parts.append(f"{i['unitId']} {i['field']} {i['kind']}: measured {i['actual']} {i['measure']}, limit {i['limit']} {i['measure']}")
+    if not parts:
+        return marked_correction_hint([{'code': 'SPEC_CAPACITY', 'unitId': 'plan'}])
+    omitted_safe = omitted if type(omitted) is int and 0 <= omitted <= 1000000 else 0
+    note = (f' Measured output overflow (compact to {string_limit} UTF-8 bytes per recipe string, '
+            f'{recipe_limit} canonical UTF-8 bytes per recipe, {list_limit} items per recipe list). '
+            'Violations: ' + ' | '.join(parts))
+    if omitted_safe:
+        note += f' ({omitted_safe} additional size violations omitted; shorten every affected recipe well below limits).'
+    note += (' Submit one complete submit_plan once. Do not repeat investigation reads. '
+             'Length override: the earlier requirement to write long strings was for your first draft only and is now CANCELLED for every overflowing string. '
+             'Do not copy or lightly edit your previous long strings: write fresh brand-new concise sentences that state the same meaning in far fewer words. ')
+
+    mode = draft.get('mode')
+    unaffected_keys = [str(k) for k in list((draft.get('unaffectedCanonical') or {}).keys())[:64]]
+    affected_keys = [str(k) for k in list(draft.get('affectedUnitIds') or [])[:64]]
+
+    def recipe_indices(keys):
+        out = set()
+        for k in keys:
+            m = re.fullmatch(r'r:([0-9]{1,4})', k)
+            if m:
+                out.add(int(m.group(1)))
+        return sorted(out)
+
+    if mode == 'ordinary':
+        unchanged_idx = recipe_indices(unaffected_keys)
+        affected_idx = recipe_indices(affected_keys)
+        note += ('Envelope (strict additionalProperties: false): submit_plan object with ONLY top-level keys "slices" and "design"; '
+                 'inside "design" ONLY "spans" and "recipes". Do NOT include top-level "units" or "sourceDigest". ')
+        unchanged_paths = ', '.join(f'design.recipes[{i}]' for i in unchanged_idx) or '(none)'
+        affected_paths = ', '.join(f'design.recipes[{i}]' for i in affected_idx) or '(the recipes with listed violations)'
+        note += (f'Preserve byte-identically "slices" (exact array and objects unchanged) and "design.spans" (exact array and objects unchanged), '
+                 f'and preserve the exact original recipe object byte-identically at unchanged positions {unchanged_paths}. '
+                 f'Affected recipes are {affected_paths}. '
+                 f'For each affected recipe shorten ONLY the overflowing string values listed in Violations (such as steps detail or decisions choice) '
+                 'and keep its unitId, kind, obligations, artifacts, collaborators, cases, exclusions, done and non-overflowing strings unchanged. ')
+    elif mode == 'v1':
+        unchanged_idx = recipe_indices(unaffected_keys)
+        affected_idx = recipe_indices(affected_keys)
+        note += ('Envelope (strict additionalProperties: false): submit_plan object with ONLY top-level keys "slices" and "recipes". '
+                 'Do NOT include "design" or "units". ')
+        unchanged_paths = ', '.join(f'recipes[{i}]' for i in unchanged_idx) or '(none)'
+        affected_paths = ', '.join(f'recipes[{i}]' for i in affected_idx) or '(the recipes with listed violations)'
+        note += (f'Preserve byte-identically top-level "slices" (exact array and objects unchanged) and preserve the exact original recipe object '
+                 f'byte-identically at unchanged positions {unchanged_paths}. Affected recipes are {affected_paths}. '
+                 f'For each affected recipe shorten ONLY the overflowing string values listed in Violations (such as steps detail or decisions choice) '
+                 'and keep its unitId, kind, obligations, artifacts, collaborators, cases, exclusions, done and non-overflowing strings unchanged. ')
+    elif mode == 'adaptive':
+        note += ('Envelope (strict additionalProperties: false): submit_plan object with ONLY top-level keys "sourceDigest" and "units". '
+                 'Do NOT include "slices", "design" or "recipes". ')
+        unchanged_ids = ', '.join(unaffected_keys) or '(none)'
+        affected_ids = ', '.join(affected_keys) or '(the unit ids with listed violations)'
+        note += ('Preserve "sourceDigest" byte-identically (same string unchanged). Preserve every unit object whose id is in '
+                 f'[{unchanged_ids}] byte-identically as a whole unit: every field including id, goal, paths, after, checks and its entire recipe '
+                 'object unchanged, kept in its exact original array position in "units". '
+                 f'Affected unit ids are [{affected_ids}]: for each affected unit keep its id, paths, after and checks unchanged '
+                 '(matching the original unit identity) and shorten only its overflowing recipe string values listed in Violations, '
+                 'keeping unitId, kind, obligations, artifacts, collaborators, done and non-overflowing recipe strings unchanged. ')
+    else:
+        note += 'Preserve every unaffected item and shared metadata byte-identically and shorten only overflowing strings in affected recipes. '
+
+    def load_list(raw):
+        if not isinstance(raw, str):
+            return None
+        try:
+            val = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return val if isinstance(val, list) and val else None
+
+    ref_obj = None
+    placement = ''
+    unaff_map = draft.get('unaffectedCanonical') or {}
+    if mode in ('ordinary', 'v1'):
+        cand = {}
+        slices_val = load_list(draft.get('slicesCanonical'))
+        if slices_val is not None:
+            cand['slices'] = slices_val
+        if mode == 'ordinary':
+            spans_val = load_list(draft.get('spansCanonical'))
+            if spans_val is not None:
+                cand['designSpans'] = spans_val
+        unaff_recipes = {}
+        if isinstance(unaff_map, dict):
+            for k in list(unaff_map.keys())[:64]:
+                m = re.fullmatch(r'r:([0-9]{1,4})', str(k))
+                if not m or not isinstance(unaff_map[k], str):
+                    continue
+                try:
+                    rv = json.loads(unaff_map[k])
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(rv, dict) and 'unitId' in rv:
+                    unaff_recipes[str(int(m.group(1)))] = rv
+        if unaff_recipes:
+            cand['unaffectedRecipes'] = unaff_recipes
+        if cand:
+            ref_obj = cand
+            if mode == 'ordinary':
+                placement = (
+                    'Reference placement: set top-level slices to reference.slices, design.spans to reference.designSpans, and at each key k '
+                    'of reference.unaffectedRecipes set design.recipes at array index int(k) to reference.unaffectedRecipes[k]. '
+                    'Write fresh compact recipes only for the affected design.recipes indices listed above. '
+                )
+            else:
+                placement = (
+                    'Reference placement: set top-level slices to reference.slices and at each key k of reference.unaffectedRecipes set recipes '
+                    'at array index int(k) to reference.unaffectedRecipes[k]. '
+                    'Write fresh compact recipes only for the affected recipes indices listed above. '
+                )
+    elif mode == 'adaptive':
+        cand = {}
+        sd_val = draft.get('sourceDigest')
+        if isinstance(sd_val, str) and re.fullmatch(r'[a-f0-9]{64}', sd_val):
+            cand['sourceDigest'] = sd_val
+        unaff_units = {}
+        if isinstance(unaff_map, dict):
+            for k in list(unaff_map.keys())[:64]:
+                if not isinstance(unaff_map[k], str):
+                    continue
+                try:
+                    uv = json.loads(unaff_map[k])
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(uv, dict) and isinstance(uv.get('id'), str) and 'recipe' in uv:
+                    unaff_units[str(k)] = uv
+        if unaff_units:
+            cand['unaffectedUnits'] = unaff_units
+        if cand:
+            ref_obj = cand
+            placement = (
+                'Reference placement: set top-level sourceDigest to reference.sourceDigest. Build top-level units in the exact array order '
+                'of Input.units in the Input JSON (for every index i keep units at index i with id matching Input.units at index i). '
+                'At each unit id u listed in reference.unaffectedUnits place reference.unaffectedUnits[u] as the whole unchanged object at its '
+                'matching index. For each affected unit id u copy id, goal, paths, after and checks from Input.units at that index and set '
+                'recipe with version 1, unitId equal to that unit id, kind, obligations, artifacts, cases, collaborators and exclusions taken '
+                'from all Input.obligations entries whose unitId equals u in exact Input.obligations order (concatenating list fields across '
+                'those entries and using kind from the first entry, and obligations equal to their id fields in that order), decisions equal '
+                'to concatenated required fields of those entries unchanged, done with proofRefs equal to unit checks and predicate '
+                'all-authorized-proofs-match, and steps with valid phase ops for kind covering every recipe artifact index and brand-new short '
+                'detail strings under the byte safety target. '
+            )
+    if ref_obj is not None:
+        try:
+            ref_json = json.dumps(ref_obj, ensure_ascii=False, separators=(',', ':'))
+            if len(ref_json.encode('utf-8')) <= 49152:
+                note += 'Validated canonical reference: ' + ref_json + ' ' + placement
+        except (ValueError, TypeError):
+            pass
+
+    has_list_count = any(i['kind'] == 'list_count' for i in clean_issues)
+    if has_list_count:
+        note += ('Because there is a listed count overflow, reduce ONLY lists with a listed count overflow down to at most their limit '
+                 '(for steps merge related steps keeping valid phase ops and target coverage of all recipe artifacts, for other lists trim excess items) '
+                 'while keeping every other list at its exact original item count. ')
+    else:
+        note += 'Keep item counts unchanged for every array: do not add, remove or reorder items in any array; only shorten the listed overflowing strings. '
+    note += ('Byte safety target: aim for at most ' + str(byte_target) + ' UTF-8 bytes (roughly ' + str(word_target) +
+             ' English words) per shortened string and at most ' + str(recipe_target) + ' canonical UTF-8 bytes per affected recipe. '
+             'Topology stays unchanged: do not split, merge or add slices, units or recipes. ')
+    return note
+
+
+
+def capacity_edit_hint(draft):
+    affected = draft.get('affectedCanonical') or {}
+    lines = [
+        'Measured output overflow (step detail). Return exactly one submit_plan call with '
+        '{"edits":[{"id":<integer>,"text":"<single-line detail>"}]} containing EVERY edit id listed below '
+        f"({len(draft['allowedEdits'])} edits total) and no other keys. Do not return a plan, slices, design or recipes.",
+        'The broker splices only these step details into your measured plan and preserves every slice, span, other step and unaffected recipe byte-identically.',
+        'Length override: the earlier request for long step details was for your first draft only and is CANCELLED for these edits. '
+        'Write brand-new concise sentences for each listed step detail (do not copy or lightly edit your previous long detail).',
+        'Each text must be non-empty single-line UTF-8 with no newlines, control characters or code fences, at most maxBytes UTF-8 bytes, '
+        'and its JSON string encoding (including backslash escapes) must also fit within maxBytes.',
+        'Allowed edits (authoritative order and ids):',
+    ]
+    for slot in draft['allowedEdits'][:1024]:
+        preview = ''
+        try:
+            cur = json.loads(affected[f"r:{slot['recipeIndex']}"])['steps'][slot['stepIndex']]['detail']
+            preview = json.dumps(str(cur)[:120], ensure_ascii=True)
+        except Exception:
+            preview = '""'
+        mb = slot['maxBytes']
+        tb = max(16, int(mb * 0.32))
+        tw = max(4, tb // 8)
+        lines.append(f"- id={slot['id']} recipeIndex={slot['recipeIndex']} stepIndex={slot['stepIndex']} "
+                     f"maxBytes={mb} targetUtf8Bytes={tb} targetWords={tw} currentUtf8Bytes={slot['currentBytes']} currentTextPreview={preview}")
+    lines.append('Call submit_plan once with only {edits: [...]} for these exact ids.')
+    return '\n'.join(lines)
+
 def marked_review_guide(review_report):
     binding = json.dumps(review_report['binding'], separators=(',', ':'))
     revision = review_report['revision']
@@ -466,7 +732,7 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
                         'all-authorized-proofs-match. Steps use the kind phase vocabulary (test: arrange/exercise/assert; '
                         'configuration: configure/validate; implementation/refactor: define/delegate/validate/return), '
                         'local artifact target indices covering every artifact, and non-empty cases. No code blocks. '
-                        'Max 32 entries per list, 1024 UTF-8 bytes per string and 8192 canonical bytes per recipe. '
+                        f"Max {policy.get('specRecovery', {}).get('limits', {}).get('listItems', 32)} entries per list, {policy.get('specRecovery', {}).get('limits', {}).get('stringBytes', 1024)} UTF-8 bytes per string and {policy.get('specRecovery', {}).get('limits', {}).get('recipeBytes', 8192)} canonical UTF-8 bytes per recipe. "
                         'Use request_clarification only for an unresolved product choice.')
             units = ledger.get('criteria') or []
             summary = [{'id': u.get('id'), 'criterion': u.get('text')} for u in units]
@@ -484,12 +750,14 @@ def workflow_system(spec, policy, checks, exchanges, check_guide):
                     'configuration: configure/validate; implementation/refactor: define/delegate/validate/return), '
                     'non-empty cases, non-empty exclusions, suggested-only decisions (empty basis or convention/design), '
                     'no required collaborator edges, and done {proofRefs: [], predicate: existing-review-and-test-gates}. '
-                    'Lowercase slug span IDs matching ^[a-z0-9][a-z0-9-]{0,63}$. Use request_clarification for unresolved choices.')
+                    'Lowercase slug span IDs matching ^[a-z0-9][a-z0-9-]{0,63}$. Use request_clarification for unresolved choices.'
+                    + (' Limits apply per recipe (never to the whole plan): strings <=1024 UTF-8 bytes, recipe <=8192 canonical UTF-8 bytes, <=32 items per bounded recipe list; stricter field bounds apply.' if policy.get('specRecovery') else ''))
     elif 'adaptive' in policy:
         if 'implementationSpecVersion' in policy['adaptive']:
             text.append('Include recipes in slice then criterion order, one per criterion. Use the criterion ID as '
                         'unitId and only its frozen proofRefs. Never submit manifests or executable checks. '
-                        'Use request_clarification for an unresolved product choice.')
+                        'Use request_clarification for an unresolved product choice.'
+                        + (' Limits apply per recipe (never to the whole plan): strings <=1024 UTF-8 bytes, recipe <=8192 canonical UTF-8 bytes, <=32 items per bounded recipe list.' if policy.get('specRecovery') else ''))
         text.append('submit_plan: each slice needs id, name, task, ownedPaths and serial steps. '
                     'Use lowercase slug IDs. Each step needs id, goal, after (earlier siblings), paths, '
                     'criteria, checks (IDs only), fallback (empty or strictly smaller exhaustive partition). '
@@ -803,6 +1071,11 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
         'implementationSpecVersion' in spec.get('workflow', {}) or
         'implementationSpecVersion' in spec.get('workflow', {}).get('adaptive', {}))
     corrected = None
+    recovery_claim_id = None
+    edit_turn = False
+    edit_doc = None
+    recovery_active = False
+    final_only_recovery = False
     replacement = None
     session = getattr(control, 'call_session', None)
 
@@ -877,6 +1150,10 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     policy['implementationSpecVersion'] = 1
                 if 'specificationSource' in spec['workflow']:
                     policy['specificationSource'] = spec['workflow']['specificationSource']
+                if 'specRecoveryPolicy' in spec['workflow']:
+                    if not marked_planner or not valid_spec_recovery_policy(spec['workflow']['specRecoveryPolicy']):
+                        raise ValueError('SPEC_BINDING_STALE' if marked_planner else 'SPEC_UNSUPPORTED_MODE')
+                    policy['specRecovery'] = spec['workflow']['specRecoveryPolicy']
                 instructions = workflow_system(spec, policy, len(checks), len(exchanges), guide)
                 if reader.remaining:
                     policy['skills'] = True
@@ -912,6 +1189,12 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             lease = None
             call_mode = None
             final_validated = False
+            if edit_turn and edit_doc is not None:
+                if (policy.get('node') != 'thinker_plan' or not policy.get('specRecovery')
+                        or policy.get('implementationSpecVersion') != 1 or policy.get('adaptive')):
+                    spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                    raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+                policy['specRecoveryTurn'] = {'editMode': 'capacity-edits', 'editCount': len(edit_doc['allowedEdits'])}
             if session is not None and not preview:
                 balance = control.budget.window()
                 balance['cancelled'] = control.cancelled()
@@ -930,7 +1213,40 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 session.mode = call_mode
                 lease = dict(deadline_ns=decision['deadline_ns'], reap_max_ns=session.policy['reapMaxMs'] * 1_000_000)
                 if call_mode == 'final':
+                    final_only_recovery = True
                     policy = final_policy(policy)
+            recovery_active = bool(marked_planner and policy.get('specRecovery') and not preview)
+            if recovery_active and call_mode != 'final':
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                if control is not None and isinstance(getattr(control, 'plan', None), dict) and type(control.plan.get('maxProviderCalls')) is int:
+                    rem_calls = max(0, control.plan['maxProviderCalls'] - control.calls)
+                else:
+                    rem_calls = 4
+                req_bytes = len(request.encode('utf-8')) + len(instructions.encode('utf-8'))
+                corr_cfg = (spec.get('workflow', {}).get('specificationCorrection') or {})
+                adm = run_spec_bridge(spec, dict(op='admit', admission=dict(
+                    remainingMs=remaining_ms, remainingCalls=rem_calls, requestBytes=req_bytes,
+                    correctionUsed=corrected is not None,
+                    inputBudgetBytes=spec['workflow'].get('inputBudget') if isinstance(spec['workflow'].get('inputBudget'), int) and spec['workflow'].get('inputBudget') > 0 else None,
+                    modelLimits=policy['specRecovery'].get('modelLimits'))), None, timeout=5)
+                if not isinstance(adm, dict) or not isinstance(adm.get('canSubmitFinal'), bool):
+                    adm = {'canSubmitFinal': remaining_ms >= 25000, 'canCorrect': False, 'allowExploration': False,
+                           'reason': 'admission-unavailable',
+                           'headroom': {'remainingMs': remaining_ms, 'remainingCalls': rem_calls,
+                                        'requestBytesRemaining': 'unknown', 'tokens': 'unknown'}}
+                rem_info = adm.get('headroom') if isinstance(adm.get('headroom'), dict) else {}
+                if not adm.get('canSubmitFinal'):
+                    spec_diag('admission', adm.get('reason', 'final-budget-insufficient'), 'no-budget', remaining=rem_info)
+                    raise ValueError('SPEC_CAPACITY') from None
+                if not adm.get('canCorrect') and not edit_turn:
+                    final_only_recovery = True
+                if not adm.get('allowExploration'):
+                    policy.update(reads=0, check=False, readInput=False, readOutput=False, skills=False, workspace=False, services=[])
+                    if adm.get('reason') != 'correction-exhausted':
+                        spec_diag('admission', adm.get('reason', 'reduced-headroom'), 'no-budget', remaining=rem_info)
+                    instructions += (' Budget reserve active: optional exploration is paused so residual budget covers final submission'
+                                     + (' and the reserved correction.' if adm.get('canCorrect') else ' only (correction headroom reduced).')
+                                     + f" Remaining request byte headroom: {rem_info.get('requestBytesRemaining', 'unknown')}; remaining time ms: {remaining_ms}.")
             if not preview:
                 work_offered(offered_tools(policy), inspection.balances() if inspection else None)
             calls += 1
@@ -954,8 +1270,9 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     control.reserve(opened)
                     call_hint = FINAL_HINT if call_mode == 'final' else hint
                     call_deadline = min(deadline, lease['deadline_ns'] / 1e9)
+                    turn_policy = policy
                     try:
-                        content = ask(spec, request, instructions + call_hint, call_deadline, policy,
+                        content = ask(spec, request, instructions + call_hint, call_deadline, turn_policy,
                                       budget=control.budget, cancelled=control.cancelled, events=control, lease=lease)
                     except CallLeaseExpired:
                         stop = 'final.deadline' if call_mode == 'final' else 'call.deadline'
@@ -1010,18 +1327,38 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                     guard()
                 content = ask(spec, request, instructions + hint, deadline, policy)
             facts.finish('accepted')
+        except ProviderFailure:
+            policy.pop('specRecoveryTurn', None)
+            edit_turn = False
+            if recovery_claim_id is not None:
+                spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+            raise
         except (ProposalDeadline, subprocess.TimeoutExpired):
+            if recovery_claim_id is not None:
+                # A spent capacity-recovery claim must never turn into a transient timeout that
+                # authorizes automatic replacement or model-chain failover (FR-6/US-003).
+                policy.pop('specRecoveryTurn', None)
+                edit_turn = False
+                spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
             raise ProviderFailure('VM proposal deadline exceeded') from None
         except Rejection as error:
+            if edit_turn:
+                edit_turn = False
+                policy.pop('specRecoveryTurn', None)
+                spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
             if preview:
                 raise ValueError('adaptive_context_catalog_unavailable') from error
             reason = error.reason
             call = None if isinstance(error, CatalogFailure) else calls
-            facts.observe(reason, error, catalog=call is None)
+            if facts is not None:
+                facts.observe(reason, error, catalog=call is None)
             context = None
             if call is not None:
                 try:
-                    offered_names = {t['name'] for t in schema(spec, deadline, policy=policy)}
+                    offered_names = {t['name'] for t in schema(spec, deadline, policy=(policy))}
                 except Exception:
                     offered_names = set()
                 context = rejection_context(error, offered_names, dict(
@@ -1032,9 +1369,81 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                              context=context, field=getattr(error, 'field', None))
             mark('rejected', reason=reason)
             if marked_planner:
+                if recovery_claim_id is not None and reason in ('stop', 'validator-failure'):
+                    # After a capacity claim, stop or validator failure is an invalid second answer
+                    # on an exhausted recovery allowance, never a transient provider rejection.
+                    spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                    raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
                 if reason in ('stop', 'validator-failure'):
                     raise ProviderFailure(f'VM provider invalid proposal ({reason})') from None
                 spec_code = error.spec_code
+                typed_issues = getattr(error, 'issues', None) or []
+                if policy.get('specRecovery') and spec_code == 'SPEC_CAPACITY':
+                    clean_issues = [v for v in (validate_spec_issue(i) for i in typed_issues) if v is not None]
+                    eligible = [i for i in clean_issues if i['correctable'] and i['kind'] != 'execution_budget']
+                    draft = getattr(error, 'draft', None)
+                    rem_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                    if (clean_issues and len(clean_issues) == len(typed_issues) and len(eligible) == len(clean_issues)
+                            and draft is not None and corrected is None and not final_only_recovery):
+                        corr_cfg = (spec.get('workflow', {}).get('specificationCorrection') or {})
+                        scope = corr_cfg.get('scope', '')
+                        remaining_calls = (max(0, control.plan['maxProviderCalls'] - control.calls)
+                                           if control is not None and isinstance(getattr(control, 'plan', None), dict)
+                                           and type(control.plan.get('maxProviderCalls')) is int else 1)
+                        budget = capacity_claim_budget(spec, rem_ms, request, instructions)
+                        budget['calls'] = max(0, remaining_calls)
+                        claim = run_spec_bridge(spec, dict(op='capacity-claim',
+                            directory=corr_cfg.get('directory', ''), runId=corr_cfg.get('runId', ''),
+                            operationId=corr_cfg.get('operationId', ''), scope=scope, state='available',
+                            issues=clean_issues, budget=budget, draft=draft, policyDigest=scope,
+                            recoveryDigest=policy['specRecovery']['digest']),
+                            {'action': 'block', 'code': 'SPEC_CORRECTION_UNCERTAIN', 'disposition': 'uncertain'})
+                        rem_info = {'remainingMs': rem_ms, 'remainingCalls': remaining_calls, 'requestBytesRemaining': 'unknown'}
+                        if claim.get('action') != 'correct':
+                            disp = claim.get('disposition')
+                            if disp not in ('not-eligible', 'no-budget', 'claimed', 'corrected', 'exhausted', 'uncertain'):
+                                disp = 'not-eligible'
+                            spec_diag('claim', claim.get('code', 'SPEC_CORRECTION_UNCERTAIN'), disp, issues=eligible, remaining=rem_info)
+                            ccode = claim.get('code', 'SPEC_CORRECTION_UNCERTAIN')
+                            raise ValueError(ccode if isinstance(ccode, str) and ccode.startswith('SPEC_') else 'SPEC_CORRECTION_UNCERTAIN') from None
+                        recovery_claim_id = claim.get('claimId') if isinstance(claim.get('claimId'), str) else None
+                        if not recovery_claim_id:
+                            spec_diag('claim', 'SPEC_CORRECTION_UNCERTAIN', 'uncertain', issues=eligible, remaining=rem_info)
+                            raise ValueError('SPEC_CORRECTION_UNCERTAIN') from None
+                        corrected = 'SPEC_CAPACITY'
+                        facts.schedule('schema-policy')
+                        spec_diag('claim', 'measured-overflow', 'claimed', issues=eligible, remaining=rem_info)
+                        mark('correcting')
+                        try:
+                            rec_path = Path(corr_cfg.get('directory', '')) / f'spec-recovery-{recovery_claim_id}.json'
+                            rec_doc = json.loads(rec_path.read_text('utf-8'))
+                            rec_draft = rec_doc.get('draft') if isinstance(rec_doc, dict) else None
+                            if (isinstance(rec_draft, dict) and rec_draft.get('mode') == 'ordinary'
+                                    and rec_draft.get('editMode') == 'capacity-edits'
+                                    and isinstance(rec_draft.get('allowedEdits'), list) and rec_draft['allowedEdits']):
+                                edit_doc = rec_draft
+                        except Exception:
+                            edit_doc = None
+                        if edit_doc is not None:
+                            edit_turn = True
+                            hint = capacity_edit_hint(edit_doc)
+                        else:
+                            # Production recovery for other modes is compact-only: frozen automatic unit IDs and
+                            # check bindings bind original unit IDs; parentId splits are not in submit_plan schema.
+                            hint = capacity_correction_hint(eligible, getattr(error, 'omitted', 0), policy['specRecovery'], draft)
+                        continue
+                    # Every SPEC_CAPACITY under a frozen recovery policy not claimed above fails closed
+                    # here: never fall through to an unclaimed ordinary format correction.
+                    if corrected is not None or recovery_claim_id is not None:
+                        spec_diag('claim', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted', issues=clean_issues)
+                        raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+                    spec_diag('claim', 'SPEC_CAPACITY', 'not-eligible', issues=clean_issues)
+                    raise ValueError('SPEC_CAPACITY') from None
+                elif policy.get('specRecovery') and typed_issues and spec_code and spec_code != 'SPEC_CAPACITY':
+                    # Simultaneous non-size shape or authority failure: never correct an unauthorized/malformed tree.
+                    clean_issues = [v for v in (validate_spec_issue(i) for i in typed_issues) if v is not None]
+                    spec_diag('claim', spec_code, 'not-eligible', issues=clean_issues)
+                    raise ValueError(spec_code) from None
                 issues = [{'code': spec_code, 'unitId': error.unit_id or 'plan', 'field': 'proposal',
                            'relatedIds': [error.unit_id or 'plan'],
                            'correctable': spec_code in CORRECTABLE_SPEC_ISSUES}] if spec_code else [{
@@ -1043,6 +1452,10 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 permanent = next((item for item in issues if not item['correctable']), None)
                 if permanent:
                     raise ValueError(permanent['code']) from None
+                if recovery_claim_id is not None:
+                    # Capacity recovery is one bounded correction turn: never spend format budget afterwards.
+                    spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                    raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
                 claim = marked_correction_claim(spec, 'format-used' if corrected is not None else 'available',
                                                 issues, request, instructions, deadline)
                 if claim.get('action') != 'correct':
@@ -1072,6 +1485,14 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             if reason == 'argument-integrity' and getattr(error, 'name', None) == 'submit_review' and policy.get('reviewReport'):
                 hint = ' Your previous tool call had malformed or incomplete JSON arguments. Re-issue one complete JSON object to submit_review with report as an object containing all 12 named keys and verdict as PASS or FAIL: properly escape quotes and backslashes inside strings, use no trailing commas and no truncation, and keep every string single-line and concise.'
             continue
+        except ValueError as error:
+            if recovery_active and str(error).startswith('workflow_context_too_large'):
+                input_limit = spec['workflow'].get('inputBudget')
+                actual_size = len(request.encode('utf-8')) + len((instructions + hint).encode('utf-8'))
+                spec_diag('budget', 'request-bytes', 'no-budget',
+                          issues=[{'limit': input_limit if isinstance(input_limit, int) else 0, 'actual': actual_size}])
+                raise ValueError('SPEC_CAPACITY') from None
+            raise
         hint = ''
         if replacement and (not isinstance(content, dict) or replacement not in content):
             raise ValueError('source syntax rejected')
@@ -1147,7 +1568,8 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
                 namespace = None
                 if reason == 'snapshot.unknown-key':
                     namespace = missing_namespace(item['read'], spec)
-                facts.observe(reason)
+                if facts is not None:
+                    facts.observe(reason)
                 record_rejection(evidence_path, spec.get('attempt'), calls, reason, namespace=namespace)
                 mark('rejected', reason=reason, reads=8 - remaining_reads, repeats=repeats)
                 if marked_planner:
@@ -1318,6 +1740,62 @@ def _proposal(spec, prompt, check, exchange, evidence_path, facts, control=None,
             raise ValueError('invalid proposal')
         if not content['answer'].strip() or bool(content['program']) == spec['readOnly']:
             raise ValueError('missing answer or invalid access')
+        if recovery_claim_id and marked_planner and policy.get('specRecovery') and not content['program']:
+            corr_cfg = (spec.get('workflow', {}).get('specificationCorrection') or {})
+            scope = corr_cfg.get('scope', '')
+            turn_is_edit = edit_turn
+            edit_turn = False
+            policy.pop('specRecoveryTurn', None)
+            adp = policy.get('adaptive') if isinstance(policy.get('adaptive'), dict) else {}
+            if turn_is_edit:
+                try:
+                    parsed_edit = json.loads(content['answer'])
+                except Exception:
+                    parsed_edit = None
+                edits = parsed_edit.get('edits') if isinstance(parsed_edit, dict) else None
+                if edits is None:
+                    spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted')
+                    raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+                verified = run_spec_bridge(spec, dict(op='verify', editMode='capacity-edits', edits=edits,
+                    directory=corr_cfg.get('directory', ''), claimId=recovery_claim_id,
+                    runId=corr_cfg.get('runId', ''), operationId=corr_cfg.get('operationId', ''),
+                    scope=scope, policyDigest=scope, recoveryDigest=policy['specRecovery']['digest'], source=policy.get('specificationSource')),
+                    {'ok': False, 'code': 'SPEC_CORRECTION_EXHAUSTED'},
+                    timeout=min(10.0, max(0.05, deadline - time.monotonic())))
+            else:
+                try:
+                    parsed_plan = json.loads(content['answer'])
+                except Exception:
+                    spec_diag('verify', 'SPEC_FIELD_MISSING', 'exhausted')
+                    raise ValueError('SPEC_CORRECTION_UNCERTAIN') from None
+                verified = run_spec_bridge(spec, dict(op='verify', directory=corr_cfg.get('directory', ''),
+                    claimId=recovery_claim_id, runId=corr_cfg.get('runId', ''), operationId=corr_cfg.get('operationId', ''),
+                    scope=scope, policyDigest=scope, recoveryDigest=policy['specRecovery']['digest'],
+                    proposal=parsed_plan, ledger=adp.get('ledger'), policy=adp.get('policy'),
+                    source=policy.get('specificationSource')),
+                    {'ok': False, 'code': 'SPEC_CORRECTION_EXHAUSTED'},
+                    timeout=min(10.0, max(0.05, deadline - time.monotonic())))
+            rem_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            rem_info = {'remainingMs': rem_ms, 'remainingCalls': None, 'requestBytesRemaining': 'unknown'}
+            if not verified.get('ok'):
+                vcode = verified.get('code')
+                if not (isinstance(vcode, str) and vcode.startswith('SPEC_')):
+                    vcode = 'SPEC_CORRECTION_EXHAUSTED'
+                spec_diag('verify', vcode, 'exhausted', remaining=rem_info)
+                raise ValueError(vcode) from None
+            effective_answer = verified.get('canonical') if turn_is_edit else content.get('answer')
+            if not isinstance(effective_answer, str) or len(effective_answer.encode('utf-8')) > 128 * 1024:
+                spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted', remaining=rem_info)
+                raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+            if time.monotonic() >= deadline:
+                spec_diag('verify', 'SPEC_CORRECTION_EXHAUSTED', 'exhausted', remaining=rem_info)
+                raise ValueError('SPEC_CORRECTION_EXHAUSTED') from None
+            spec_diag('verify', 'plan-revalidated', 'corrected', outcome='ok',
+                      partitions=verified.get('partitionChildCount', 0) if type(verified.get('partitionChildCount')) is int else 0,
+                      remaining=rem_info)
+            if turn_is_edit:
+                content = dict(content, answer=verified['canonical'])
+            break
         if not content['program'] or final_validated or validate('program', content['program']):
             break
     mark('submitted')
